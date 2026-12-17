@@ -20,13 +20,19 @@
 #   of band (it is public, but its integrity matters): clients must never take keys from the hub.
 # * Existing passwords and keys are kept, so re-running with an extra name adds that user without
 #   rotating the others.
+# * Observers (./gen-auth.sh --observer tiamos): read-only identities for dashboards. They may only
+#   send read requests to the JetStream API of the context-peer streams (stream info, direct get,
+#   message get) and receive replies on _INBOX_<name>.>. No message publish, no KV write, no
+#   consumer, no inbox, and no signing key: they never sign, so they are not in trusted_keys.toml.
+#   Their credentials are in observers/<name>.toml (user and password only).
 #
 # bcrypt hashing uses `htpasswd` (apache2-utils / httpd-tools) when installed, otherwise
 # the official httpd image through podman or docker. Public keys are derived with `openssl`.
 set -eu
 
 cd "$(dirname "$0")"
-[ "$#" -ge 1 ] || { echo "usage: $0 AGENT [AGENT...]" >&2; exit 2; }
+usage() { echo "usage: $0 AGENT... [--observer NAME]..." >&2; exit 2; }
+[ "$#" -ge 1 ] || usage
 
 HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34"
 HUMAN_DIR="${CPEER_HUMAN_DIR:-human}"
@@ -39,7 +45,7 @@ if [ -s auth.conf ] && [ ! -s "$HUMAN_DIR/human.toml" ]; then
   exit 1
 fi
 umask 077
-mkdir -p secrets "$HUMAN_DIR"
+mkdir -p secrets observers "$HUMAN_DIR"
 
 valid_id() {
   case "$1" in
@@ -56,11 +62,30 @@ add_agent() {
   [ "$1" != "human" ] || { echo "'human' is reserved for the operator; it is always generated" >&2; exit 2; }
   case " $agents " in *" $1 "*) ;; *) agents="$agents $1" ;; esac
 }
+observers=""
+add_observer() {
+  valid_id "$1" || { echo "invalid id: '$1' (lowercase letters, digits, - or _; max 64)" >&2; exit 2; }
+  [ "$1" != "human" ] || { echo "'human' is reserved for the operator" >&2; exit 2; }
+  case " $observers " in *" $1 "*) ;; *) observers="$observers $1" ;; esac
+}
 for f in secrets/*.toml; do
   [ -e "$f" ] || continue
   add_agent "$(basename "$f" .toml)"
 done
-for a in "$@"; do add_agent "$a"; done
+for f in observers/*.toml; do
+  [ -e "$f" ] || continue
+  add_observer "$(basename "$f" .toml)"
+done
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --observer) [ "$#" -ge 2 ] || usage; add_observer "$2"; shift 2 ;;
+    -*) echo "unknown option: $1" >&2; usage ;;
+    *) add_agent "$1"; shift ;;
+  esac
+done
+for o in $observers; do
+  case " $agents " in *" $o "*) echo "'$o' cannot be both an agent and an observer" >&2; exit 2 ;; esac
+done
 
 gen_password() {
   # 32 random bytes, URL-safe, no quotes or backslashes.
@@ -140,6 +165,75 @@ user_block() {
 CONF
 }
 
+# Read-only: the JetStream API requests that read the context-peer streams, and replies.
+# Same subjects the client uses: STREAM.INFO (KV key lists, bucket binding), DIRECT.GET.<stream>.>
+# (KV gets), STREAM.MSG.GET (messages and history by sequence). Nothing else.
+# An observer's file may hold only user and password. With python3 (3.11+) the file is parsed as
+# TOML, so every spelling of a key counts (bare, quoted, escaped like "signing\u005fkey"). Without
+# it, every line must be exactly as this script writes it.
+observer_keys_ok() {
+  if python3 -c 'import tomllib' 2>/dev/null; then
+    status=0
+    python3 - "$1" <<'PY' || status=$?
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        keys = set(tomllib.load(fh))
+except (OSError, tomllib.TOMLDecodeError):
+    sys.exit(3)
+sys.exit(2 if "signing_key" in keys else (0 if keys <= {"user", "password"} else 4))
+PY
+  elif grep -Evq '^(user|password) = "[^"\\]*"$' "$1"; then
+    status=4
+  else
+    status=0
+  fi
+  case "$status" in
+    0) ;;
+    2) echo "$1 has a signing_key; observers never sign. Remove that line and rerun" >&2; exit 1 ;;
+    3) echo "$1 is not valid TOML" >&2; exit 1 ;;
+    *) echo "$1 may hold only user and password; remove anything else and rerun" >&2; exit 1 ;;
+  esac
+}
+
+observer_block() {
+  o="$1"; creds="observers/$o.toml"
+  if [ ! -s "$creds" ]; then
+    printf 'user = "%s"\npassword = "%s"\n' "$o" "$(gen_password)" > "$creds"
+    echo "created $creds" >&2
+  fi
+  observer_keys_ok "$creds"
+  pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
+  [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
+  hash=$(bcrypt "$pass")
+  case "$hash" in
+    '$2'*) ;;
+    *) echo "bcrypt hashing failed for $o" >&2; exit 1 ;;
+  esac
+  cat <<CONF
+    {
+      user: "$o"
+      password: "$hash"
+      permissions: {
+        publish: {
+          # Observer: read requests to the JetStream API of the context-peer streams only.
+          allow: [
+            "\$JS.API.STREAM.INFO.CPEER_MSG", "\$JS.API.STREAM.INFO.KV_CPEER_PRESENCE",
+            "\$JS.API.STREAM.INFO.KV_CPEER_LOG", "\$JS.API.STREAM.INFO.KV_CPEER_CTX",
+            "\$JS.API.DIRECT.GET.CPEER_MSG", "\$JS.API.DIRECT.GET.CPEER_MSG.>",
+            "\$JS.API.DIRECT.GET.KV_CPEER_PRESENCE", "\$JS.API.DIRECT.GET.KV_CPEER_PRESENCE.>",
+            "\$JS.API.DIRECT.GET.KV_CPEER_LOG", "\$JS.API.DIRECT.GET.KV_CPEER_LOG.>",
+            "\$JS.API.DIRECT.GET.KV_CPEER_CTX", "\$JS.API.DIRECT.GET.KV_CPEER_CTX.>",
+            "\$JS.API.STREAM.MSG.GET.CPEER_MSG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_PRESENCE",
+            "\$JS.API.STREAM.MSG.GET.KV_CPEER_LOG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_CTX"
+          ]
+        }
+        subscribe: { allow: ["_INBOX_$o.>"] }
+      }
+    }
+CONF
+}
+
 HUMAN_EXTRA=',
             "$KV.CPEER_CTX.*.context",
             "$JS.API.STREAM.CREATE.CPEER_MSG", "$JS.API.STREAM.CREATE.KV_CPEER_CTX",
@@ -159,14 +253,19 @@ trap 'rm -f "$tmp" "$trusted"' EXIT
   for a in $agents; do
     user_block "$a" "secrets/$a.toml" ""
   done
+  for o in $observers; do
+    observer_block "$o"
+  done
   echo "  ]"
   echo "}"
 } > "$tmp"
 mv "$tmp" auth.conf
 chmod 644 "$trusted"
 mv "$trusted" trusted_keys.toml
-chmod 600 auth.conf secrets/*.toml "$HUMAN_DIR/human.toml"
-echo "wrote auth.conf (bcrypt) and trusted_keys.toml for: human$agents" >&2
+chmod 600 auth.conf "$HUMAN_DIR/human.toml"
+for f in secrets/*.toml; do [ ! -e "$f" ] || chmod 600 "$f"; done  # none on an observer-only hub
+for o in $observers; do chmod 600 "observers/$o.toml"; done
+echo "wrote auth.conf (bcrypt) and trusted_keys.toml for: human$agents${observers:+ (observers:$observers)}" >&2
 cat >&2 <<WARN
 WARNING: $HUMAN_DIR/human.toml is the operator's credential. It can approve, write the
 project context and provision the hub. Move it to the operator's own Unix account or machine

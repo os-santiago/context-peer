@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import tarfile
+import tomllib
 
 import pytest
 
@@ -486,3 +487,125 @@ def test_admin_bundle_prints_the_digest_of_the_bytes_written(tmp_path, hub, caps
         created.ca_fingerprint == bundle.ca_fingerprint(found.files["ca.pem"])
         and found.sha256 == created.sha256
     )
+
+
+def add_observer(hub, name="tiamos", ca=None, signing_key=False):
+    """observers/NAME.toml as gen-auth.sh --observer writes it, plus a client certificate."""
+    (hub / "observers").mkdir(exist_ok=True)
+    password = secrets.token_urlsafe(24)  # throwaway
+    text = f'user = "{name}"\npassword = "{password}"\n'
+    if signing_key:
+        text += f'signing_key = "{signing.Signer.generate(name)[1]}"\n'
+    write(hub / "observers" / f"{name}.toml", text.encode(), 0o600)
+    if ca is not None:
+        cert, key = ca.issue(name)
+        write(hub / "pki" / "clients" / f"{name}-cert.pem", cert)
+        write(hub / "pki" / "clients" / f"{name}-key.pem", key, 0o600)
+
+
+@pytest.fixture
+def observer_hub(tmp_path):
+    ca = CA()
+    hub = make_hub(tmp_path / "hub", ca=ca)
+    add_observer(hub, ca=ca)
+    return hub
+
+
+def test_observer_bundle_installs_a_read_only_identity(tmp_path, observer_hub, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    args = ["admin", "bundle", "tiamos", "--observer", "--server", SERVER, "--hub-dir", str(observer_hub)]
+    assert cli.main(args) == 0
+    with tarfile.open(tmp_path / "tiamos.cpeer-bundle.tar") as tar:
+        manifest = json.loads(tar.extractfile("manifest.json").read())
+        readme = tar.extractfile("README.txt").read().decode()
+    assert manifest["role"] == "observer" and manifest["agent"] == "tiamos"
+    assert "read-only" in readme and "signing key" not in readme
+    cfg_path = tmp_path / "peer" / "config.toml"
+    rc = cli.main(["--config", str(cfg_path), "init", "--bundle", "tiamos.cpeer-bundle.tar", "--no-connect"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "observer, read-only" in out
+    cfg = config.load(cfg_path)
+    assert (cfg.agent, cfg.role, cfg.observer) == ("tiamos", "observer", True)
+    assert 'role = "observer"' in cfg_path.read_text()
+    # Pinned: the agents it verifies, never itself.
+    assert sorted(tomllib.loads((tmp_path / "peer" / "trusted_keys.toml").read_text())) == ["claude", "codex"]
+
+
+def test_agent_bundles_carry_no_role_and_replace_an_observer_setup(tmp_path, observer_hub):
+    cfg_path = tmp_path / "peer" / "config.toml"
+    obs = bundle.create("tiamos", SERVER, observer_hub, output=tmp_path / "obs.tar", observer=True)
+    assert cli.main(["--config", str(cfg_path), "init", "--bundle", str(obs), "--no-connect"]) == 0
+    agent = bundle.create("codex", SERVER, observer_hub, output=tmp_path / "agent.tar")
+    with tarfile.open(agent) as tar:
+        assert "role" not in json.loads(tar.extractfile("manifest.json").read())
+    assert cli.main(["--config", str(cfg_path), "init", "--bundle", str(agent), "--no-connect"]) == 0
+    cfg = config.load(cfg_path)
+    assert (cfg.agent, cfg.role) == ("codex", None)  # no stale role from the earlier bundle
+
+
+def test_observer_bundle_refuses_inconsistent_material(tmp_path, observer_hub):
+    with pytest.raises(ConfigError, match="no signing_key"):  # an agent bundle of an observer
+        bundle.create(
+            "tiamos",
+            SERVER,
+            observer_hub,
+            output=tmp_path / "a.tar",
+            credentials=observer_hub / "observers" / "tiamos.toml",
+        )
+    with pytest.raises(ConfigError, match="must not hold a signing_key"):  # an observer bundle of an agent
+        bundle.create(
+            "codex",
+            SERVER,
+            observer_hub,
+            output=tmp_path / "b.tar",
+            observer=True,
+            credentials=observer_hub / "secrets" / "codex.toml",
+        )
+    add_observer(observer_hub, "keyed", signing_key=True)
+    with pytest.raises(ConfigError, match="must not hold a signing_key"):
+        bundle.create("keyed", SERVER, observer_hub, output=tmp_path / "c.tar", observer=True, tls=False)
+    add_observer(observer_hub, "pinned")
+    trusted = tomllib.loads((observer_hub / "trusted_keys.toml").read_text())
+    signing.write_trusted_keys(
+        observer_hub / "trusted_keys.toml",
+        {**trusted, "pinned": signing.Signer.generate("pinned")[0].public_key_line()},
+    )
+    with pytest.raises(ConfigError, match="pins a key for observer 'pinned'"):
+        bundle.create("pinned", SERVER, observer_hub, output=tmp_path / "d.tar", observer=True, tls=False)
+
+
+@pytest.mark.parametrize("role", ["admin", "", 1])
+def test_a_bundle_with_an_unknown_role_is_refused(tmp_path, observer_hub, role):
+    out = bundle.create("tiamos", SERVER, observer_hub, output=tmp_path / "obs.tar", observer=True)
+    with tarfile.open(out) as tar:
+        members = {m.name: tar.extractfile(m).read() for m in tar}
+    manifest = json.loads(members["manifest.json"])
+    manifest["role"] = role
+    members["manifest.json"] = json.dumps(manifest).encode()
+    forged = tmp_path / "forged.tar"
+    with tarfile.open(forged, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ConfigError, match="unknown role"):
+        bundle.read(forged)
+
+
+def test_dropping_the_role_from_an_observer_bundle_does_not_make_an_agent(tmp_path, observer_hub):
+    """Without role the bundle is read as an agent's, which needs a signing key: refused."""
+    out = bundle.create("tiamos", SERVER, observer_hub, output=tmp_path / "obs.tar", observer=True)
+    with tarfile.open(out) as tar:
+        members = {m.name: tar.extractfile(m).read() for m in tar}
+    manifest = json.loads(members["manifest.json"])
+    del manifest["role"]
+    members["manifest.json"] = json.dumps(manifest).encode()
+    forged = tmp_path / "forged.tar"
+    with tarfile.open(forged, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ConfigError, match="no signing_key"):
+        bundle.read(forged)

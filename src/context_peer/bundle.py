@@ -30,7 +30,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 
 from . import signing, tlsinfo
-from .config import load_credentials
+from .config import OBSERVER, load_credentials
 from .envelope import check_agent, check_token
 from .errors import ConfigError
 
@@ -71,9 +71,11 @@ def _check_server(server: str, tls: bool) -> str:
     return server
 
 
-def _check_consistency(agent: str, files: dict[str, bytes], where: str) -> None:
+def _check_consistency(agent: str, files: dict[str, bytes], where: str, observer: bool = False) -> None:
     """The pieces must belong together: credentials for this agent, its public key pinned in the
-    trusted keys, and a client certificate for this agent issued by the bundled CA."""
+    trusted keys, and a client certificate for this agent issued by the bundled CA. An observer
+    has no signing key and must not be pinned (it never signs; the trusted keys are there to verify
+    what the agents signed)."""
     try:
         creds = tomllib.loads(files[CREDENTIALS].decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
@@ -81,13 +83,18 @@ def _check_consistency(agent: str, files: dict[str, bytes], where: str) -> None:
     if creds.get("user") != agent:
         raise ConfigError(f"{where}: the credentials file is not for '{agent}'")
     seed = creds.get("signing_key")
-    if not isinstance(seed, str) or not seed:
-        raise ConfigError(f"{where}: the credentials file has no signing_key (re-run gen-auth.sh)")
     try:
         trusted = tomllib.loads(files[TRUSTED].decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise ConfigError(f"{where}: trusted_keys.toml is not valid TOML") from None
-    if trusted.get(agent) != signing.Signer.from_seed(agent, seed).public_key_line():
+    if observer:
+        if seed is not None:
+            raise ConfigError(f"{where}: an observer's credentials must not hold a signing_key")
+        if agent in trusted:
+            raise ConfigError(f"{where}: trusted_keys.toml pins a key for observer '{agent}'")
+    elif not isinstance(seed, str) or not seed:
+        raise ConfigError(f"{where}: the credentials file has no signing_key (re-run gen-auth.sh)")
+    elif trusted.get(agent) != signing.Signer.from_seed(agent, seed).public_key_line():
         raise ConfigError(
             f"{where}: trusted_keys.toml does not pin the signing key of '{agent}' "
             "(stale file? re-run gen-auth.sh)"
@@ -113,12 +120,16 @@ def _check_consistency(agent: str, files: dict[str, bytes], where: str) -> None:
         raise ConfigError(f"{where}: the client certificate is not for '{agent}'")
 
 
-def _readme(agent: str, server: str, project: str | None, tls: bool, filename: str) -> str:
+def _readme(
+    agent: str, server: str, project: str | None, tls: bool, filename: str, observer: bool = False
+) -> str:
     line = f"cpeer init --bundle {filename}"
+    who = f"observer '{agent}' (read-only)" if observer else f"agent '{agent}'"
+    secrets = "hub password" if observer else "hub password, its signing key"
     return (
-        f"context-peer onboarding bundle for agent '{agent}'\n"
+        f"context-peer onboarding bundle for {who}\n"
         f"Hub: {server}\n\n"
-        "This file contains the agent's hub password, its signing key"
+        f"This file contains the {secrets}"
         f"{' and its TLS client key' if tls else ''}.\n"
         "Keep it private (mode 600) and delete it once installed.\n\n"
         "Install (Python 3.11+ client, e.g. pipx install context-peer):\n\n"
@@ -153,13 +164,15 @@ def create_bundle(
     project: str | None = None,
     credentials: Path | None = None,
     tls: bool = True,
+    observer: bool = False,
 ) -> Created:
-    """Write AGENT.cpeer-bundle.tar (mode 600, never overwriting)."""
+    """Write AGENT.cpeer-bundle.tar (mode 600, never overwriting). ``observer`` bundles a read-only
+    identity from observers/AGENT.toml (gen-auth.sh --observer): no signing key."""
     check_agent(agent)
     if project:
         check_token(project, "project")
     _check_server(server, tls)
-    cred_path = credentials or hub_dir / "secrets" / f"{agent}.toml"
+    cred_path = credentials or hub_dir / ("observers" if observer else "secrets") / f"{agent}.toml"
     load_credentials(str(cred_path))  # exists, mode 600, parses
     files = {
         CREDENTIALS: _read(cred_path, "credentials file"),
@@ -176,7 +189,7 @@ def create_bundle(
             info = tlsinfo.read_cert(str(hub_dir / "tls" / CA if name == CA else cert_path), what)
             if problem := info.problem():
                 raise ConfigError(f"the {what} {problem}; run gen-tls.sh to renew it")
-    _check_consistency(agent, files, "bundle")
+    _check_consistency(agent, files, "bundle", observer)
     output = output or Path(f"{agent}.cpeer-bundle.tar")
     manifest = {
         "format": FORMAT,
@@ -186,9 +199,13 @@ def create_bundle(
         "project": project,
         "files": {name: _sha256(data) for name, data in files.items()},
     }
+    if observer:
+        # Only observer bundles carry a role. A client without observer support refuses them (no
+        # signing key), rather than configuring an identity that can neither sign nor publish.
+        manifest["role"] = OBSERVER
     members = {
         MANIFEST: json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n",
-        README: _readme(agent, server, project, tls, output.name).encode(),
+        README: _readme(agent, server, project, tls, output.name, observer).encode(),
         **files,
     }
     # Build the archive in memory, so the digest printed for out-of-band comparison is the digest of
@@ -220,6 +237,11 @@ class Bundle:
     project: str | None
     files: dict[str, bytes]
     sha256: str  # of the exact bytes that were parsed (and will be installed)
+    role: str | None = None  # None (signing agent) or "observer"
+
+    @property
+    def observer(self) -> bool:
+        return self.role == OBSERVER
 
     @property
     def tls(self) -> bool:
@@ -280,6 +302,9 @@ def read(path: Path) -> tuple[Bundle, list[str]]:
     if not isinstance(agent, str) or not isinstance(server, str) or not isinstance(listed, dict):
         raise ConfigError(f"bundle {path} has an incomplete manifest")
     check_agent(agent)
+    role = manifest.get("role")
+    if role not in (None, OBSERVER):
+        raise ConfigError(f"bundle {path}: unknown role {role!r}")
     if project is not None:
         if not isinstance(project, str):
             raise ConfigError(f"bundle {path}: invalid project")
@@ -296,11 +321,20 @@ def read(path: Path) -> tuple[Bundle, list[str]]:
     if present and len(present) != len(TLS_FILES):
         raise ConfigError(f"bundle {path} has only part of the TLS files")
     _check_server(server, tls=bool(present))
-    _check_consistency(agent, files, f"bundle {path}")
-    return Bundle(agent, server, project, files, _sha256(raw)), warnings
+    _check_consistency(agent, files, f"bundle {path}", observer=role == OBSERVER)
+    return Bundle(agent, server, project, files, _sha256(raw), role), warnings
 
 
-CONNECTION_SETTINGS = ("server", "agent", "credentials", "trusted_keys", "tls_ca", "tls_cert", "tls_key")
+CONNECTION_SETTINGS = (
+    "server",
+    "agent",
+    "role",
+    "credentials",
+    "trusted_keys",
+    "tls_ca",
+    "tls_cert",
+    "tls_key",
+)
 
 
 def _targets(bundle: Bundle) -> dict[str, tuple[str, int]]:
@@ -325,6 +359,8 @@ def settings_for(bundle: Bundle, directory: Path) -> dict[str, str]:
     }
     if bundle.project:
         settings["project"] = bundle.project
+    if bundle.observer:
+        settings["role"] = OBSERVER
     if bundle.tls:
         settings.update(
             {

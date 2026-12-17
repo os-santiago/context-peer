@@ -141,7 +141,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         bundle.install(found, path.parent, force=args.force, report=notes)
         for note in notes:
             print(f"note: {note}", file=sys.stderr)
-        print(f"installed the bundle for '{found.agent}' in {path.parent.expanduser().absolute()}")
+        role = " (observer, read-only)" if found.observer else ""
+        print(f"installed the bundle for '{found.agent}'{role} in {path.parent.expanduser().absolute()}")
     elif args.force or args.bundle_sha256:
         raise CpeerError("--force and --bundle-sha256 only apply to --bundle")
     else:
@@ -177,6 +178,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         project=args.project,
         credentials=Path(args.credentials).expanduser() if args.credentials else None,
         tls=not args.no_tls,
+        observer=args.observer,
     )
     # Both values come from the bytes written and the ca.pem bytes put in the bundle, not a re-read.
     out = created.path
@@ -595,7 +597,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--hub-dir", default=".", help="directory with gen-auth.sh and gen-tls.sh output (default .)"
     )
-    g.add_argument("--credentials", help="credentials file (default HUB_DIR/secrets/AGENT.toml)")
+    g.add_argument(
+        "--observer",
+        action="store_true",
+        help="a read-only identity from gen-auth.sh --observer (no signing key; default credentials "
+        "HUB_DIR/observers/AGENT.toml)",
+    )
+    g.add_argument(
+        "--credentials",
+        help="credentials file (default HUB_DIR/secrets/AGENT.toml, or observers/AGENT.toml)",
+    )
     g.add_argument("--no-tls", action="store_true", help="hub without TLS: leave out the certificates")
     g.add_argument("-o", "--output", help="output file (default AGENT.cpeer-bundle.tar); never overwritten")
 
@@ -645,6 +656,34 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# What an observer may run: reads only. Deny by default, so a new command or subcommand is refused
+# until it is listed here. None means every subcommand; otherwise only those listed. (admin bundle
+# is local and runs before the config is loaded.)
+OBSERVER_ALLOWED: dict[str, set[str] | None] = {
+    "config": None,
+    "thread": None,
+    "mcp": None,  # the server leaves out its write tools for an observer
+    "ctx": {"get"},
+    "handoff": {"latest", "get", "template"},
+    "decision": {"list"},
+    "presence": {"list"},
+    "issue": {"thread", "pin"},  # pin writes only the local config
+}
+
+
+def refuse_observer(args: argparse.Namespace, cfg: Config) -> None:
+    """Fail before connecting when a read-only identity asks for a write (the hub would refuse it
+    anyway; this gives a clear message instead of a permissions violation or a timeout)."""
+    if not cfg.observer:
+        return
+    subcommand = getattr(args, f"{args.command}_cmd", None)
+    allowed = OBSERVER_ALLOWED.get(args.command, set())
+    if allowed is None or subcommand in allowed:
+        return
+    name = f"{args.command} {subcommand}" if subcommand else args.command
+    raise CpeerError(f"'{cfg.agent}' is an observer (read-only): '{name}' is not allowed")
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "config": cmd_config,
     "send": cmd_send,
@@ -671,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "admin" and args.admin_cmd == "bundle":
             return cmd_bundle(args)
         cfg = load(Path(args.config).expanduser() if args.config else None)
+        refuse_observer(args, cfg)
         return COMMANDS[args.command](args, cfg)
     except CpeerError as exc:
         print(f"cpeer: error: {exc}", file=sys.stderr)

@@ -32,7 +32,9 @@ ENV_VARS = {
     "trusted_keys": "CPEER_TRUSTED_KEYS",
     "max_message_age_days": "CPEER_MAX_MESSAGE_AGE_DAYS",
     "issue_repos": "CPEER_ISSUE_REPOS",
+    "role": "CPEER_ROLE",
 }
+OBSERVER = "observer"
 DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
 
 
@@ -56,7 +58,12 @@ class Config:
     trusted_keys: str | None = None
     max_message_age_days: int = DEFAULT_MAX_MESSAGE_AGE_DAYS
     issue_repos: dict[str, str] | None = None  # project -> OWNER/REPO whose issues it follows
+    role: str | None = None  # None: a signing agent; "observer": read-only identity, never publishes
     source: str = field(default="defaults", compare=False)
+
+    @property
+    def observer(self) -> bool:
+        return self.role == OBSERVER
 
     def require_agent(self) -> str:
         if not self.agent:
@@ -132,6 +139,11 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
             raise ConfigError(
                 f"{origin}: the server URL must not embed credentials; use a credentials file instead"
             )
+    if "role" in out:
+        role = str(out["role"]).strip() or None
+        if role not in (None, OBSERVER):
+            raise ConfigError(f'{origin}: role must be "{OBSERVER}" or absent (a signing agent)')
+        out["role"] = role
     if "issue_repos" in out:
         out["issue_repos"] = _issue_repos(out["issue_repos"], origin)
     for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
