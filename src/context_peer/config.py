@@ -1,0 +1,182 @@
+"""Configuration from environment variables and ~/.config/context-peer/config.toml.
+
+Precedence: explicit overrides > environment variables > config file > defaults.
+Credentials are referenced by file path only and are never printed.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import tomllib
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .envelope import check_agent, check_token
+from .errors import ConfigError
+
+DEFAULT_SERVER = "nats://127.0.0.1:4222"
+DEFAULT_MAX_THREAD_MESSAGES = 40
+
+ENV_VARS = {
+    "server": "CPEER_SERVER",
+    "agent": "CPEER_AGENT",
+    "credentials": "CPEER_CREDENTIALS",
+    "project": "CPEER_PROJECT",
+    "max_thread_messages": "CPEER_MAX_THREAD_MESSAGES",
+    "tls_ca": "CPEER_TLS_CA",
+    "tls_cert": "CPEER_TLS_CERT",
+    "tls_key": "CPEER_TLS_KEY",
+}
+
+
+def default_config_path() -> Path:
+    if env := os.environ.get("CPEER_CONFIG"):
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "context-peer" / "config.toml"
+
+
+@dataclass
+class Config:
+    server: str = DEFAULT_SERVER
+    agent: str | None = None
+    credentials: str | None = None
+    project: str | None = None
+    max_thread_messages: int = DEFAULT_MAX_THREAD_MESSAGES
+    tls_ca: str | None = None
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    source: str = field(default="defaults", compare=False)
+
+    def require_agent(self) -> str:
+        if not self.agent:
+            raise ConfigError("agent id is not configured (set CPEER_AGENT or run 'cpeer init --agent ID')")
+        return self.agent
+
+    def resolve_project(self, project: str | None) -> str:
+        value = project or self.project
+        if not value:
+            raise ConfigError("no project given and no default project configured (CPEER_PROJECT)")
+        return check_token(value, "project")
+
+    def public_dict(self) -> dict[str, Any]:
+        """Settings safe to display: the credentials path is shown, its content never is."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "source"}
+
+    def to_toml(self) -> str:
+        lines = []
+        for key, value in self.public_dict().items():
+            if value is None:
+                continue
+            if isinstance(value, int):
+                lines.append(f"{key} = {value}")
+            else:
+                escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(f'{key} = "{escaped}"')
+        return "\n".join(lines) + "\n"
+
+
+def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
+    known = {f.name for f in fields(Config)} - {"source"}
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"{origin}: unknown setting(s): {', '.join(sorted(unknown))}")
+    out = dict(data)
+    if "max_thread_messages" in out:
+        try:
+            out["max_thread_messages"] = int(out["max_thread_messages"])
+        except (TypeError, ValueError):
+            raise ConfigError(f"{origin}: max_thread_messages must be an integer") from None
+        if out["max_thread_messages"] < 1:
+            raise ConfigError(f"{origin}: max_thread_messages must be >= 1")
+    if "server" in out:
+        server = str(out["server"])
+        netloc = urlsplit(server).netloc if "://" in server else server
+        if "@" in netloc:
+            raise ConfigError(
+                f"{origin}: the server URL must not embed credentials; use a credentials file instead"
+            )
+    for key in ("credentials", "tls_ca", "tls_cert", "tls_key"):
+        if out.get(key):
+            out[key] = str(Path(str(out[key])).expanduser())
+    return out
+
+
+def load(path: Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
+    path = path or default_config_path()
+    values: dict[str, Any] = {}
+    sources = []
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                values.update(_coerce(tomllib.load(fh), str(path)))
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: invalid TOML: {exc}") from None
+        sources.append(str(path))
+    env = {k: os.environ[v] for k, v in ENV_VARS.items() if os.environ.get(v)}
+    if env:
+        values.update(_coerce(env, "environment"))
+        sources.append("environment")
+    if overrides:
+        values.update(_coerce({k: v for k, v in overrides.items() if v is not None}, "arguments"))
+    cfg = Config(**values, source=" + ".join(sources) or "defaults")
+    if cfg.agent:
+        check_agent(cfg.agent)
+    if cfg.project:
+        check_token(cfg.project, "project")
+    return cfg
+
+
+def write(cfg: Config, path: Path | None = None) -> Path:
+    path = path or default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("# context-peer configuration. Credentials live in the file referenced below.\n")
+        fh.write(cfg.to_toml())
+    return path
+
+
+@dataclass(frozen=True)
+class Credentials:
+    """Connection credentials. repr() never shows secret material."""
+
+    kind: str  # "userpass", "creds", "nkey" or "none"
+    user: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+    path: str | None = None
+
+
+def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
+    """Load credentials from a file. Returns (credentials, warnings).
+
+    Supported formats:
+      * ``*.creds`` - a NATS decentralized-auth credentials file (JWT + NKey seed).
+      * ``*.nk``    - an NKey seed file (needs the ``nkeys`` extra).
+      * anything else - TOML with ``user`` and ``password``.
+    """
+    warnings: list[str] = []
+    if not path:
+        return Credentials("none"), warnings
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise ConfigError(f"credentials file not found: {p}")
+    mode = p.stat().st_mode
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        warnings.append(f"credentials file {p} is readable by group/others; run: chmod 600 {p}")
+    if p.suffix == ".creds":
+        return Credentials("creds", path=str(p)), warnings
+    if p.suffix == ".nk":
+        return Credentials("nkey", path=str(p)), warnings
+    try:
+        with p.open("rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError:
+        raise ConfigError(f"credentials file {p} is not valid TOML (expected user and password)") from None
+    user, password = data.get("user"), data.get("password")
+    if not isinstance(user, str) or not isinstance(password, str) or not user or not password:
+        raise ConfigError(f"credentials file {p} must define non-empty 'user' and 'password'")
+    return Credentials("userpass", user=user, password=password, path=str(p)), warnings

@@ -1,0 +1,107 @@
+import json
+
+import pytest
+
+from context_peer import envelope
+from context_peer.errors import ValidationError
+
+
+def make(**over):
+    base = dict(
+        sender="claude",
+        to="codex",
+        project="ai-sdlc",
+        thread="ai-sdlc-1405",
+        type="claim",
+        body="I take this issue",
+        refs=["https://github.com/os-santiago/context-peer/issues/1"],
+    )
+    base.update(over)
+    return envelope.build(**base)
+
+
+def test_build_valid_envelope_has_all_fields():
+    env = make()
+    assert set(env) == {"id", "ts", "from", "to", "project", "thread", "type", "body", "refs", "reply_to"}
+    assert env["reply_to"] is None
+    assert env["ts"].endswith("Z")
+
+
+def test_schema_is_valid_draft_2020_12():
+    from jsonschema import Draft202012Validator
+
+    Draft202012Validator.check_schema(envelope.schema())
+
+
+@pytest.mark.parametrize("message_type", envelope.MESSAGE_TYPES)
+def test_every_declared_type_is_accepted(message_type):
+    assert make(type=message_type)["type"] == message_type
+
+
+def test_schema_enum_matches_python_constant():
+    assert tuple(envelope.schema()["properties"]["type"]["enum"]) == envelope.MESSAGE_TYPES
+
+
+def test_broadcast_recipient_is_accepted():
+    assert make(to="*")["to"] == "*"
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"type": "approve"},
+        {"to": "Codex"},
+        {"to": "**"},
+        {"sender": "bad agent"},
+        {"thread": "has.dot"},
+        {"project": "has space"},
+        {"body": ""},
+        {"body": "x" * 4001},
+        {"refs": ["x"] * 21},
+        {"refs": [""]},
+        {"reply_to": "not-a-uuid"},
+    ],
+)
+def test_invalid_fields_are_rejected(over):
+    with pytest.raises(ValidationError):
+        make(**over)
+
+
+def test_reply_to_accepts_uuid():
+    first = make()
+    assert make(reply_to=first["id"])["reply_to"] == first["id"]
+
+
+def test_additional_properties_rejected():
+    env = make()
+    env["extra"] = 1
+    with pytest.raises(ValidationError, match="Additional properties"):
+        envelope.validate(env)
+
+
+def test_missing_property_rejected():
+    env = make()
+    del env["refs"]
+    with pytest.raises(ValidationError, match="refs"):
+        envelope.validate(env)
+
+
+def test_decode_round_trip_and_subject_check():
+    env = make()
+    data = envelope.encode(env)
+    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405") == env
+    with pytest.raises(ValidationError, match="does not match subject"):
+        envelope.decode(data, "cpeer.msg.ai-sdlc.other")
+
+
+def test_decode_rejects_garbage_and_invalid_json_objects():
+    with pytest.raises(ValidationError, match="not valid JSON"):
+        envelope.decode(b"{not json")
+    with pytest.raises(ValidationError):
+        envelope.decode(json.dumps({"id": "x"}).encode())
+
+
+def test_subject_rejects_wildcards():
+    with pytest.raises(ValidationError):
+        envelope.subject("proj", ">")
+    assert envelope.subject("proj", "t-1") == "cpeer.msg.proj.t-1"
