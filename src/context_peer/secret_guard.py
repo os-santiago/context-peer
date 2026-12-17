@@ -1,13 +1,16 @@
-"""Deterministic regex scanner that refuses content that looks like a credential.
+"""Best-effort, deterministic regex scanner that refuses content that looks like a credential.
 
-It is a guard rail, not a guarantee: it catches common token formats so that an
-agent does not paste them into a shared channel by accident. Matched values are
-never echoed back; findings report only the rule name and line number.
+It is a guard rail, not a guarantee: it catches common token formats so that an agent does not
+paste them into a shared channel by accident. Text is NFKC-normalised and stripped of zero-width
+characters before scanning, so fullwidth or zero-width-split tokens are still caught. Matched
+values are never echoed back; findings report only the rule name and line number.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .errors import SecretDetectedError
@@ -32,6 +35,18 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "secret-yaml-field",
+        re.compile(
+            r"(?im)^[ \t-]*['\"]?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|"
+            r"client[_-]?secret)['\"]?[ \t]*:[ \t]*(?![<${*])[^\s'\"#]{6,}"
+        ),
+    ),
+    (
+        "authorization-header",
+        re.compile(r"(?i)\bauthorization\s*:\s*(?:bearer|basic|token)\s+[A-Za-z0-9._~+/-]{8,}"),
+    ),
+    ("bearer-token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}")),
+    (
         "secret-quoted-field",
         re.compile(
             r"(?i)['\"]?\b(?:password|passwd|token|secret|api[_-]?key)['\"]?\s*:\s*['\"][^'\"\s]{3,}['\"]"
@@ -46,8 +61,16 @@ class Finding:
     line: int
 
 
+_ZERO_WIDTH = re.compile("[\u00ad\u180e\u200b-\u200d\u2060-\u2064\ufeff]")
+
+
+def normalize(text: str) -> str:
+    return _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))
+
+
 def scan(text: str) -> list[Finding]:
     """Return one finding per (rule, line) that matches. Values are not included."""
+    text = normalize(text)
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
     for name, pattern in RULES:
@@ -61,9 +84,21 @@ def scan(text: str) -> list[Finding]:
 
 def ensure_clean(text: str, where: str = "content") -> None:
     """Raise SecretDetectedError if the text looks like it carries a credential."""
-    findings = scan(text)
+    ensure_clean_parts([text], where)
+
+
+def ensure_clean_parts(parts: Iterable[str], where: str = "content") -> None:
+    """Scan each part, plus all parts concatenated, so a token split across fields is still caught."""
+    parts = list(parts)
+    findings = {f for part in parts for f in scan(part)}
+    if len(parts) > 1:
+        seen = {f.rule for f in findings}
+        findings |= {Finding(f.rule, 0) for f in scan("".join(parts)) if f.rule not in seen}
+    findings = sorted(findings, key=lambda f: (f.line, f.rule))
     if findings:
-        detail = ", ".join(f"{f.rule} (line {f.line})" for f in findings)
+        detail = ", ".join(
+            f"{f.rule} (line {f.line})" if f.line else f"{f.rule} (across fields)" for f in findings
+        )
         raise SecretDetectedError(
             f"refused: {where} looks like it contains a secret: {detail}. "
             "Secrets must never travel through context-peer; remove the value and refer to it "

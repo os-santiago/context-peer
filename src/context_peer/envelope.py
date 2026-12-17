@@ -12,6 +12,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from . import textsafe
 from .errors import ValidationError
 
 MESSAGE_TYPES = (
@@ -27,8 +28,10 @@ MESSAGE_TYPES = (
     "note",
 )
 
-AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+AGENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
 SUBJECT_PREFIX = "cpeer.msg"
 
 
@@ -53,17 +56,40 @@ def validate(envelope: Any) -> dict[str, Any]:
             f"{'/'.join(map(str, e.absolute_path)) or '<root>'}: {e.message}" for e in errors
         )
         raise ValidationError(f"invalid message envelope: {problems}")
+    _strict(envelope)
     return envelope
 
 
+def _strict(env: dict[str, Any]) -> None:
+    """Full-match checks. Python's re.search lets '$' match before a trailing newline, so the schema
+    patterns alone would accept values such as 'claude\\n'."""
+    checks = [
+        ("id", UUID_RE, env["id"]),
+        ("ts", TS_RE, env["ts"]),
+        ("from", AGENT_RE, env["from"]),
+        ("project", TOKEN_RE, env["project"]),
+        ("thread", TOKEN_RE, env["thread"]),
+    ]
+    if env["to"] != "*":
+        checks.append(("to", AGENT_RE, env["to"]))
+    if env["reply_to"] is not None:
+        checks.append(("reply_to", UUID_RE, env["reply_to"]))
+    for name, regex, value in checks:
+        if not regex.fullmatch(value):
+            raise ValidationError(f"invalid message envelope: {name}: {value!r} is not valid")
+    textsafe.check(env["body"], "body", multiline=True)
+    for ref in env["refs"]:
+        textsafe.check(ref, "ref", multiline=False)
+
+
 def check_agent(agent: str, what: str = "agent id") -> str:
-    if not isinstance(agent, str) or not AGENT_RE.match(agent):
+    if not isinstance(agent, str) or not AGENT_RE.fullmatch(agent):
         raise ValidationError(f"invalid {what} {agent!r}: use lowercase letters, digits, '-' or '_'")
     return agent
 
 
 def check_token(value: str, what: str) -> str:
-    if not isinstance(value, str) or not TOKEN_RE.match(value):
+    if not isinstance(value, str) or not TOKEN_RE.fullmatch(value):
         raise ValidationError(f"invalid {what} {value!r}: use letters, digits, '-' or '_' (no dots)")
     return value
 

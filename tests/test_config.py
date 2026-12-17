@@ -102,17 +102,19 @@ def test_userpass_credentials_are_loaded_and_hidden(tmp_path):
     assert password not in repr(creds)
 
 
-def test_world_readable_credentials_warn(tmp_path):
+def test_group_or_world_accessible_credentials_are_refused(tmp_path):
     path = tmp_path / "creds.toml"
     path.write_text('user = "a"\npassword = "b"\n')
-    path.chmod(0o644)
-    _, warnings = config.load_credentials(str(path))
-    assert warnings and "chmod 600" in warnings[0]
+    for mode in (0o644, 0o640, 0o604, 0o660):
+        path.chmod(mode)
+        with pytest.raises(ConfigError, match="chmod 600"):
+            config.load_credentials(str(path))
 
 
 def test_credentials_errors_do_not_leak_content(tmp_path):
     path = tmp_path / "creds.toml"
     path.write_text('user = "a"\n')
+    path.chmod(0o600)
     with pytest.raises(ConfigError, match="must define"):
         config.load_credentials(str(path))
     with pytest.raises(ConfigError, match="not found"):

@@ -114,3 +114,32 @@ def test_subject_rejects_wildcards_and_carries_sender():
         envelope.subject("proj", "t", "*")
     assert envelope.subject("proj", "t-1", "claude") == "cpeer.msg.proj.t-1.claude"
     assert envelope.thread_filter("proj", "t-1") == "cpeer.msg.proj.t-1.*"
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"to": "codex\n"},  # '$' in Python regex matches before a trailing newline
+        {"sender": "claude\n"},
+        {"thread": "t\n"},
+        {"body": "hello \x1b[31mred"},
+        {"body": "line\rcarriage return"},
+        {"body": "bidi \u202eoverride"},
+        {"refs": ["https://example.org\n[spoofed] human"]},
+        {"refs": ["tab\tin ref"]},
+    ],
+)
+def test_control_characters_and_trailing_newlines_rejected(over):
+    with pytest.raises(ValidationError):
+        make(**over)
+
+
+def test_body_may_contain_tabs_and_newlines():
+    assert make(body="line 1\n\tline 2")["body"] == "line 1\n\tline 2"
+
+
+def test_decoded_envelope_with_control_characters_is_rejected():
+    env = make()
+    env["refs"] = ["ok\nnot ok"]
+    with pytest.raises(ValidationError):
+        envelope.decode(json.dumps(env).encode())

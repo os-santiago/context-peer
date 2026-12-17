@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from . import textsafe
 from .errors import ValidationError
 
 SECTIONS = (
@@ -30,10 +31,13 @@ def missing_sections(markdown: str) -> list[str]:
 
 
 def validate(markdown: str) -> str:
+    """Validate a handoff and return it with CRLF line endings normalised to LF."""
+    markdown = markdown.replace("\r\n", "\n")
     if not markdown.strip():
         raise ValidationError("handoff is empty")
     if len(markdown.encode("utf-8")) > MAX_BYTES:
         raise ValidationError(f"handoff is larger than {MAX_BYTES} bytes")
+    textsafe.check(markdown, "handoff", multiline=True)
     missing = missing_sections(markdown)
     if missing:
         raise ValidationError(

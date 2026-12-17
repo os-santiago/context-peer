@@ -43,3 +43,10 @@ def test_empty_and_oversized_rejected():
         handoff.validate("  \n")
     with pytest.raises(ValidationError, match="larger"):
         handoff.validate(handoff.TEMPLATE + "x" * handoff.MAX_BYTES)
+
+
+def test_control_characters_rejected_and_crlf_normalized():
+    with pytest.raises(ValidationError, match="control"):
+        handoff.validate(handoff.TEMPLATE + "\x1b[2K")
+    crlf = handoff.TEMPLATE.replace("\n", "\r\n")
+    assert handoff.validate(crlf) == handoff.TEMPLATE

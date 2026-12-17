@@ -21,7 +21,7 @@ B32 = string.ascii_uppercase + "234567"
 B64URL = ALNUM + "-_"
 
 POSITIVE = {
-    "github-token": [
+    "github-token-plain": [
         "gh" + "p_" + rand(ALNUM, 36),
         "use gh" + "o_" + rand(ALNUM, 36) + " now",
         "gh" + "s_" + rand(ALNUM, 40),
@@ -39,12 +39,21 @@ POSITIVE = {
     "kubeconfig-client-key-data": ["    client-key" + "-data: " + rand(ALNUM, 40)],
     "secret-assignment": ["pass" + "word=" + rand(ALNUM, 12), "TOKEN = '" + rand(ALNUM, 10) + "'"],
     "secret-quoted-field": ['{"pass' + 'word": "' + rand(ALNUM, 10) + '"}'],
+    "secret-yaml-field": ["db:\n  pass" + "word: " + rand(ALNUM, 14), "api_key: " + rand(ALNUM, 24)],
+    "authorization-header": ["Authorization: Bearer " + rand(ALNUM, 30)],
+    "bearer-token": ["curl -H 'x: bearer " + rand(ALNUM, 32) + "'"],
+    # NFKC folds fullwidth characters, and zero-width characters are stripped before scanning.
+    "github-token": [
+        "".join(chr(ord(c) + 0xFEE0) if c.isalnum() else c for c in "gh" + "p_" + rand(ALNUM, 36)),
+        "\u200b".join("gh" + "p_" + rand(ALNUM, 36)),
+    ],
 }
 
 
-@pytest.mark.parametrize(
-    ("rule", "text"), [(rule, text) for rule, texts in POSITIVE.items() for text in texts]
-)
+CASES = [(rule.removesuffix("-plain"), text) for rule, texts in POSITIVE.items() for text in texts]
+
+
+@pytest.mark.parametrize(("rule", "text"), CASES)
 def test_detects_secret(rule, text):
     findings = secret_guard.scan(text)
     assert rule in {f.rule for f in findings}
@@ -62,6 +71,9 @@ def test_detects_secret(rule, text):
         "password: <redacted>",
         "## Evidencia\n- pytest: 42 passed\n",
         "eyJ alone is not a token",
+        "token: see vault",
+        "password: ${DB_PASSWORD}",
+        "The bearer of this message is the reviewer",
     ],
 )
 def test_ordinary_text_passes(text):
@@ -77,3 +89,11 @@ def test_error_never_echoes_the_value_and_reports_line():
     assert value not in msg
     assert "github-token (line 2)" in msg
     assert "handoff" in msg
+
+
+def test_token_split_across_refs_is_caught():
+    token = "gh" + "p_" + rand(ALNUM, 36)
+    parts = ["see the ref", "https://example.org/?q=" + token[:20], token[20:]]
+    with pytest.raises(SecretDetectedError, match="across fields"):
+        secret_guard.ensure_clean_parts(parts)
+    secret_guard.ensure_clean_parts(["plain body", "https://example.org/pull/1"])

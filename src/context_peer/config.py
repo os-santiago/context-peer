@@ -153,6 +153,8 @@ class Credentials:
 def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
     """Load credentials from a file. Returns (credentials, warnings).
 
+    The file must not be accessible by group or others (mode 600 or stricter).
+
     Supported formats:
       * ``*.creds`` - a NATS decentralized-auth credentials file (JWT + NKey seed).
       * ``*.nk``    - an NKey seed file (needs the ``nkeys`` extra).
@@ -166,7 +168,9 @@ def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
         raise ConfigError(f"credentials file not found: {p}")
     mode = p.stat().st_mode
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        warnings.append(f"credentials file {p} is readable by group/others; run: chmod 600 {p}")
+        raise ConfigError(
+            f"refusing credentials file {p}: it is accessible by group/others; run: chmod 600 {p}"
+        )
     if p.suffix == ".creds":
         return Credentials("creds", path=str(p)), warnings
     if p.suffix == ".nk":

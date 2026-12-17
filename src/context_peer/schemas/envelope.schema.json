@@ -4,7 +4,18 @@
   "title": "context-peer message envelope",
   "type": "object",
   "additionalProperties": false,
-  "required": ["id", "ts", "from", "to", "project", "thread", "type", "body", "refs", "reply_to"],
+  "required": [
+    "id",
+    "ts",
+    "from",
+    "to",
+    "project",
+    "thread",
+    "type",
+    "body",
+    "refs",
+    "reply_to"
+  ],
   "properties": {
     "id": {
       "type": "string",
@@ -15,12 +26,25 @@
       "description": "UTC timestamp, RFC 3339 with a Z suffix.",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
     },
-    "from": { "$ref": "#/$defs/agent" },
-    "to": {
-      "anyOf": [{ "$ref": "#/$defs/agent" }, { "const": "*" }]
+    "from": {
+      "$ref": "#/$defs/agent"
     },
-    "project": { "$ref": "#/$defs/token" },
-    "thread": { "$ref": "#/$defs/token" },
+    "to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/agent"
+        },
+        {
+          "const": "*"
+        }
+      ]
+    },
+    "project": {
+      "$ref": "#/$defs/token"
+    },
+    "thread": {
+      "$ref": "#/$defs/token"
+    },
     "type": {
       "enum": [
         "claim",
@@ -35,15 +59,29 @@
         "note"
       ]
     },
-    "body": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "^[^\u0000-\b\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]*$",
+      "description": "Short text. Tab and newline are the only control characters allowed."
+    },
     "refs": {
       "type": "array",
       "maxItems": 20,
-      "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500,
+        "pattern": "^[^\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]+$",
+        "description": "URL, commit or PR reference: a single line without control characters."
+      }
     },
     "reply_to": {
       "anyOf": [
-        { "type": "null" },
+        {
+          "type": "null"
+        },
         {
           "type": "string",
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -62,5 +100,6 @@
       "description": "A single NATS subject token: letters, digits, '-' or '_'.",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
     }
-  }
+  },
+  "description": "Patterns use ECMA-262 semantics (no trailing newline after '$'). The reference implementation also applies them as full matches."
 }
