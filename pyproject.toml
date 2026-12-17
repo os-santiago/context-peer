@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.25,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -24,8 +24,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-nkeys = ["nkeys>=0.2"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6"]
+nkeys = ["nkeys>=0.2,<1"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "ruff>=0.6,<1"]
 
 [project.scripts]
 cpeer = "context_peer.cli:main"

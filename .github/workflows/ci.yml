@@ -54,7 +54,7 @@ jobs:
           python-version: "3.12"
       - name: Start NATS JetStream
         run: |
-          docker run -d --rm --name cpeer-test-nats -p 127.0.0.1:14222:4222 docker.io/library/nats:2.15.4 -js
+          docker run -d --rm --name cpeer-test-nats -p 127.0.0.1:14222:4222 docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -js
           for i in $(seq 1 30); do
             docker logs cpeer-test-nats 2>&1 | grep -q "Server is ready" && break
             sleep 1
@@ -67,7 +67,7 @@ jobs:
           docker run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
             -v "$RUNNER_TEMP/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro" \
             -v "$RUNNER_TEMP/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro" \
-            docker.io/library/nats:2.15.4 -c /etc/nats/nats.conf
+            docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats.conf
           for i in $(seq 1 30); do
             docker logs cpeer-test-auth 2>&1 | grep -q "Server is ready" && break
             sleep 1
@@ -78,7 +78,7 @@ jobs:
         env:
           CPEER_TEST_NATS_URL: nats://127.0.0.1:14222
           CPEER_TEST_AUTH_NATS_URL: nats://127.0.0.1:14223
-          CPEER_TEST_AUTH_SECRETS: ${{ runner.temp }}/cpeer-auth/secrets
+          CPEER_TEST_AUTH_DIR: ${{ runner.temp }}/cpeer-auth
         run: pytest -v
       - name: Stop NATS and remove generated credentials
         if: always()

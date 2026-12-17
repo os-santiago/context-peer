@@ -1,30 +1,33 @@
 #!/usr/bin/env sh
-# Generate deploy/auth.conf (hub side) and one client credentials file per user in
-# deploy/secrets/<user>.toml.
+# Generate deploy/auth.conf (hub side) and client credentials files.
 #
 #   ./gen-auth.sh claude codex
 #
-# * auth.conf holds only bcrypt hashes. The plaintext password exists only in the
-#   user's client credentials file (mode 600); copy it to that machine over a secure
-#   channel and keep it at mode 600. Passwords are never printed.
-# * A `human` user is always created. It is the operator's identity: the only one
-#   whose messages may carry approval meaning, and the only one allowed to create
-#   the stream and buckets (run `cpeer init` with it once, on the hub).
-# * Each user may publish messages only as itself (cpeer.msg.*.*.<user>) and may
-#   write only its own inbox state, presence and handoff keys.
-# * Existing passwords are kept, so re-running with an extra name adds that user
-#   without rotating the others.
+# * auth.conf holds only bcrypt hashes. Plaintext passwords exist only in the client
+#   credentials files (mode 600): agents in deploy/secrets/<agent>.toml, the operator in
+#   $CPEER_HUMAN_DIR/human.toml (default deploy/human/), kept apart from agent secrets.
+#   Copy each file to its owner over a secure channel. Passwords are never printed.
+# * The `human` user is the operator: the only identity whose messages may carry approval
+#   meaning, the only one that may write <project>.context, and the only one that may
+#   create the stream, buckets and inbox consumers (`cpeer admin provision`). Run it
+#   under a different Unix user or machine than any agent, so no agent can read its file.
+# * Every user may publish messages only as itself (cpeer.msg.*.*.<user>), receive replies
+#   only on _INBOX_<user>.>, read and ack only its own inbox consumer, and write only its
+#   own inbox, presence, handoff and decision keys, plus <project>.environment.
+# * Existing passwords are kept, so re-running with an extra name adds that user without
+#   rotating the others.
 #
-# bcrypt hashing uses `htpasswd` (apache2-utils / httpd-tools) when installed,
-# otherwise the official httpd image through podman or docker.
+# bcrypt hashing uses `htpasswd` (apache2-utils / httpd-tools) when installed, otherwise
+# the official httpd image through podman or docker.
 set -eu
 
 cd "$(dirname "$0")"
 [ "$#" -ge 1 ] || { echo "usage: $0 AGENT [AGENT...]" >&2; exit 2; }
 
-HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine"
+HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34"
+HUMAN_DIR="${CPEER_HUMAN_DIR:-human}"
 umask 077
-mkdir -p secrets
+mkdir -p secrets "$HUMAN_DIR"
 
 valid_id() {
   case "$1" in
@@ -33,17 +36,19 @@ valid_id() {
   [ "${#1}" -le 64 ]
 }
 
-# Users: human first, then those with existing credentials, then the arguments.
-users="human"
-add_user() { case " $users " in *" $1 "*) ;; *) users="$users $1" ;; esac; }
+# Agents: those with existing credentials, then the arguments. All names are validated,
+# including file names already in secrets/.
+agents=""
+add_agent() {
+  valid_id "$1" || { echo "invalid id: '$1' (lowercase letters, digits, - or _; max 64)" >&2; exit 2; }
+  [ "$1" != "human" ] || { echo "'human' is reserved for the operator; it is always generated" >&2; exit 2; }
+  case " $agents " in *" $1 "*) ;; *) agents="$agents $1" ;; esac
+}
 for f in secrets/*.toml; do
   [ -e "$f" ] || continue
-  add_user "$(basename "$f" .toml)"
+  add_agent "$(basename "$f" .toml)"
 done
-for a in "$@"; do
-  valid_id "$a" || { echo "invalid id: $a (lowercase letters, digits, - or _)" >&2; exit 2; }
-  add_user "$a"
-done
+for a in "$@"; do add_agent "$a"; done
 
 gen_password() {
   # 32 random bytes, URL-safe, no quotes or backslashes.
@@ -65,6 +70,53 @@ bcrypt() {
   printf '%s' "$1" | $hasher -niBC 11 user | sed -n 's/^user://p' | tr -d '\r'
 }
 
+user_block() {
+  # $1 = user, $2 = credentials file, $3 = extra publish permissions (operator only)
+  u="$1"; creds="$2"
+  if [ ! -s "$creds" ]; then
+    printf 'user = "%s"\npassword = "%s"\n' "$u" "$(gen_password)" > "$creds"
+    echo "created $creds" >&2
+  fi
+  pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
+  [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
+  hash=$(bcrypt "$pass")
+  case "$hash" in
+    '$2'*) ;;
+    *) echo "bcrypt hashing failed for $u" >&2; exit 1 ;;
+  esac
+  cat <<CONF
+    {
+      user: "$u"
+      password: "$hash"
+      permissions: {
+        publish: {
+          # Allow-list only. No consumer creation (a consumer's delivery subject is not checked
+          # against publish permissions), no deletes or purges, nothing of other users.
+          allow: [
+            "cpeer.msg.*.*.$u",
+            "\$JS.API.INFO", "\$JS.API.STREAM.INFO.*", "\$JS.API.STREAM.MSG.GET.*", "\$JS.API.DIRECT.GET.>",
+            "\$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-$u",
+            "\$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-$u",
+            "\$JS.ACK.CPEER_MSG.inbox-$u.>",
+            "\$KV.CPEER_INBOX.$u.>", "\$KV.CPEER_PRESENCE.$u",
+            "\$KV.CPEER_CTX.*.environment",
+            "\$KV.CPEER_LOG.*.handoff.*.$u", "\$KV.CPEER_LOG.*.decision.*.*.$u"$3
+          ]
+        }
+        subscribe: { allow: ["_INBOX_$u.>"] }
+      }
+    }
+CONF
+}
+
+HUMAN_EXTRA=',
+            "$KV.CPEER_CTX.*.context",
+            "$JS.API.STREAM.CREATE.CPEER_MSG", "$JS.API.STREAM.CREATE.KV_CPEER_CTX",
+            "$JS.API.STREAM.CREATE.KV_CPEER_LOG", "$JS.API.STREAM.CREATE.KV_CPEER_INBOX",
+            "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE",
+            "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",
+            "$JS.API.CONSUMER.DELETE.CPEER_MSG.*"'
+
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp"' EXIT
 {
@@ -72,54 +124,18 @@ trap 'rm -f "$tmp"' EXIT
   echo "# user's client credentials file. Keep this file private and never commit it."
   echo "authorization {"
   echo "  users = ["
-  for u in $users; do
-    creds="secrets/$u.toml"
-    if [ ! -s "$creds" ]; then
-      printf 'user = "%s"\npassword = "%s"\n' "$u" "$(gen_password)" > "$creds"
-      echo "created $creds" >&2
-    fi
-    pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
-    [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
-    hash=$(bcrypt "$pass")
-    case "$hash" in
-      '$2'*) ;;
-      *) echo "bcrypt hashing failed for $u" >&2; exit 1 ;;
-    esac
-    provision=""
-    if [ "$u" = "human" ]; then
-      # Only the operator identity may create the stream and buckets.
-      provision=', "$JS.API.STREAM.CREATE.CPEER_MSG", "$JS.API.STREAM.CREATE.KV_CPEER_CTX",
-                  "$JS.API.STREAM.CREATE.KV_CPEER_INBOX", "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE"'
-    fi
-    cat <<CONF
-    {
-      user: "$u"
-      password: "$hash"
-      permissions: {
-        publish: {
-          # Allow-list only: messages as itself, read-only JetStream API, its own inbox
-          # consumer, and its own KV keys. Stream deletion, purges and other users'
-          # consumers or keys are not reachable.
-          allow: [
-            "cpeer.msg.*.*.$u",
-            "\$JS.API.INFO", "\$JS.API.STREAM.INFO.*", "\$JS.API.STREAM.MSG.GET.*", "\$JS.API.DIRECT.GET.>",
-            "\$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-$u",
-            "\$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.inbox-$u",
-            "\$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-$u",
-            "\$JS.ACK.CPEER_MSG.inbox-$u.>",
-            "\$KV.CPEER_INBOX.$u.>", "\$KV.CPEER_PRESENCE.$u",
-            "\$KV.CPEER_CTX.*.context", "\$KV.CPEER_CTX.*.environment",
-            "\$KV.CPEER_CTX.*.handoff.*.$u", "\$KV.CPEER_CTX.*.decision.*.*"$provision
-          ]
-        }
-        subscribe: { allow: ["_INBOX.>"] }
-      }
-    }
-CONF
+  user_block human "$HUMAN_DIR/human.toml" "$HUMAN_EXTRA"
+  for a in $agents; do
+    user_block "$a" "secrets/$a.toml" ""
   done
   echo "  ]"
   echo "}"
 } > "$tmp"
 mv "$tmp" auth.conf
-chmod 600 auth.conf secrets/*.toml
-echo "wrote auth.conf (bcrypt) for: $users" >&2
+chmod 600 auth.conf secrets/*.toml "$HUMAN_DIR/human.toml"
+echo "wrote auth.conf (bcrypt) for: human$agents" >&2
+cat >&2 <<WARN
+WARNING: $HUMAN_DIR/human.toml is the operator's credential. It can approve, write the
+project context and provision the hub. Move it to the operator's own Unix account or machine
+(mode 600) and never place it where an agent process can read it.
+WARN

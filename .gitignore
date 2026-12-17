@@ -10,6 +10,7 @@ build/
 *.creds
 *.nk
 deploy/secrets/
+deploy/human/
 deploy/tls/*.pem
 deploy/tls/*.key
 deploy/auth.conf
