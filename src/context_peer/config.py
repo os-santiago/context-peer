@@ -31,6 +31,7 @@ ENV_VARS = {
     "tls_key": "CPEER_TLS_KEY",
     "trusted_keys": "CPEER_TRUSTED_KEYS",
     "max_message_age_days": "CPEER_MAX_MESSAGE_AGE_DAYS",
+    "issue_repos": "CPEER_ISSUE_REPOS",
 }
 DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
 
@@ -54,6 +55,7 @@ class Config:
     tls_key: str | None = None
     trusted_keys: str | None = None
     max_message_age_days: int = DEFAULT_MAX_MESSAGE_AGE_DAYS
+    issue_repos: dict[str, str] | None = None  # project -> OWNER/REPO whose issues it follows
     source: str = field(default="defaults", compare=False)
 
     def require_agent(self) -> str:
@@ -80,12 +82,33 @@ class Config:
         for key, value in self.public_dict().items():
             if value is None:
                 continue
-            if isinstance(value, int):
+            if isinstance(value, dict):  # issue_repos: keys are project tokens, values OWNER/REPO
+                inner = ", ".join(f'{k} = "{v}"' for k, v in sorted(value.items()))
+                lines.append(f"{key} = {{ {inner} }}")
+            elif isinstance(value, int):
                 lines.append(f"{key} = {value}")
             else:
                 escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
                 lines.append(f'{key} = "{escaped}"')
         return "\n".join(lines) + "\n"
+
+
+def _issue_repos(value: Any, origin: str) -> dict[str, str]:
+    """{project: OWNER/REPO} from a TOML table, or "proj=owner/repo,proj2=owner/repo" (environment)."""
+    from .work import check_repo
+
+    if isinstance(value, str):
+        pairs = [p.split("=", 1) for p in value.split(",") if p.strip()]
+        if any(len(p) != 2 for p in pairs):
+            raise ConfigError(f"{origin}: issue_repos must look like project=OWNER/REPO[,project=OWNER/REPO]")
+        value = {k.strip(): v.strip() for k, v in pairs}
+    if not isinstance(value, dict):
+        raise ConfigError(f'{origin}: issue_repos must be a table of project = "OWNER/REPO"')
+    out = {}
+    for project, repo in value.items():
+        check_token(project, "project")
+        out[project] = check_repo(str(repo), f"{origin}: issue_repos.{project}")
+    return out
 
 
 def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
@@ -109,6 +132,8 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
             raise ConfigError(
                 f"{origin}: the server URL must not embed credentials; use a credentials file instead"
             )
+    if "issue_repos" in out:
+        out["issue_repos"] = _issue_repos(out["issue_repos"], origin)
     for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
         if out.get(key):
             out[key] = str(Path(str(out[key])).expanduser())
