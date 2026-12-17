@@ -97,3 +97,10 @@ def test_token_split_across_refs_is_caught():
     with pytest.raises(SecretDetectedError, match="across fields"):
         secret_guard.ensure_clean_parts(parts)
     secret_guard.ensure_clean_parts(["plain body", "https://example.org/pull/1"])
+
+
+def test_token_split_into_bare_refs_is_caught():
+    """C1 audit: refs ["see", "ghp_<head>", "<tail>"] must be caught even though no single ref is a token."""
+    token = "gh" + "p_" + rand(ALNUM, 36)
+    with pytest.raises(SecretDetectedError, match="across fields"):
+        secret_guard.ensure_clean_parts(["see", token[:12], token[12:]])

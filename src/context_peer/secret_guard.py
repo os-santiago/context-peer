@@ -88,12 +88,15 @@ def ensure_clean(text: str, where: str = "content") -> None:
 
 
 def ensure_clean_parts(parts: Iterable[str], where: str = "content") -> None:
-    """Scan each part, plus all parts concatenated, so a token split across fields is still caught."""
+    """Scan each part on its own, then every run of consecutive parts concatenated from each part
+    onwards. A token split across fields is caught even when the field before it would otherwise
+    glue onto the token's prefix (for example 'see' + 'ghp_...' + '...')."""
     parts = list(parts)
     findings = {f for part in parts for f in scan(part)}
     if len(parts) > 1:
         seen = {f.rule for f in findings}
-        findings |= {Finding(f.rule, 0) for f in scan("".join(parts)) if f.rule not in seen}
+        for start in range(len(parts) - 1):
+            findings |= {Finding(f.rule, 0) for f in scan("".join(parts[start:])) if f.rule not in seen}
     findings = sorted(findings, key=lambda f: (f.line, f.rule))
     if findings:
         detail = ", ".join(
