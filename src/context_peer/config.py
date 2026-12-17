@@ -133,11 +133,25 @@ def load(path: Path | None = None, overrides: dict[str, Any] | None = None) -> C
     if overrides:
         values.update(_coerce({k: v for k, v in overrides.items() if v is not None}, "arguments"))
     cfg = Config(**values, source=" + ".join(sources) or "defaults")
+    check_tls_settings(cfg)
     if cfg.agent:
         check_agent(cfg.agent)
     if cfg.project:
         check_token(cfg.project, "project")
     return cfg
+
+
+def check_tls_settings(cfg: Config) -> None:
+    """TLS material means the hub must be reached over TLS: refuse a nats:// URL rather than rely on
+    the client library upgrading it, so the configuration says what actually happens."""
+    if (cfg.tls_cert is None) != (cfg.tls_key is None):
+        raise ConfigError("tls_cert and tls_key go together: set both (the client certificate and its key)")
+    configured = [k for k in ("tls_ca", "tls_cert") if getattr(cfg, k)]
+    if configured and urlsplit(cfg.server).scheme != "tls":
+        raise ConfigError(
+            f"{' and '.join(configured)} {'are' if len(configured) > 1 else 'is'} configured, "
+            f"so the server URL must use tls:// (got {cfg.server}); for example: cpeer init --server tls://HUB:4222"
+        )
 
 
 def write(cfg: Config, path: Path | None = None) -> Path:

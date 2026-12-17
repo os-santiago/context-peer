@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, handoff
+from . import __version__, bundle, handoff, tlsinfo
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -100,8 +100,26 @@ def cmd_init(args: argparse.Namespace) -> int:
         "project": args.project,
         "max_thread_messages": args.max_thread_messages,
         "tls_ca": args.tls_ca,
+        "tls_cert": args.tls_cert,
+        "tls_key": args.tls_key,
         "trusted_keys": args.trusted_keys,
     }
+    if args.bundle:
+        clash = [
+            k
+            for k in ("agent", "credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys")
+            if overrides[k]
+        ]
+        if clash:
+            raise CpeerError(f"--bundle provides {', '.join(clash)}; do not pass them as well")
+        found, warnings = bundle.read(Path(args.bundle).expanduser())
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        installed = bundle.install(found, path.parent, force=args.force)
+        overrides.update({k: v for k, v in installed.items() if overrides.get(k) is None})
+        print(f"installed the bundle for '{found.agent}' in {path.parent}")
+    elif args.force:
+        raise CpeerError("--force only applies to --bundle")
     cfg = load(path, overrides)
     if any(v is not None for v in overrides.values()) or not path.exists():
         cfg.require_agent()
@@ -111,6 +129,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"using {path}")
     for key, value in cfg.public_dict().items():
         print(f"  {key} = {value}")
+    if args.bundle:
+        print(f"the bundle {args.bundle} holds your credentials: delete it once this works", file=sys.stderr)
     if args.no_connect:
         return 0
 
@@ -121,6 +141,21 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 0
 
     return asyncio.run(_with_peer(cfg, run))
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    out = bundle.create(
+        args.agent,
+        args.server,
+        Path(args.hub_dir).expanduser(),
+        output=Path(args.output).expanduser() if args.output else None,
+        project=args.project,
+        credentials=Path(args.credentials).expanduser() if args.credentials else None,
+        tls=not args.no_tls,
+    )
+    print(f"wrote {out} (mode 600). Move it to {args.agent}'s machine over a secure channel, then run there:")
+    print(f"  cpeer init --bundle {out.name}")
+    return 0
 
 
 def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
@@ -145,6 +180,12 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
 def cmd_config(args: argparse.Namespace, cfg: Config) -> int:
     print(f"# source: {cfg.source}")
     print(cfg.to_toml(), end="")
+    for key, what in (("tls_ca", "CA"), ("tls_cert", "client certificate")):
+        if path := getattr(cfg, key):
+            try:
+                print(f"# {key}: {what} {tlsinfo.read_cert(path, what).describe()}")
+            except CpeerError as exc:
+                print(f"# {key}: {exc}")
     return 0
 
 
@@ -320,7 +361,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-thread-messages", type=int, help="turn limit: your own messages per thread (default 40)"
     )
     s.add_argument("--tls-ca", help="CA bundle to verify the hub's TLS certificate")
+    s.add_argument("--tls-cert", help="client certificate for a hub that requires one (mTLS)")
+    s.add_argument("--tls-key", help="private key of the client certificate (mode 600)")
     s.add_argument("--trusted-keys", help="pinned public keys file from the operator (trusted_keys.toml)")
+    s.add_argument(
+        "--bundle", help="install an onboarding bundle from the operator (cpeer admin bundle) and use it"
+    )
+    s.add_argument(
+        "--force", action="store_true", help="with --bundle: replace different files installed earlier"
+    )
     s.add_argument("--no-connect", action="store_true", help="only write the config")
 
     sub.add_parser("config", help="show the effective configuration (credentials are never shown)")
@@ -402,6 +451,21 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("agents", nargs="*", metavar="AGENT", help="agents that need an inbox")
     g = asub.add_parser("reset-inbox", help="recreate an agent's inbox consumer after the last ack")
     g.add_argument("agent")
+    g = asub.add_parser(
+        "bundle",
+        help="write one onboarding file for an agent (local only: run in the hub directory, no connection)",
+    )
+    g.add_argument("agent")
+    g.add_argument(
+        "--server", required=True, help="hub URL as the agent reaches it, e.g. tls://192.168.1.10:4222"
+    )
+    g.add_argument("--project", help="default project for the agent")
+    g.add_argument(
+        "--hub-dir", default=".", help="directory with gen-auth.sh and gen-tls.sh output (default .)"
+    )
+    g.add_argument("--credentials", help="credentials file (default HUB_DIR/secrets/AGENT.toml)")
+    g.add_argument("--no-tls", action="store_true", help="hub without TLS: leave out the certificates")
+    g.add_argument("-o", "--output", help="output file (default AGENT.cpeer-bundle.tar); never overwritten")
 
     sub.add_parser("mcp", help="run the MCP server over stdio")
     return p
@@ -429,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "init":
             return cmd_init(args)
+        if args.command == "admin" and args.admin_cmd == "bundle":
+            return cmd_bundle(args)
         cfg = load(Path(args.config).expanduser() if args.config else None)
         return COMMANDS[args.command](args, cfg)
     except CpeerError as exc:

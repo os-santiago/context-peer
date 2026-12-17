@@ -51,7 +51,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.13"
       - name: Start NATS JetStream
         run: |
           docker run -d --rm --name cpeer-test-nats -p 127.0.0.1:14222:4222 docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -js
@@ -73,15 +73,33 @@ jobs:
             sleep 1
           done
           docker logs cpeer-test-auth 2>&1 | tail -n 3
+      - name: Start a TLS hub that requires client certificates (deploy/nats-tls.conf)
+        run: |
+          cp -r deploy "$RUNNER_TEMP/cpeer-tls"
+          "$RUNNER_TEMP/cpeer-tls/gen-auth.sh" claude codex
+          "$RUNNER_TEMP/cpeer-tls/gen-tls.sh" --ip 127.0.0.1 human claude codex
+          docker run -d --rm --name cpeer-test-tls -p 127.0.0.1:14224:4222 \
+            -v "$RUNNER_TEMP/cpeer-tls/nats.conf:/etc/nats/nats.conf:ro" \
+            -v "$RUNNER_TEMP/cpeer-tls/nats-tls.conf:/etc/nats/nats-tls.conf:ro" \
+            -v "$RUNNER_TEMP/cpeer-tls/auth.conf:/etc/nats/auth.conf:ro" \
+            -v "$RUNNER_TEMP/cpeer-tls/tls:/etc/nats/tls:ro" \
+            docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats-tls.conf
+          for i in $(seq 1 30); do
+            docker logs cpeer-test-tls 2>&1 | grep -q "Server is ready" && break
+            sleep 1
+          done
+          docker logs cpeer-test-tls 2>&1 | tail -n 3
       - run: pip install -e '.[dev]'
       - name: Integration and MCP tests
         env:
           CPEER_TEST_NATS_URL: nats://127.0.0.1:14222
           CPEER_TEST_AUTH_NATS_URL: nats://127.0.0.1:14223
           CPEER_TEST_AUTH_DIR: ${{ runner.temp }}/cpeer-auth
+          CPEER_TEST_TLS_NATS_URL: tls://127.0.0.1:14224
+          CPEER_TEST_TLS_DIR: ${{ runner.temp }}/cpeer-tls
         run: pytest -v
       - name: Stop NATS and remove generated credentials
         if: always()
         run: |
-          docker rm -f cpeer-test-nats cpeer-test-auth || true
-          rm -rf "$RUNNER_TEMP/cpeer-auth"
+          docker rm -f cpeer-test-nats cpeer-test-auth cpeer-test-tls || true
+          rm -rf "$RUNNER_TEMP/cpeer-auth" "$RUNNER_TEMP/cpeer-tls"

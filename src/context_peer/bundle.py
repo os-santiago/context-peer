@@ -1,0 +1,300 @@
+"""Onboarding bundles: one file per agent with everything its client needs.
+
+The operator runs ``cpeer admin bundle AGENT`` in the hub directory (after gen-auth.sh and
+gen-tls.sh) and moves the single mode-600 tarball to the agent's machine over a secure channel. The
+agent runs ``cpeer init --bundle FILE``, which checks the bundle and installs each file with the
+right mode next to its config.
+
+Nothing here prints secret material. Installation never extracts paths from the archive: only a
+fixed set of member names is accepted, each read into memory with a size limit, checked against the
+manifest digests, and written under names chosen by the client.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import stat
+import tarfile
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+
+from . import signing, tlsinfo
+from .config import load_credentials
+from .envelope import check_agent, check_token
+from .errors import ConfigError
+
+FORMAT = "context-peer-bundle"
+VERSION = 1
+MAX_MEMBER_BYTES = 256 * 1024
+MAX_MEMBERS = 16
+CREDENTIALS = "credentials.toml"
+TRUSTED = "trusted_keys.toml"
+CA, CERT, KEY = "ca.pem", "client-cert.pem", "client-key.pem"
+MANIFEST, README = "manifest.json", "README.txt"
+TLS_FILES = (CA, CERT, KEY)
+SECRET_FILES = (CREDENTIALS, KEY)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read(path: Path, what: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise ConfigError(f"{what} not found: {path}") from None
+    except OSError as exc:
+        raise ConfigError(f"{what} {path} cannot be read ({exc.strerror})") from None
+
+
+def _check_server(server: str, tls: bool) -> str:
+    if "@" in server or any(c.isspace() for c in server):
+        raise ConfigError("the server URL must be plain, e.g. tls://192.168.1.10:4222")
+    scheme = server.split("://", 1)[0] if "://" in server else ""
+    if tls and scheme != "tls":
+        raise ConfigError(f"a bundle with TLS files needs a tls:// server URL (got {server})")
+    if not tls and scheme not in ("nats", "tls"):
+        raise ConfigError(f"the server URL must start with nats:// or tls:// (got {server})")
+    return server
+
+
+def _check_consistency(agent: str, files: dict[str, bytes], where: str) -> None:
+    """The pieces must belong together: credentials for this agent, its public key pinned in the
+    trusted keys, and a client certificate for this agent issued by the bundled CA."""
+    try:
+        creds = tomllib.loads(files[CREDENTIALS].decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise ConfigError(f"{where}: the credentials file is not valid TOML") from None
+    if creds.get("user") != agent:
+        raise ConfigError(f"{where}: the credentials file is not for '{agent}'")
+    seed = creds.get("signing_key")
+    if not isinstance(seed, str) or not seed:
+        raise ConfigError(f"{where}: the credentials file has no signing_key (re-run gen-auth.sh)")
+    try:
+        trusted = tomllib.loads(files[TRUSTED].decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise ConfigError(f"{where}: trusted_keys.toml is not valid TOML") from None
+    if trusted.get(agent) != signing.Signer.from_seed(agent, seed).public_key_line():
+        raise ConfigError(
+            f"{where}: trusted_keys.toml does not pin the signing key of '{agent}' "
+            "(stale file? re-run gen-auth.sh)"
+        )
+    if CA not in files:
+        return
+    try:
+        ca = x509.load_pem_x509_certificate(files[CA])
+        cert = x509.load_pem_x509_certificate(files[CERT])
+        key = serialization.load_pem_private_key(files[KEY], password=None)
+    except (ValueError, TypeError):
+        raise ConfigError(f"{where}: the CA, client certificate or key is not valid PEM") from None
+    try:
+        cert.verify_directly_issued_by(ca)
+    except (InvalidSignature, ValueError, TypeError) as exc:
+        raise ConfigError(f"{where}: the client certificate was not issued by the bundled CA") from exc
+    pub = serialization.PublicFormat.SubjectPublicKeyInfo
+    enc = serialization.Encoding.DER
+    if key.public_key().public_bytes(enc, pub) != cert.public_key().public_bytes(enc, pub):
+        raise ConfigError(f"{where}: the client key does not match the client certificate")
+    names = [a.value for a in cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)]
+    if names != [agent]:
+        raise ConfigError(f"{where}: the client certificate is not for '{agent}'")
+
+
+def _readme(agent: str, server: str, project: str | None, tls: bool, filename: str) -> str:
+    line = f"cpeer init --bundle {filename}"
+    return (
+        f"context-peer onboarding bundle for agent '{agent}'\n"
+        f"Hub: {server}\n\n"
+        "This file contains the agent's hub password, its signing key"
+        f"{' and its TLS client key' if tls else ''}.\n"
+        "Keep it private (mode 600) and delete it once installed.\n\n"
+        "Install (Python 3.11+ client, e.g. pipx install context-peer):\n\n"
+        f"    {line}\n\n"
+        "It installs the files next to the client config (~/.config/context-peer by default), with\n"
+        "private files mode 600, writes the config and checks the connection. Options:\n"
+        "--config PATH for another config file, --no-connect to skip the check, --project P for the\n"
+        "default project, --force to replace different files installed earlier.\n\n"
+        "Keep the files in a POSIX filesystem (on WSL2: under ~, never /mnt/c).\n"
+    )
+
+
+def create(
+    agent: str,
+    server: str,
+    hub_dir: Path,
+    output: Path | None = None,
+    project: str | None = None,
+    credentials: Path | None = None,
+    tls: bool = True,
+) -> Path:
+    """Write AGENT.cpeer-bundle.tar (mode 600, never overwriting). Returns its path."""
+    check_agent(agent)
+    if project:
+        check_token(project, "project")
+    _check_server(server, tls)
+    cred_path = credentials or hub_dir / "secrets" / f"{agent}.toml"
+    load_credentials(str(cred_path))  # exists, mode 600, parses
+    files = {
+        CREDENTIALS: _read(cred_path, "credentials file"),
+        TRUSTED: _read(hub_dir / TRUSTED, "trusted keys"),
+    }
+    if tls:
+        cert_path = hub_dir / "pki" / "clients" / f"{agent}-cert.pem"
+        key_path = hub_dir / "pki" / "clients" / f"{agent}-key.pem"
+        tlsinfo.check_private_key(str(key_path))
+        files[CA] = _read(hub_dir / "tls" / CA, "CA certificate (run gen-tls.sh)")
+        files[CERT] = _read(cert_path, f"client certificate (run gen-tls.sh {agent})")
+        files[KEY] = _read(key_path, "client key")
+        for name, what in ((CA, "CA certificate"), (CERT, "client certificate")):
+            info = tlsinfo.read_cert(str(hub_dir / "tls" / CA if name == CA else cert_path), what)
+            if problem := info.problem():
+                raise ConfigError(f"the {what} {problem}; run gen-tls.sh to renew it")
+    _check_consistency(agent, files, "bundle")
+    output = output or Path(f"{agent}.cpeer-bundle.tar")
+    manifest = {
+        "format": FORMAT,
+        "version": VERSION,
+        "agent": agent,
+        "server": server,
+        "project": project,
+        "files": {name: _sha256(data) for name, data in files.items()},
+    }
+    members = {
+        MANIFEST: json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n",
+        README: _readme(agent, server, project, tls, output.name).encode(),
+        **files,
+    }
+    try:
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ConfigError(f"{output} already exists; move it away first") from None
+    with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = int(time.time())
+            info.mode = 0o600 if name in SECRET_FILES else 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return output
+
+
+@dataclass(frozen=True)
+class Bundle:
+    agent: str
+    server: str
+    project: str | None
+    files: dict[str, bytes]
+
+    @property
+    def tls(self) -> bool:
+        return CA in self.files
+
+
+def read(path: Path) -> tuple[Bundle, list[str]]:
+    """Parse and verify a bundle. Returns (bundle, warnings)."""
+    warnings = []
+    try:
+        mode = path.stat().st_mode
+    except OSError as exc:
+        raise ConfigError(f"bundle {path} cannot be read ({exc.strerror})") from None
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        warnings.append(f"bundle {path} is readable by group/others; delete it after installing")
+    allowed = {MANIFEST, README, CREDENTIALS, TRUSTED, *TLS_FILES}
+    members: dict[str, bytes] = {}
+    try:
+        with tarfile.open(path, mode="r:") as tar:
+            for count, info in enumerate(tar, start=1):
+                if count > MAX_MEMBERS:
+                    raise ConfigError(f"bundle {path} has too many entries")
+                if info.name not in allowed or info.name in members:
+                    raise ConfigError(f"bundle {path} has an unexpected entry: {info.name!r}")
+                if not info.isreg() or info.size > MAX_MEMBER_BYTES:
+                    raise ConfigError(f"bundle {path}: {info.name} is not a small regular file")
+                fh = tar.extractfile(info)
+                members[info.name] = fh.read(MAX_MEMBER_BYTES + 1) if fh else b""
+    except (tarfile.TarError, OSError) as exc:
+        raise ConfigError(f"bundle {path} is not a readable tar file ({exc})") from None
+    try:
+        manifest = json.loads(members.get(MANIFEST, b"").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ConfigError(f"bundle {path} has no valid manifest") from None
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("format") != FORMAT
+        or manifest.get("version") != VERSION
+    ):
+        raise ConfigError(f"bundle {path} is not a context-peer bundle of version {VERSION}")
+    agent, server, project = manifest.get("agent"), manifest.get("server"), manifest.get("project")
+    listed = manifest.get("files")
+    if not isinstance(agent, str) or not isinstance(server, str) or not isinstance(listed, dict):
+        raise ConfigError(f"bundle {path} has an incomplete manifest")
+    check_agent(agent)
+    if project is not None:
+        if not isinstance(project, str):
+            raise ConfigError(f"bundle {path}: invalid project")
+        check_token(project, "project")
+    files = {name: data for name, data in members.items() if name not in (MANIFEST, README)}
+    if set(listed) != set(files):
+        raise ConfigError(f"bundle {path}: the files do not match the manifest")
+    for name, data in files.items():
+        if listed[name] != _sha256(data):
+            raise ConfigError(f"bundle {path}: {name} does not match its digest in the manifest")
+    if not {CREDENTIALS, TRUSTED} <= set(files):
+        raise ConfigError(f"bundle {path} lacks the credentials or the trusted keys")
+    present = [n for n in TLS_FILES if n in files]
+    if present and len(present) != len(TLS_FILES):
+        raise ConfigError(f"bundle {path} has only part of the TLS files")
+    _check_server(server, tls=bool(present))
+    _check_consistency(agent, files, f"bundle {path}")
+    return Bundle(agent, server, project, files), warnings
+
+
+def install(bundle: Bundle, directory: Path, force: bool = False) -> dict[str, str]:
+    """Write the bundle's files into ``directory`` (created mode 700). Returns config settings that
+    point at them. Refuses to replace a different existing file unless ``force``."""
+    a = bundle.agent
+    targets = {CREDENTIALS: (f"{a}-credentials.toml", 0o600), TRUSTED: ("trusted_keys.toml", 0o644)}
+    if bundle.tls:
+        targets.update({CA: ("ca.pem", 0o644), CERT: (f"{a}-cert.pem", 0o644), KEY: (f"{a}-key.pem", 0o600)})
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if directory.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{directory} is writable by group/others; run: chmod 700 {directory}")
+    plan = []
+    for name, (filename, mode) in targets.items():
+        dest = directory / filename
+        data = bundle.files[name]
+        if dest.exists() and not force and dest.read_bytes() != data:
+            raise ConfigError(f"{dest} exists with different content; use --force to replace it")
+        plan.append((dest, data, mode))
+    for dest, data, mode in plan:
+        tmp = dest.with_name(f".{dest.name}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+    settings = {
+        "agent": a,
+        "server": bundle.server,
+        "credentials": str(directory / targets[CREDENTIALS][0]),
+        "trusted_keys": str(directory / targets[TRUSTED][0]),
+    }
+    if bundle.project:
+        settings["project"] = bundle.project
+    if bundle.tls:
+        settings.update(
+            tls_ca=str(directory / "ca.pem"),
+            tls_cert=str(directory / f"{a}-cert.pem"),
+            tls_key=str(directory / f"{a}-key.pem"),
+        )
+    return settings

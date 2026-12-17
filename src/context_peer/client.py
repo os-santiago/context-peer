@@ -42,7 +42,7 @@ import nats.errors
 import nats.js.errors as js_errors
 from nats.js import api
 
-from . import envelope, handoff, secret_guard, signing, textsafe
+from . import envelope, handoff, secret_guard, signing, textsafe, tlsinfo
 from .config import Config, load_credentials
 from .errors import (
     ConfigError,
@@ -152,10 +152,47 @@ def _is_loopback(server: str) -> bool:
 def _build_tls(cfg: Config) -> ssl.SSLContext | None:
     if not (cfg.tls_ca or cfg.tls_cert or cfg.server.startswith("tls://")):
         return None
-    ctx = ssl.create_default_context(cafile=cfg.tls_ca) if cfg.tls_ca else ssl.create_default_context()
-    if cfg.tls_cert:
-        ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+    tlsinfo.check_client_material(cfg.tls_ca, cfg.tls_cert, cfg.tls_key)
+    try:
+        ctx = ssl.create_default_context(cafile=cfg.tls_ca) if cfg.tls_ca else ssl.create_default_context()
+        if cfg.tls_cert:
+            ctx.load_cert_chain(cfg.tls_cert, cfg.tls_key)
+    except (ssl.SSLError, OSError) as exc:
+        raise ConfigError(f"cannot load the TLS files (tls_ca, tls_cert, tls_key): {exc}") from None
     return ctx
+
+
+def _tls_failure(cfg: Config, exc: BaseException) -> str | None:
+    """A specific explanation for a TLS failure, or None if the error is not about TLS."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        source = f"the CA in {cfg.tls_ca}" if cfg.tls_ca else "the system CAs (set tls_ca for a private CA)"
+        return (
+            f"the hub's certificate failed verification against {source}: {exc.verify_message}. "
+            "Check that tls_ca is the ca.pem from your operator and that the hub certificate is current"
+        )
+    text = str(exc).upper()
+    if isinstance(exc, ssl.SSLError):
+        if "UNKNOWN_CA" in text or "BAD_CERTIFICATE" in text:
+            return (
+                "the hub refused this client certificate: it was not issued by the hub's CA. "
+                "Ask the operator for a new bundle"
+            )
+        if "CERTIFICATE_EXPIRED" in text:
+            return "the hub refused this client certificate as expired; ask the operator to renew it"
+        if "CERTIFICATE_REQUIRED" in text:
+            return (
+                "the hub requires a client certificate: set tls_cert and tls_key "
+                "(cpeer init --tls-cert --tls-key)"
+            )
+        return f"TLS handshake with the hub failed: {exc}"
+    if not cfg.tls_cert and isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        # With TLS 1.3 a hub that requires client certificates closes the connection after the
+        # handshake; the client then sees only a broken pipe.
+        return (
+            f"the hub closed the TLS connection ({type(exc).__name__}). It most likely requires a client "
+            "certificate: set tls_cert and tls_key (cpeer init --tls-cert --tls-key, or --bundle)"
+        )
+    return None
 
 
 def _not_provisioned(what: str) -> ConfigError:
@@ -232,6 +269,8 @@ class Peer:
             ) from None
         except (nats.errors.NoServersError, OSError, nats.errors.Error, TimeoutError) as exc:
             cause = self._last_error or exc
+            if tls is not None and (reason := _tls_failure(self.cfg, cause)):
+                raise CpeerError(f"cannot connect to {self.cfg.server}: {reason}") from None
             raise CpeerError(
                 f"cannot connect to {self.cfg.server}: {type(cause).__name__}: {cause}".rstrip(": ")
             ) from None
