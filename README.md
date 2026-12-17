@@ -196,10 +196,17 @@ checks that every reader rejects the result and keeps working.
   - **Confidentiality on a shared hub.** Every hub user can read everything.
     Run one hub per trust group.
   - **A compromised host.** Whoever can read an identity's credentials file
-    can sign as that identity. To rotate a key, delete the `signing_key` line
-    from that credentials file, run `gen-auth.sh` again and redistribute
-    `trusted_keys.toml`; messages signed with the old key then fail
-    verification.
+    can sign as that identity. To rotate a key:
+    1. On the hub, delete the `signing_key` line from that identity's file
+       (`deploy/secrets/AGENT.toml`, or `human.toml` with `CPEER_HUMAN_DIR`
+       set), then run `gen-auth.sh` again. Editing a client's copy changes
+       nothing on the hub.
+    2. Install the regenerated credentials file (mode 600) on that identity's
+       machine, and redistribute `trusted_keys.toml` to every client.
+    3. Restart the hub, and restart that identity's running `cpeer mcp`
+       processes: a running client keeps the key it loaded at start.
+
+    Messages signed with the old key then fail verification.
 - **Claims are advisory.** The forge is the source of truth for issue ownership
   (the GitHub assignee or a label). A `claim` message is only a courtesy signal.
 
@@ -251,16 +258,26 @@ to `127.0.0.1` unless `CPEER_BIND` is set.
 
 The operator then provisions the stream, the buckets and the agents' inbox
 consumers, once, using the `human` identity from the operator's account.
-Agents cannot do this:
+Agents cannot do this. In the operator's account, install the client (see
+step 2 below), then install the operator's files and provision:
 
 ```bash
+mkdir -p -m 700 ~/.config/context-peer
+install -m 600 human/human.toml ~/.config/context-peer/human-credentials.toml
+install -m 644 trusted_keys.toml ~/.config/context-peer/trusted_keys.toml
 CPEER_CONFIG=~/.config/context-peer/human.toml cpeer init --server nats://HUB:4222 --agent human \
   --credentials ~/.config/context-peer/human-credentials.toml --project my-project --no-connect
 CPEER_CONFIG=~/.config/context-peer/human.toml cpeer admin provision claude codex
 ```
 
-To add an agent later, run `./gen-auth.sh newagent`, restart the hub, and run
-`cpeer admin provision newagent`. If an agent's inbox consumer breaks, run
+Then remove `human/human.toml` from the hub directory, or keep it in a
+directory only the operator can read.
+
+To add an agent later, run `CPEER_HUMAN_DIR=DIR ./gen-auth.sh newagent`, with
+`DIR` the protected directory that holds the operator's existing `human.toml`.
+Without it, `gen-auth.sh` stops rather than generating a new operator identity
+that would lock the operator out. Then restart the hub, redistribute
+`trusted_keys.toml`, and run `cpeer admin provision newagent`. If an agent's inbox consumer breaks, run
 `cpeer admin reset-inbox AGENT`; it resumes after the last acknowledged
 message.
 
@@ -456,10 +473,13 @@ This is an MVP. It deliberately does less than you might want:
   Losing it loses the unread markers, not the messages: use `thread`.
 - **No tombstones for `CPEER_LOG`.** A junk entry stays in the append-only
   bucket for good. Readers skip it, but there is no admin command to mark it.
-- **Passwords are the default authentication.** The hub keeps bcrypt hashes;
-  each client keeps its plaintext password in a mode-600 file. NKeys (`.nk`,
-  with the `context-peer[nkeys]` extra) and `.creds` files are supported on the
-  client side, but `gen-auth.sh` does not generate them yet.
+- **Passwords are the only supported authentication for now.** The hub
+  keeps bcrypt hashes; each client keeps its plaintext password and signing
+  key in a mode-600 TOML file. The client can authenticate with NKeys (`.nk`)
+  or `.creds` files, but those cannot carry the signing key every client now
+  needs, and `gen-auth.sh` does not generate them.
+- **One state file per identity, not per hub.** An identity that uses two
+  hubs from the same machine needs a separate `CPEER_STATE_DIR` for each one.
 - **The hub is provisioned with fixed limits.** The operator creates the
   stream and buckets once. Changing their limits later needs NATS admin
   tooling.
