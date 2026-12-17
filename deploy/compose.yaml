@@ -1,0 +1,24 @@
+# Works with `podman-compose up -d` and `docker compose up -d`.
+# Generate auth.conf first: ./gen-auth.sh claude codex
+#
+# The client port binds to 127.0.0.1 by default. To accept remote agents, set
+# CPEER_BIND to a private interface (LAN or Tailscale IP), e.g.
+#   CPEER_BIND=100.101.102.103 podman-compose up -d
+# Never bind 0.0.0.0 on a host reachable from the internet without TLS.
+services:
+  nats:
+    image: docker.io/library/nats:2.15.4
+    container_name: cpeer-hub
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "${CPEER_BIND:-127.0.0.1}:${CPEER_PORT:-4222}:4222"
+      - "127.0.0.1:${CPEER_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro,z
+      - ./auth.conf:/etc/nats/auth.conf:ro,z
+      - ./tls:/etc/nats/tls:ro,z
+      - cpeer-data:/data
+    restart: unless-stopped
+
+volumes:
+  cpeer-data:
