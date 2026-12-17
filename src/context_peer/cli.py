@@ -17,6 +17,7 @@ from .client import (
     PRESENCE_STATUSES,
     UNTRUSTED_NOTICE,
     Peer,
+    check_presence_note,
     to_json,
 )
 from .config import Config, default_config_path, load, write
@@ -98,6 +99,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "agent": args.agent,
         "credentials": args.credentials,
         "project": args.project,
+        "issue_repo": args.issue_repo,
         "max_thread_messages": args.max_thread_messages,
         "tls_ca": args.tls_ca,
         "trusted_keys": args.trusted_keys,
@@ -302,23 +304,26 @@ ISSUE_ACTIONS = {
 def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     """Issue-driven coordination: deterministic wrappers around send and presence."""
     project = cfg.resolve_project(args.project)
-    thread = work.thread_for(project, args.issue)
+    repo = work.check_repo(args.repo, "--repo") if args.repo else cfg.issue_repo
+    thread = work.thread_for(project, args.issue, repo)
     if args.issue_cmd == "thread":
         print(thread)
         return 0
     msg_type, status, default = ISSUE_ACTIONS[args.issue_cmd]
     refs = [args.issue.strip()]
     if args.issue_cmd == "review":
-        work.parse_pr(args.pr)
+        work.pr_in_repo(args.pr, repo)
         refs.insert(0, args.pr.strip())
     subject = refs[0] if args.issue_cmd == "review" else args.issue.strip()
     body = (args.note or f"{default}: {subject}").strip()
+    # Validate everything before sending, so a bad note cannot leave a message without its presence.
+    note = None if args.no_presence else check_presence_note(work.presence_note(thread, args.note, default))
 
     async def run(peer: Peer) -> int:
         env = await peer.send(to=args.to, thread=thread, type=msg_type, body=body, refs=refs, project=project)
         print(f"sent {msg_type} {env['id']} to {project}/{thread}")
         if not args.no_presence:
-            await peer.presence_set(status, work.presence_note(thread, args.note, default), project)
+            await peer.presence_set(status, note, project)
             print(f"presence {status}")
         return 0
 
@@ -350,6 +355,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--agent", help="this agent's id, e.g. claude or codex")
     s.add_argument("--credentials", help="path to the credentials file (never its content)")
     s.add_argument("--project", help="default project")
+    s.add_argument(
+        "--issue-repo", help="OWNER/REPO whose issues the project's threads follow, e.g. os-santiago/ai-sdlc"
+    )
     s.add_argument(
         "--max-thread-messages", type=int, help="turn limit: your own messages per thread (default 40)"
     )
@@ -450,6 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
         g = isub.add_parser(name, help=text)
         g.add_argument("issue", help="https://github.com/OWNER/REPO/issues/N")
         g.add_argument("--project", help="project (default from config), e.g. ai-sdlc")
+        g.add_argument("--repo", help="OWNER/REPO pinned for the project (default: issue_repo from config)")
         if name == "thread":
             continue
         if name == "review":

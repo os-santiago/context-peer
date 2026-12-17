@@ -158,6 +158,16 @@ def _build_tls(cfg: Config) -> ssl.SSLContext | None:
     return ctx
 
 
+def check_presence_note(note: str | None) -> str:
+    """Validate a presence note (also before sending anything that should be followed by it)."""
+    note = (note or "").strip()
+    if len(note) > PRESENCE_NOTE_MAX:
+        raise ValidationError(f"presence note is longer than {PRESENCE_NOTE_MAX} characters")
+    textsafe.check(note, "presence note", multiline=False)
+    secret_guard.ensure_clean(note, "presence note")
+    return note
+
+
 def _not_provisioned(what: str) -> ConfigError:
     return ConfigError(
         f"{what} does not exist on the hub. The operator must provision it once, on the hub, with the "
@@ -990,11 +1000,7 @@ class Peer:
         me = self.cfg.require_agent()
         if status not in PRESENCE_STATUSES:
             raise ValidationError(f"invalid status; use one of {', '.join(PRESENCE_STATUSES)}")
-        note = (note or "").strip()
-        if len(note) > PRESENCE_NOTE_MAX:
-            raise ValidationError(f"presence note is longer than {PRESENCE_NOTE_MAX} characters")
-        textsafe.check(note, "presence note", multiline=False)
-        secret_guard.ensure_clean(note, "presence note")
+        note = check_presence_note(note)
         proj = project or self.cfg.project
         if proj:
             envelope.check_token(proj, "project")

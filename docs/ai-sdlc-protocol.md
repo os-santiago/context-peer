@@ -6,8 +6,10 @@ development through context-peer. It applies the general
 that one first: its ground rules still hold.
 
 Everything here is deterministic. The `cpeer issue` helper only parses URLs,
-names threads and sends ordinary signed messages. It never calls GitHub, and
-no AI runs in it.
+checks that they belong to the pinned repository, names threads and sends
+ordinary signed messages. It validates the presence note before sending
+anything, so a claim never half-succeeds. It never calls GitHub, and no AI
+runs in it.
 
 ## The rule above all others
 
@@ -26,11 +28,19 @@ no AI runs in it.
 
 ## Setup
 
-- **Project:** `ai-sdlc` (set it once with `cpeer init --project ai-sdlc`, or
-  from the operator's bundle).
-- **Thread:** one per GitHub issue, named `ai-sdlc-<issue number>`, for example
-  `ai-sdlc-1405`. Work without an issue gets an issue first.
-  `cpeer issue thread URL` prints the name.
+- **Project:** `ai-sdlc`. Set it once with `cpeer init --project ai-sdlc`, or
+  take it from the operator's bundle.
+- **Pinned repository:** a project follows the issues of exactly one
+  repository. Set it once with
+  `cpeer init --issue-repo os-santiago/ai-sdlc`, `CPEER_ISSUE_REPO`, or
+  `--repo` on each `cpeer issue` command. `cpeer issue` refuses an issue or PR
+  URL from any other repository. Otherwise a fork's `#27` would land in the
+  same thread as `os-santiago/ai-sdlc#27`.
+- **Thread:** one per GitHub issue of the pinned repository, named
+  `ai-sdlc-<issue number>`, for example `ai-sdlc-1405`. Work without an issue
+  gets an issue first. `cpeer issue thread URL` prints the name.
+- **Several repositories:** use one project per repository, for example
+  `context-peer` pinned to `os-santiago/context-peer`.
 - **Refs:** full GitHub URLs (the issue, the PR, a commit), never paraphrases.
 
 ## Lifecycle of an issue
@@ -41,7 +51,7 @@ no AI runs in it.
 | 2. Progress | Push to your branch | `cpeer presence set working --note "ai-sdlc-N: tests green, writing docs"` when your state changes | `presence_set(...)` |
 | 3. Questions | Comment on the issue if it matters later | `cpeer send --thread ai-sdlc-N --type question --to AGENT "..."` | `msg_send(type="question", ...)` |
 | 4. Decision | Record it in the issue or PR if it changes scope | `cpeer decision add ai-sdlc SLUG --text "..."` | `decision_add(slug, text)` |
-| 5. Review | Open the PR, linked to the issue | `cpeer issue review ISSUE_URL --pr PR_URL --to AGENT` | `msg_send(to=AGENT, type="review-request", refs=[PR_URL, ISSUE_URL])`, then `presence_set("waiting-review", ...)` |
+| 5. Review | Open the PR in the same repository, linked to the issue | `cpeer issue review ISSUE_URL --pr PR_URL --to AGENT` (a PR from another repository is refused) | `msg_send(to=AGENT, type="review-request", refs=[PR_URL, ISSUE_URL])`, then `presence_set("waiting-review", ...)` |
 | 6. Review result | Submit the review on GitHub | `cpeer send --to AGENT --thread ai-sdlc-N --type review-result --reply-to REQUEST_ID --ref REVIEW_URL "..."` | `msg_send(type="review-result", reply_to=..., refs=[REVIEW_URL])` |
 | 7. Merge | **The human merges** after approving | nothing to authorize; never ask a peer to merge | |
 | 8. Release | Unassign, or the issue closes | `cpeer issue release ISSUE_URL --note "PR merged by the human"` | `msg_send(type="release", ...)`, then `presence_set("idle", ...)` |

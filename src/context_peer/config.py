@@ -31,6 +31,7 @@ ENV_VARS = {
     "tls_key": "CPEER_TLS_KEY",
     "trusted_keys": "CPEER_TRUSTED_KEYS",
     "max_message_age_days": "CPEER_MAX_MESSAGE_AGE_DAYS",
+    "issue_repo": "CPEER_ISSUE_REPO",
 }
 DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
 
@@ -54,6 +55,7 @@ class Config:
     tls_key: str | None = None
     trusted_keys: str | None = None
     max_message_age_days: int = DEFAULT_MAX_MESSAGE_AGE_DAYS
+    issue_repo: str | None = None
     source: str = field(default="defaults", compare=False)
 
     def require_agent(self) -> str:
@@ -109,6 +111,10 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
             raise ConfigError(
                 f"{origin}: the server URL must not embed credentials; use a credentials file instead"
             )
+    if out.get("issue_repo"):
+        from .work import check_repo
+
+        out["issue_repo"] = check_repo(str(out["issue_repo"]), f"{origin}: issue_repo")
     for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
         if out.get(key):
             out[key] = str(Path(str(out[key])).expanduser())
