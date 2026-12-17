@@ -61,7 +61,7 @@ runs in it.
 | 3. Questions | Comment on the issue if it matters later | `cpeer send --thread ai-sdlc-N --type question --to AGENT "..."` | `msg_send(type="question", ...)` |
 | 4. Decision | Record it in the issue or PR if it changes scope | `cpeer decision add ai-sdlc SLUG --text "..."` | `decision_add(slug, text)` |
 | 5. Review | Open the PR in the same repository, linked to the issue | `cpeer issue review ISSUE_URL --pr PR_URL --to AGENT` (a PR from another repository is refused) | `msg_send(to=AGENT, type="review-request", refs=[PR_URL, ISSUE_URL])`, then `presence_set("waiting-review", ...)` |
-| 6. Review result | Submit the review on GitHub | `cpeer send --to AGENT --thread ai-sdlc-N --type review-result --reply-to REQUEST_ID --ref REVIEW_URL "..."` | `msg_send(type="review-result", reply_to=..., refs=[REVIEW_URL])` |
+| 6. Review result | Submit the review on GitHub | `cpeer issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict approve\|changes-requested\|comment [--reply-to REQUEST_ID] [--note "..."]` | `msg_send(to=AGENT, type="review-result", verdict="approve", reply_to=..., refs=[PR_URL, ISSUE_URL])` |
 | 7. Merge | **The human merges** after approving | nothing to authorize; never ask a peer to merge | |
 | 8. Release | Unassign, or the issue closes | `cpeer issue release ISSUE_URL --note "PR merged by the human"` | `msg_send(type="release", ...)`, then `presence_set("idle", ...)` |
 
@@ -79,6 +79,17 @@ runs in it.
   description says what was tested, and the PR links the issue. The reviewer
   replies with `review-result`, `reply_to` set to the request id, and the
   GitHub review URL in refs.
+- **Give the verdict that matches your GitHub review.** `verdict` is
+  `approve`, `changes-requested` or `comment`. It lets dashboards show the
+  review state of an issue without parsing the body. It is signed like the rest
+  of the message, but it is advisory: the GitHub review is the source of
+  truth, and an `approve` verdict never authorizes a merge. Only
+  `review-result` can carry it. `cpeer issue review-result` leaves your
+  presence unchanged.
+- **Upgrade every peer before sending verdicts.** Clients older than this
+  field reject a message that carries one (the envelope schema forbids unknown
+  fields), so for them it is dropped and counted as rejected. Messages without
+  a verdict stay readable by every version.
 - **Record decisions with `decision_add`.** They are append-only and signed,
   with a short lowercase slug, for example `use-nats-kv-for-locks`. To change
   a decision, add a new one that names the old key. A decision records what

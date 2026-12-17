@@ -26,6 +26,7 @@ MessageType = Literal[
     "note",
 ]
 CtxKey = Literal["context", "environment"]
+Verdict = Literal["approve", "changes-requested", "comment"]
 PresenceStatus = Literal["working", "waiting-review", "blocked", "idle"]
 
 INSTRUCTIONS = f"""context-peer is a durable mailbox and shared context store for coordinating with other
@@ -84,7 +85,9 @@ def build_server(cfg: Config) -> MCPServer:
             "Send a structured coordination message to another agent ('to' = agent id, or '*' for all). "
             "Types: claim, release, handoff-ready, review-request, review-result, question, answer, blocked, "
             "ack, note. Keep 'body' short; put links, commits and PRs in 'refs'. Never include secrets. "
-            "Refused when the thread reached its turn limit."
+            "Refused when the thread reached its turn limit. On review-result, 'verdict' (approve, "
+            "changes-requested, comment) records the outcome: advisory only, GitHub reviews stay the "
+            "source of truth and a verdict never authorizes a merge."
         )
     )
     async def msg_send(
@@ -95,10 +98,20 @@ def build_server(cfg: Config) -> MCPServer:
         refs: list[str] | None = None,
         reply_to: str | None = None,
         project: str | None = None,
+        verdict: Verdict | None = None,
     ) -> dict[str, Any]:
+        if verdict is not None and type != "review-result":
+            raise ToolError("verdict only applies to type review-result")
         env = await run(
             lambda p: p.send(
-                to=to, thread=thread, type=type, body=body, refs=refs, reply_to=reply_to, project=project
+                to=to,
+                thread=thread,
+                type=type,
+                body=body,
+                refs=refs,
+                reply_to=reply_to,
+                project=project,
+                verdict=verdict,
             )
         )
         return {"sent": env["id"], "project": env["project"], "thread": env["thread"]}

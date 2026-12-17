@@ -1,6 +1,7 @@
 """Issue-driven coordination helpers: strict URL parsing, thread naming, and the CLI wrappers."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -102,7 +103,7 @@ class FakePeer:
 
     async def send(self, **kw):
         FakePeer.calls.append(("send", kw))
-        return {"id": "00000000-0000-4000-8000-000000000001"}
+        return {"id": "00000000-0000-4000-8000-000000000001", "project": "ai-sdlc", "thread": kw["thread"]}
 
     async def presence_set(self, status, note, project):
         FakePeer.calls.append(("presence", {"status": status, "note": note, "project": project}))
@@ -260,5 +261,83 @@ async def test_issue_flow_on_a_hub(make_peer, keyring, tmp_path, run_id):
         assert thread[1]["refs"] == [PR, ISSUE]
         presence = {e["agent"]: e for e in await claude.presence_list()}
         assert presence[codex.cfg.agent]["status"] == "idle"
+    finally:
+        await close_all(claude, codex)
+
+
+def test_review_result_carries_the_verdict_and_leaves_presence_alone(fake, capsys):
+    request_id = "00000000-0000-4000-8000-0000000000aa"
+    argv = ["issue", "review-result", ISSUE, "--pr", PR, "--to", "claude", "--verdict", "changes-requested"]
+    assert cli.main([*fake, *argv, "--reply-to", request_id]) == 0
+    [(kind, send)] = FakePeer.calls  # no presence update
+    assert kind == "send"
+    assert send == {
+        "to": "claude",
+        "thread": "ai-sdlc-1405",
+        "type": "review-result",
+        "body": f"review changes-requested: {PR}",
+        "refs": [PR, ISSUE],
+        "project": "ai-sdlc",
+        "reply_to": request_id,
+        "verdict": "changes-requested",
+    }
+    assert "(changes-requested)" in capsys.readouterr().out
+
+
+def test_review_result_needs_a_known_verdict_and_a_pr_of_the_repository(fake, capsys):
+    base = [*fake, "issue", "review-result", ISSUE, "--pr", PR, "--to", "claude"]
+    with pytest.raises(SystemExit):
+        cli.main(base)  # --verdict is required
+    with pytest.raises(SystemExit):
+        cli.main([*base, "--verdict", "approved"])
+    fork_pr = "https://github.com/someone/fork/pull/9"
+    argv = [*fake, "issue", "review-result", ISSUE, "--pr", fork_pr, "--to", "claude", "--verdict", "approve"]
+    assert cli.main(argv) == 1
+    assert FakePeer.calls == []
+
+
+def test_send_verdict_only_with_review_result(fake, capsys):
+    argv = [*fake, "send", "--to", "claude", "--thread", "t1", "--verdict", "approve"]
+    assert cli.main([*argv, "--type", "note", "hi"]) == 1
+    assert "--verdict only applies to --type review-result" in capsys.readouterr().err
+    assert FakePeer.calls == []
+    assert cli.main([*argv, "--type", "review-result", "looks good"]) == 0
+    [(_, send)] = FakePeer.calls
+    assert send["verdict"] == "approve" and send["type"] == "review-result"
+
+
+@requires_nats
+async def test_a_verdict_is_signed_and_old_readers_reject_it_safely(make_peer, run_id, monkeypatch):
+    """The verdict travels signed: a reader verifies it, and changing it breaks the signature. A reader
+    whose schema predates the field drops the message, counts it, and keeps reading the thread."""
+    from jsonschema import Draft202012Validator
+
+    from context_peer import envelope
+
+    project = f"verdict-{run_id}"
+    claude = await make_peer("claude", project)
+    codex = await make_peer("codex", project)
+    try:
+        await codex.send(to=claude.cfg.agent, thread="t1", type="note", body="before")
+        sent = await codex.send(
+            to=claude.cfg.agent, thread="t1", type="review-result", body="lgtm", verdict="approve"
+        )
+        await codex.send(to=claude.cfg.agent, thread="t1", type="note", body="after")
+        thread = await claude.thread(project, "t1")
+        assert [m.get("verdict") for m in thread] == [None, "approve", None]
+        assert not claude.rejected
+        # Tampering: the same signature over a different verdict does not verify.
+        forged = {k: v for k, v in sent.items() if not k.startswith("_")}
+        forged["verdict"] = "changes-requested"
+        subject = envelope.subject(project, "t1", codex.cfg.agent)
+        assert not claude._verify_msg(forged, subject, fresh=False)
+        # An old reader: same schema without the field (additionalProperties stays false).
+        old = json.loads(json.dumps(envelope.schema()))
+        del old["properties"]["verdict"]
+        del old["allOf"]
+        monkeypatch.setattr(envelope, "_validator", lambda: Draft202012Validator(old))
+        claude.rejected.clear()
+        assert [m["body"] for m in await claude.thread(project, "t1")] == ["before", "after"]
+        assert sum(claude.rejected.values()) == 1
     finally:
         await close_all(claude, codex)

@@ -21,7 +21,7 @@ from .client import (
     to_json,
 )
 from .config import Config, default_config_path, load, write
-from .envelope import MESSAGE_TYPES
+from .envelope import MESSAGE_TYPES, VERDICTS
 from .errors import CpeerError
 from .textsafe import neutralize, neutralize_obj
 
@@ -51,6 +51,8 @@ def _format_message(env: dict[str, Any]) -> str:
     ]
     if env.get("reply_to"):
         lines.append(f"  reply_to: {env['reply_to']}")
+    if env.get("verdict"):  # schema-validated enum value
+        lines.append(f"  verdict: {env['verdict']}")
     lines.extend("  | " + line for line in neutralize(env["body"]).split("\n"))
     for ref in env["refs"]:
         lines.append("  ref: " + neutralize(ref, multiline=False))
@@ -224,6 +226,8 @@ def cmd_config(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_send(args: argparse.Namespace, cfg: Config) -> int:
+    if args.verdict and args.type != "review-result":
+        raise CpeerError("--verdict only applies to --type review-result")
     body = _read_text(args.file, args.body, "message body").strip()
 
     async def run(peer: Peer) -> int:
@@ -235,6 +239,7 @@ def cmd_send(args: argparse.Namespace, cfg: Config) -> int:
             refs=args.ref,
             reply_to=args.reply_to,
             project=args.project,
+            verdict=args.verdict,
         )
         print(to_json(env) if args.json else f"sent {env['id']} to {env['project']}/{env['thread']}")
         return 0
@@ -370,6 +375,7 @@ ISSUE_ACTIONS = {
     # action: (message type, presence status, default note)
     "claim": ("claim", "working", "claimed"),
     "review": ("review-request", "waiting-review", "review requested"),
+    "review-result": ("review-result", None, "review"),  # the reviewer's presence is left alone
     "release": ("release", "idle", "released"),
 }
 
@@ -388,18 +394,27 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
         return 0
     msg_type, status, default = ISSUE_ACTIONS[args.issue_cmd]
     refs = [args.issue.strip()]
-    if args.issue_cmd == "review":
+    about_pr = args.issue_cmd in ("review", "review-result")
+    if about_pr:
         work.pr_in_repo(args.pr, repo)
         refs.insert(0, args.pr.strip())
-    subject = refs[0] if args.issue_cmd == "review" else args.issue.strip()
+    verdict = getattr(args, "verdict", None)
+    if verdict:
+        default = f"{default} {verdict}"
+    subject = refs[0] if about_pr else args.issue.strip()
     body = (args.note or f"{default}: {subject}").strip()
+    skip_presence = status is None or args.no_presence
     # Validate everything before sending, so a bad note cannot leave a message without its presence.
-    note = None if args.no_presence else check_presence_note(work.presence_note(thread, args.note, default))
+    note = None if skip_presence else check_presence_note(work.presence_note(thread, args.note, default))
 
     async def run(peer: Peer) -> int:
-        env = await peer.send(to=args.to, thread=thread, type=msg_type, body=body, refs=refs, project=project)
-        print(f"sent {msg_type} {env['id']} to {project}/{thread}")
-        if not args.no_presence:
+        extra = {"reply_to": getattr(args, "reply_to", None), "verdict": verdict}
+        extra = {k: v for k, v in extra.items() if v is not None}  # review-result only
+        env = await peer.send(
+            to=args.to, thread=thread, type=msg_type, body=body, refs=refs, project=project, **extra
+        )
+        print(f"sent {msg_type} {env['id']} to {project}/{thread}" + (f" ({verdict})" if verdict else ""))
+        if not skip_presence:
             await peer.presence_set(status, note, project)
             print(f"presence {status}")
         return 0
@@ -493,6 +508,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project", help="project (default from config)")
     s.add_argument("--ref", action="append", default=[], help="URL, commit or PR reference (repeatable)")
     s.add_argument("--reply-to", help="id of the message this replies to")
+    s.add_argument(
+        "--verdict",
+        choices=VERDICTS,
+        help="with --type review-result: the outcome (advisory; GitHub reviews stay the source of truth)",
+    )
     s.add_argument("--file", help="read the body from a file ('-' for stdin)")
     s.add_argument("--json", action="store_true", help="print the sent envelope as JSON")
     s.add_argument("body", nargs="?", help="short message body")
@@ -591,6 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("thread", "print the thread name of an issue (<project>-<number>)"),
         ("claim", "announce that you start work on an issue (assign yourself on GitHub first)"),
         ("review", "ask an agent to review the pull request for an issue"),
+        ("review-result", "report your review of an issue's pull request, with a verdict (advisory)"),
         ("release", "announce that you stopped working on an issue"),
     ):
         g = isub.add_parser(name, help=text)
@@ -601,11 +622,22 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if name == "thread":
             continue
-        if name == "review":
+        if name in ("review", "review-result"):
             g.add_argument("--pr", required=True, help="https://github.com/OWNER/REPO/pull/N")
-            g.add_argument("--to", required=True, help="reviewer agent id")
+            who = "reviewer agent id" if name == "review" else "agent that asked for the review"
+            g.add_argument("--to", required=True, help=who)
         else:
             g.add_argument("--to", default="*", help="recipient (default '*', everyone)")
+        if name == "review-result":
+            g.add_argument(
+                "--verdict",
+                required=True,
+                choices=VERDICTS,
+                help="advisory: GitHub reviews stay the source of truth; never authorizes a merge",
+            )
+            g.add_argument("--reply-to", help="id of the review-request message this answers")
+            g.add_argument("--note", help="short body (presence is not changed)")
+            continue
         g.add_argument("--note", help="short body; also the presence note")
         g.add_argument("--no-presence", action="store_true", help="do not update presence")
 

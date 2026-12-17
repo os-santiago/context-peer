@@ -27,6 +27,8 @@ MESSAGE_TYPES = (
     "ack",
     "note",
 )
+# Structured outcome of a review-result (optional, advisory: GitHub reviews stay the source of truth).
+VERDICTS = ("approve", "changes-requested", "comment")
 
 AGENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -129,8 +131,10 @@ def build(
     body: str,
     refs: list[str] | None = None,
     reply_to: str | None = None,
+    verdict: str | None = None,
 ) -> dict[str, Any]:
-    """Build and validate a new envelope."""
+    """Build and validate a new envelope. ``verdict`` (review-result only) is left out when None,
+    so envelopes without one stay readable by clients that predate the field."""
     env = {
         "id": str(uuid.uuid4()),
         "ts": utc_now(),
@@ -143,6 +147,12 @@ def build(
         "refs": list(refs or []),
         "reply_to": reply_to,
     }
+    if verdict is not None:
+        if verdict not in VERDICTS:
+            raise ValidationError(f"invalid verdict: use one of {', '.join(VERDICTS)}")
+        if type != "review-result":
+            raise ValidationError("invalid message envelope: verdict is only allowed on review-result")
+        env["verdict"] = verdict
     return validate(env)
 
 
