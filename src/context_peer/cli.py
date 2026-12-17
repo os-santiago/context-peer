@@ -116,7 +116,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         found, warnings = bundle.read(bundle_path)
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
-        digest = bundle.file_sha256(bundle_path)
+        digest = found.sha256  # of the bytes parsed and installed, never a second read of the file
         print(f"bundle sha256: {digest}")
         if found.tls:
             print(f"CA sha256 fingerprint: {bundle.ca_fingerprint(found.files[bundle.CA])}")
@@ -166,7 +166,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_bundle(args: argparse.Namespace) -> int:
-    out = bundle.create(
+    created = bundle.create_bundle(
         args.agent,
         args.server,
         Path(args.hub_dir).expanduser(),
@@ -175,16 +175,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         credentials=Path(args.credentials).expanduser() if args.credentials else None,
         tls=not args.no_tls,
     )
-    digest = bundle.file_sha256(out)
+    # Both values come from the bytes written and the ca.pem bytes put in the bundle, not a re-read.
+    out = created.path
     print(f"wrote {out} (mode 600). Move it to {args.agent}'s machine over a secure channel, then run there:")
-    print(f"  cpeer init --bundle {out.name} --bundle-sha256 {digest}")
+    print(f"  cpeer init --bundle {out.name} --bundle-sha256 {created.sha256}")
     print(
         "Confirm these values with the agent's owner over a second channel (phone, chat), not with the file:"
     )
-    print(f"  bundle sha256:         {digest}")
-    if not args.no_tls:
-        ca = (Path(args.hub_dir).expanduser() / "tls" / bundle.CA).read_bytes()
-        print(f"  CA sha256 fingerprint: {bundle.ca_fingerprint(ca)}")
+    print(f"  bundle sha256:         {created.sha256}")
+    if created.ca_fingerprint:
+        print(f"  CA sha256 fingerprint: {created.ca_fingerprint}")
     return 0
 
 

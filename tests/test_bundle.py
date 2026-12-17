@@ -1,6 +1,7 @@
 """Onboarding bundles: one file per agent, verified and installed with correct modes. All material
 is generated at test time."""
 
+import hashlib
 import io
 import json
 import os
@@ -344,17 +345,34 @@ def test_a_symlinked_destination_is_refused(tmp_path, hub):
     assert not (tmp_path / "elsewhere.pem").exists()
 
 
-def test_the_config_directory_must_be_yours_and_is_tightened(tmp_path, hub, monkeypatch):
+def test_an_existing_shared_directory_is_refused_never_chmod_ed(tmp_path, hub, monkeypatch):
+    """--config ~/cpeer.toml must not chmod $HOME: an existing group/other-accessible directory is
+    refused with a hint, and left exactly as it was."""
     found, _ = bundle.read(bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar"))
-    loose = tmp_path / "loose"
-    loose.mkdir()
-    os.chmod(loose, 0o755)  # noqa: S103 - the test checks that a loose directory is tightened
-    notes = []
-    bundle.install(found, loose, report=notes)
-    assert loose.stat().st_mode & 0o777 == 0o700 and any("700" in n for n in notes)
-    monkeypatch.setattr(os, "geteuid", lambda: os.stat(loose).st_uid + 4242)
+    home = tmp_path / "home"
+    home.mkdir()
+    os.chmod(home, 0o755)  # noqa: S103 - a typical home directory
+    with pytest.raises(ConfigError, match="accessible by group/others"):
+        bundle.install(found, home)
+    assert home.stat().st_mode & 0o777 == 0o755 and list(home.iterdir()) == []
+    capsys_rc = cli.main(
+        ["--config", str(home / "cpeer.toml"), "init", "--bundle", str(tmp_path / "a.tar"), "--no-connect"]
+    )
+    assert capsys_rc == 1 and home.stat().st_mode & 0o777 == 0o755
+
+
+def test_a_directory_created_by_install_is_private_and_must_be_yours(tmp_path, hub, monkeypatch):
+    found, _ = bundle.read(bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar"))
+    old = os.umask(0o022)
+    try:
+        notes = []
+        bundle.install(found, tmp_path / "new" / "cfg", report=notes)
+    finally:
+        os.umask(old)
+    assert (tmp_path / "new" / "cfg").stat().st_mode & 0o777 == 0o700 and any("created" in n for n in notes)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(tmp_path / "new" / "cfg").st_uid + 4242)
     with pytest.raises(ConfigError, match="not owned by you"):
-        bundle.install(found, loose)
+        bundle.install(found, tmp_path / "new" / "cfg")
 
 
 def test_file_system_errors_are_one_line_cli_errors(tmp_path, hub, capsys, monkeypatch):
@@ -380,7 +398,7 @@ def test_values_for_out_of_band_comparison(tmp_path, hub, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert cli.main(["admin", "bundle", "codex", "--server", SERVER, "--hub-dir", str(hub)]) == 0
     printed = capsys.readouterr().out
-    digest = bundle.file_sha256(tmp_path / "codex.cpeer-bundle.tar")
+    digest = hashlib.sha256((tmp_path / "codex.cpeer-bundle.tar").read_bytes()).hexdigest()
     ca_fp = bundle.ca_fingerprint((hub / "tls" / "ca.pem").read_bytes())
     assert digest in printed and ca_fp in printed and f"--bundle-sha256 {digest}" in printed
 
@@ -418,3 +436,53 @@ def test_values_for_out_of_band_comparison(tmp_path, hub, capsys, monkeypatch):
         ]
     )
     assert rc == 0 and "second channel" in capsys.readouterr().err
+
+
+def test_the_checked_digest_is_the_digest_of_the_installed_bytes(tmp_path, hub, capsys, monkeypatch):
+    """B1: swapping the file after it was parsed must not pass --bundle-sha256 with the good
+    file's digest while the evil content gets installed. The digest comes from the parsed bytes."""
+    good = bundle.create("codex", SERVER, hub, output=tmp_path / "good.tar")
+    good_digest = hashlib.sha256(good.read_bytes()).hexdigest()
+    evil = bundle.create(
+        "codex",
+        SERVER,
+        make_hub(tmp_path / "evil", agents=("codex", "mallory")),
+        output=tmp_path / "evil.tar",
+    )
+    target = tmp_path / "bundle.tar"
+    target.write_bytes(evil.read_bytes())
+    target.chmod(0o600)
+    real_read = bundle.read
+
+    def read_then_swap(path):
+        result = real_read(path)
+        target.write_bytes(good.read_bytes())  # a later re-read of the path would now see the good file
+        return result
+
+    monkeypatch.setattr(bundle, "read", read_then_swap)
+    cfg = tmp_path / "peer" / "config.toml"
+    rc = cli.main(
+        [
+            "--config",
+            str(cfg),
+            "init",
+            "--bundle",
+            str(target),
+            "--bundle-sha256",
+            good_digest,
+            "--no-connect",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 1 and "does not match --bundle-sha256" in out.err
+    assert not (tmp_path / "peer").exists()
+
+
+def test_admin_bundle_prints_the_digest_of_the_bytes_written(tmp_path, hub, capsys, monkeypatch):
+    created = bundle.create_bundle("codex", SERVER, hub, output=tmp_path / "x.tar")
+    assert created.sha256 == hashlib.sha256(created.path.read_bytes()).hexdigest()
+    found, _ = bundle.read(created.path)
+    assert (
+        created.ca_fingerprint == bundle.ca_fingerprint(found.files["ca.pem"])
+        and found.sha256 == created.sha256
+    )

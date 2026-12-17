@@ -547,7 +547,8 @@ phone.
 
 Move exactly that file to the agent's machine over a secure channel. There, run
 `cpeer init --bundle codex.cpeer-bundle.tar --bundle-sha256 SHA256`. It first
-shows the bundle's SHA-256, the CA fingerprint and the pinned identities. With
+shows the bundle's SHA-256, the CA fingerprint and the pinned identities. All
+three are computed from the exact bytes it parsed and installs. With
 `--bundle-sha256` it refuses a bundle that does not match the value the
 operator read out; without it, compare by hand.
 
@@ -555,7 +556,9 @@ After that check, `init`:
 
 - accepts only the expected entries;
 - installs the files next to the config, private files mode 600;
-- requires a config directory you own, and tightens it to mode 700;
+- requires a config directory you own. It creates a missing one with mode
+  700, and refuses an existing one that group or others can access. It never
+  changes an existing directory such as `$HOME`;
 - writes through fresh temporary files that never follow symlinks;
 - refuses to replace a different existing file without `--force`;
 - writes the config with `tls://` and checks the connection.

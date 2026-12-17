@@ -44,8 +44,13 @@ valid_id() {
   [ "${#1}" -le 64 ]
 }
 positive() { case "$1" in ''|*[!0-9]*|0) return 1 ;; esac; }
+nl='
+'
+# One line only: awk validates line by line, so an embedded newline must be refused first.
+one_line() { case "$1" in *"$nl"*|*"$(printf '\r')"*) return 1 ;; esac; }
 # IPv4 as four 0-255 decimal octets, or an IPv6 address (hex groups and colons, at most 45 chars).
 valid_ip() {
+  one_line "$1" || return 1
   case "$1" in
     *:*) case "$1" in *[!0-9a-fA-F:.]*|*:::*) return 1 ;; esac; [ "${#1}" -le 45 ] ;;
     *) printf '%s\n' "$1" | awk -F. 'NF != 4 { exit 1 }
@@ -54,7 +59,7 @@ valid_ip() {
 }
 # DNS name: dot-separated labels of 1-63 letters, digits or hyphens, not starting or ending with a hyphen.
 valid_dns() {
-  [ "${#1}" -le 253 ] && printf '%s\n' "$1" | awk -F. '{ for (i = 1; i <= NF; i++)
+  one_line "$1" && [ "${#1}" -le 253 ] && printf '%s\n' "$1" | awk -F. '{ for (i = 1; i <= NF; i++)
     if ($i !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/ || length($i) > 63) exit 1 }'
 }
 while [ "$#" -gt 0 ]; do

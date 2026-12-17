@@ -131,7 +131,21 @@ def _readme(agent: str, server: str, project: str | None, tls: bool, filename: s
     )
 
 
-def create(
+@dataclass(frozen=True)
+class Created:
+    """A written bundle and the values to confirm out of band, computed from the bytes written."""
+
+    path: Path
+    sha256: str
+    ca_fingerprint: str | None
+
+
+def create(*args, **kwargs) -> Path:
+    """Write a bundle; returns its path (see create_bundle for the out-of-band values)."""
+    return create_bundle(*args, **kwargs).path
+
+
+def create_bundle(
     agent: str,
     server: str,
     hub_dir: Path,
@@ -139,8 +153,8 @@ def create(
     project: str | None = None,
     credentials: Path | None = None,
     tls: bool = True,
-) -> Path:
-    """Write AGENT.cpeer-bundle.tar (mode 600, never overwriting). Returns its path."""
+) -> Created:
+    """Write AGENT.cpeer-bundle.tar (mode 600, never overwriting)."""
     check_agent(agent)
     if project:
         check_token(project, "project")
@@ -177,18 +191,26 @@ def create(
         README: _readme(agent, server, project, tls, output.name).encode(),
         **files,
     }
-    try:
-        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise ConfigError(f"{output} already exists; move it away first") from None
-    with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w", format=tarfile.PAX_FORMAT) as tar:
+    # Build the archive in memory, so the digest printed for out-of-band comparison is the digest of
+    # exactly the bytes written, never of a later re-read of the file.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, data in members.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mtime = int(time.time())
             info.mode = 0o600 if name in SECRET_FILES else 0o644
             tar.addfile(info, io.BytesIO(data))
-    return output
+    raw = buf.getvalue()
+    try:
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ConfigError(f"{output} already exists; move it away first") from None
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return Created(output, _sha256(raw), ca_fingerprint(files[CA]) if CA in files else None)
 
 
 @dataclass(frozen=True)
@@ -197,6 +219,7 @@ class Bundle:
     server: str
     project: str | None
     files: dict[str, bytes]
+    sha256: str  # of the exact bytes that were parsed (and will be installed)
 
     @property
     def tls(self) -> bool:
@@ -274,7 +297,7 @@ def read(path: Path) -> tuple[Bundle, list[str]]:
         raise ConfigError(f"bundle {path} has only part of the TLS files")
     _check_server(server, tls=bool(present))
     _check_consistency(agent, files, f"bundle {path}")
-    return Bundle(agent, server, project, files), warnings
+    return Bundle(agent, server, project, files, _sha256(raw)), warnings
 
 
 CONNECTION_SETTINGS = ("server", "agent", "credentials", "trusted_keys", "tls_ca", "tls_cert", "tls_key")
@@ -322,26 +345,45 @@ def _write_private(dest: Path, data: bytes, mode: int) -> None:
         with os.fdopen(fd, "wb") as fh:
             os.fchmod(fh.fileno(), mode)
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())  # the content is on disk before the rename makes it visible
         os.replace(tmp, dest)
+        _fsync_dir(dest.parent)  # and the rename itself survives a crash
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
 
 
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _prepare_directory(directory: Path) -> list[str]:
     """Create the directory mode 700, or check an existing one: it must be a real directory owned by
-    the current user, and is tightened to 700 if group or others have any access."""
+    the current user and not accessible by group or others. Only a directory created here is
+    chmod-ed; an existing one (it could be $HOME or the current directory) is never changed."""
     notes = []
+    created = not os.path.lexists(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = os.lstat(directory)
     if not stat.S_ISDIR(st.st_mode):
         raise ConfigError(f"{directory} is not a directory (a symlink?); use a real directory")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise ConfigError(f"{directory} is not owned by you; install into a directory you own")
-    if st.st_mode & 0o077:
-        os.chmod(directory, 0o700)
-        notes.append(f"tightened {directory} to mode 700")
+    if created:
+        if st.st_mode & 0o077:  # umask or a parent ACL widened it
+            os.chmod(directory, 0o700)
+        notes.append(f"created {directory} (mode 700)")
+    elif st.st_mode & 0o077:
+        raise ConfigError(
+            f"{directory} is accessible by group/others. Use a private directory for the config, for "
+            f"example --config ~/.config/context-peer/config.toml, or run: chmod 700 {directory}"
+        )
     return notes
 
 
@@ -371,12 +413,6 @@ def install(
     if report is not None:
         report.extend(notes)
     return settings_for(bundle, directory)
-
-
-def file_sha256(path: Path) -> str:
-    """SHA-256 of the bundle file, to compare out of band. The manifest digests inside the bundle
-    only detect corruption: whoever can swap the bundle can rewrite them too."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def ca_fingerprint(pem: bytes) -> str:
