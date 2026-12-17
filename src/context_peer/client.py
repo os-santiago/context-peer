@@ -27,9 +27,12 @@ STREAM = "CPEER_MSG"
 STREAM_SUBJECTS = ["cpeer.msg.>"]
 CTX_BUCKET = "CPEER_CTX"
 INBOX_BUCKET = "CPEER_INBOX"
+PRESENCE_BUCKET = "CPEER_PRESENCE"
+PRESENCE_TTL_SECONDS = 15 * 60
+PRESENCE_STATUSES = ("working", "waiting-review", "blocked", "idle")
 MAX_WAIT_SECONDS = 300
 MESSAGE_MAX_AGE_SECONDS = 30 * 24 * 3600
-MAX_CTX_VALUE_BYTES = 256 * 1024
+MAX_CTX_VALUE_BYTES = 128 * 1024
 # JetStream error code for "wrong last sequence" on expected-last-subject-sequence publishes.
 ERR_WRONG_LAST_SEQUENCE = 10071
 
@@ -52,22 +55,16 @@ def _key_timestamp() -> str:
     return now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond // 1000:03d}Z"
 
 
-async def kv_keys(kv: Any, pattern: str) -> list[str]:
-    """List live keys matching a NATS wildcard pattern (server-side filter).
+async def kv_keys(js: Any, bucket: str, pattern: str) -> list[str]:
+    """List keys of a bucket matching a NATS wildcard pattern.
 
-    nats-py's ``KeyValue.keys(filters=...)`` filters by substring on the client, which does not
-    understand wildcards, so we use a filtered watcher instead.
+    Uses the stream's per-subject state instead of a watcher, so agents need no permission to
+    create consumers on KV streams (a consumer's delivery subject could otherwise be abused to
+    inject messages). Deleted keys may still be listed; callers skip them on get.
     """
-    watcher = await kv.watch(pattern, ignore_deletes=True, meta_only=True)
-    keys: list[str] = []
-    try:
-        async for entry in watcher:
-            if entry is None:
-                break
-            keys.append(entry.key)
-    finally:
-        await watcher.stop()
-    return keys
+    prefix = f"$KV.{bucket}."
+    info = await js.stream_info(f"KV_{bucket}", subjects_filter=prefix + pattern)
+    return sorted(subj[len(prefix) :] for subj in (info.state.subjects or {}))
 
 
 def _as_utc(value: Any) -> datetime | None:
@@ -166,41 +163,61 @@ class Peer:
             await self.js.stream_info(STREAM)
             result["stream"] = f"{STREAM} exists"
         except js_errors.NotFoundError:
-            await self.js.add_stream(
-                api.StreamConfig(
-                    name=STREAM,
-                    description="context-peer mailbox",
-                    subjects=STREAM_SUBJECTS,
-                    retention=api.RetentionPolicy.LIMITS,
-                    storage=api.StorageType.FILE,
-                    discard=api.DiscardPolicy.OLD,
-                    max_age=MESSAGE_MAX_AGE_SECONDS,
-                    max_msg_size=64 * 1024,
-                    duplicate_window=120,
-                    allow_direct=True,
-                )
-            )
+            await self._provision(self._add_stream(), STREAM)
             result["stream"] = f"{STREAM} created"
-        for bucket, history, desc in (
-            (CTX_BUCKET, 10, "context-peer shared context"),
-            (INBOX_BUCKET, 1, "context-peer per-agent unread messages"),
+        for bucket, history, ttl, desc in (
+            (CTX_BUCKET, 10, None, "context-peer shared context"),
+            (INBOX_BUCKET, 1, None, "context-peer per-agent unread messages"),
+            (PRESENCE_BUCKET, 1, PRESENCE_TTL_SECONDS, "context-peer agent presence"),
         ):
             try:
                 await self.js.key_value(bucket)
                 result[bucket] = f"{bucket} exists"
             except js_errors.BucketNotFoundError:
-                await self.js.create_key_value(
-                    api.KeyValueConfig(
-                        bucket=bucket,
-                        description=desc,
-                        history=history,
-                        storage=api.StorageType.FILE,
-                        max_value_size=MAX_CTX_VALUE_BYTES,
-                    )
+                await self._provision(
+                    self.js.create_key_value(
+                        api.KeyValueConfig(
+                            bucket=bucket,
+                            description=desc,
+                            history=history,
+                            ttl=ttl,
+                            storage=api.StorageType.FILE,
+                            max_value_size=MAX_CTX_VALUE_BYTES,
+                        )
+                    ),
+                    bucket,
                 )
                 result[bucket] = f"{bucket} created"
         result["consumer"] = await self._ensure_consumer()
         return result
+
+    def _add_stream(self) -> Any:
+        return self.js.add_stream(
+            api.StreamConfig(
+                name=STREAM,
+                description="context-peer mailbox",
+                subjects=STREAM_SUBJECTS,
+                retention=api.RetentionPolicy.LIMITS,
+                storage=api.StorageType.FILE,
+                discard=api.DiscardPolicy.OLD,
+                max_age=MESSAGE_MAX_AGE_SECONDS,
+                max_msg_size=64 * 1024,
+                duplicate_window=120,
+                allow_direct=True,
+            )
+        )
+
+    @staticmethod
+    async def _provision(op: Any, what: str) -> Any:
+        try:
+            return await op
+        except (nats.errors.TimeoutError, js_errors.APIError) as exc:
+            if isinstance(exc, nats.errors.TimeoutError) or getattr(exc, "code", None) in (401, 403):
+                raise ConfigError(
+                    f"{what} does not exist and this user may not create it. On the hub, run "
+                    "'cpeer init' once with the provisioning identity (the 'human' user from gen-auth.sh)."
+                ) from None
+            raise
 
     async def _ensure_consumer(self) -> str:
         name = inbox_consumer_name(self.cfg.require_agent())
@@ -233,12 +250,12 @@ class Peer:
     # -- mailbox ------------------------------------------------------------------
 
     async def thread_count(self, project: str, thread: str) -> int:
-        subj = envelope.subject(project, thread)
+        filt = envelope.thread_filter(project, thread)
         try:
-            info = await self.js.stream_info(STREAM, subjects_filter=subj)
+            info = await self.js.stream_info(STREAM, subjects_filter=filt)
         except js_errors.NotFoundError:
             raise ConfigError(f"stream {STREAM} does not exist on the hub; run 'cpeer init'") from None
-        return int((info.state.subjects or {}).get(subj, 0))
+        return sum(int(n) for n in (info.state.subjects or {}).values())
 
     async def _last_subject_seq(self, subj: str) -> int:
         try:
@@ -271,15 +288,19 @@ class Peer:
             reply_to=reply_to,
         )
         secret_guard.ensure_clean(body + "\n" + "\n".join(env["refs"]), "message")
-        subj = envelope.subject(project, thread)
+        subj = envelope.subject(project, thread, sender)
+        filt = envelope.thread_filter(project, thread)
         payload = envelope.encode(env)
         for _ in range(5):
-            last_seq = await self._last_subject_seq(subj)
+            last_seq = await self._last_subject_seq(filt)
             count = await self.thread_count(project, thread)
             check_turn_limit(count, self.cfg.max_thread_messages, thread)
+            # The sequence check covers the whole thread (all senders), so concurrent writers
+            # cannot slip past the turn limit.
             headers = {
                 "Nats-Msg-Id": env["id"],
                 "Nats-Expected-Last-Subject-Sequence": str(last_seq),
+                "Nats-Expected-Last-Subject-Sequence-Subject": filt,
             }
             try:
                 ack = await self.js.publish(subj, payload, stream=STREAM, headers=headers)
@@ -290,6 +311,11 @@ class Peer:
                 raise CpeerError(f"publish failed: {exc.description or exc}") from None
             except nats.errors.NoRespondersError:
                 raise ConfigError(f"stream {STREAM} does not exist on the hub; run 'cpeer init'") from None
+            except nats.errors.TimeoutError:
+                raise CpeerError(
+                    "publish was not acknowledged; the hub may have denied it (a user may only publish "
+                    "as itself) or the hub is unreachable"
+                ) from None
             env_out = dict(env)
             env_out["_seq"] = ack.seq
             return env_out
@@ -331,12 +357,12 @@ class Peer:
     async def unread(self, limit: int = 50) -> list[dict[str, Any]]:
         me = self.cfg.require_agent()
         kv = await self._kv(INBOX_BUCKET)
-        keys = await kv_keys(kv, f"{me}.>")
+        keys = await kv_keys(self.js, INBOX_BUCKET, f"{me}.>")
         out = []
         for key in keys:
             try:
                 entry = await kv.get(key)
-            except js_errors.KeyNotFoundError:
+            except js_errors.NotFoundError:
                 continue
             try:
                 out.append(envelope.decode(entry.value))
@@ -388,12 +414,12 @@ class Peer:
     async def thread(self, project: str, thread: str) -> list[dict[str, Any]]:
         """All valid messages on a thread, in order. Invalid messages are skipped."""
         project = envelope.check_token(project, "project")
-        subj = envelope.subject(project, thread)
+        filt = envelope.thread_filter(project, thread)
         out: list[dict[str, Any]] = []
         seq = 1
         while True:
             try:
-                raw = await self.js.get_msg(STREAM, seq=seq, subject=subj, next=True)
+                raw = await self.js.get_msg(STREAM, seq=seq, subject=filt, next=True)
             except js_errors.NotFoundError:
                 break
             try:
@@ -481,8 +507,8 @@ class Peer:
         return await self._append(key, markdown)
 
     async def _latest_key(self, prefix: str) -> str | None:
-        kv = await self._kv(CTX_BUCKET)
-        keys = await kv_keys(kv, f"{prefix}.>")
+        await self._kv(CTX_BUCKET)
+        keys = await kv_keys(self.js, CTX_BUCKET, f"{prefix}.>")
         return max(keys) if keys else None
 
     async def handoff_latest(self, project: str) -> tuple[str, str]:
@@ -491,7 +517,10 @@ class Peer:
         if key is None:
             raise NotFoundError(f"no handoff for project {project!r}")
         kv = await self._kv(CTX_BUCKET)
-        entry = await kv.get(key)
+        try:
+            entry = await kv.get(key)
+        except js_errors.NotFoundError:
+            raise NotFoundError(f"latest handoff {key} was deleted") from None
         return key, (entry.value or b"").decode("utf-8")
 
     async def decision_add(self, project: str, slug: str, text: str) -> str:
@@ -500,6 +529,45 @@ class Peer:
             raise ValidationError(f"invalid decision slug {slug!r}: use lowercase letters, digits and '-'")
         key = f"{project}.decision.{_key_timestamp()}.{slug}"
         return await self._append(key, text)
+
+    # -- presence -----------------------------------------------------------------
+
+    async def presence_set(self, status: str, note: str = "", project: str | None = None) -> dict[str, Any]:
+        """Publish this agent's presence. Entries expire after PRESENCE_TTL_SECONDS."""
+        me = self.cfg.require_agent()
+        if status not in PRESENCE_STATUSES:
+            raise ValidationError(f"invalid status {status!r}; use one of {', '.join(PRESENCE_STATUSES)}")
+        note = (note or "").strip()
+        if len(note) > 200:
+            raise ValidationError("presence note is longer than 200 characters")
+        secret_guard.ensure_clean(note, "presence note")
+        proj = project or self.cfg.project
+        if proj:
+            envelope.check_token(proj, "project")
+        entry = {"agent": me, "status": status, "note": note, "ts": envelope.utc_now(), "project": proj}
+        kv = await self._kv(PRESENCE_BUCKET)
+        await kv.put(me, json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+        return entry
+
+    async def presence_list(self) -> list[dict[str, Any]]:
+        """Current presence of every agent seen in the last PRESENCE_TTL_SECONDS."""
+        kv = await self._kv(PRESENCE_BUCKET)
+        out = []
+        for key in await kv_keys(self.js, PRESENCE_BUCKET, "*"):
+            try:
+                entry = await kv.get(key)
+                data = json.loads((entry.value or b"").decode("utf-8"))
+            except (js_errors.NotFoundError, ValueError):
+                continue
+            # The key is bound to the writer by hub permissions; ignore entries claiming another agent.
+            if (
+                not isinstance(data, dict)
+                or data.get("agent") != key
+                or data.get("status") not in PRESENCE_STATUSES
+            ):
+                continue
+            out.append({k: data.get(k) for k in ("agent", "status", "note", "ts", "project")})
+        return sorted(out, key=lambda e: e["agent"])
 
 
 def to_json(obj: Any) -> str:

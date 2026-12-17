@@ -89,9 +89,15 @@ def test_missing_property_rejected():
 def test_decode_round_trip_and_subject_check():
     env = make()
     data = envelope.encode(env)
-    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405") == env
+    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude") == env
     with pytest.raises(ValidationError, match="does not match subject"):
-        envelope.decode(data, "cpeer.msg.ai-sdlc.other")
+        envelope.decode(data, "cpeer.msg.ai-sdlc.other.claude")
+
+
+def test_decode_rejects_sender_that_differs_from_subject():
+    data = envelope.encode(make())  # from = claude
+    with pytest.raises(ValidationError, match="impersonation"):
+        envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.codex")
 
 
 def test_decode_rejects_garbage_and_invalid_json_objects():
@@ -101,7 +107,10 @@ def test_decode_rejects_garbage_and_invalid_json_objects():
         envelope.decode(json.dumps({"id": "x"}).encode())
 
 
-def test_subject_rejects_wildcards():
+def test_subject_rejects_wildcards_and_carries_sender():
     with pytest.raises(ValidationError):
-        envelope.subject("proj", ">")
-    assert envelope.subject("proj", "t-1") == "cpeer.msg.proj.t-1"
+        envelope.subject("proj", ">", "claude")
+    with pytest.raises(ValidationError):
+        envelope.subject("proj", "t", "*")
+    assert envelope.subject("proj", "t-1", "claude") == "cpeer.msg.proj.t-1.claude"
+    assert envelope.thread_filter("proj", "t-1") == "cpeer.msg.proj.t-1.*"

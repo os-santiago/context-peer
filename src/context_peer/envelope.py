@@ -72,8 +72,14 @@ def utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def subject(project: str, thread: str) -> str:
-    return f"{SUBJECT_PREFIX}.{check_token(project, 'project')}.{check_token(thread, 'thread')}"
+def thread_filter(project: str, thread: str) -> str:
+    """Wildcard subject matching every message of a thread, whoever sent it."""
+    return f"{SUBJECT_PREFIX}.{check_token(project, 'project')}.{check_token(thread, 'thread')}.*"
+
+
+def subject(project: str, thread: str, sender: str) -> str:
+    """Publish subject. The sender is the last token so that hub permissions can bind it to the user."""
+    return thread_filter(project, thread)[:-1] + check_agent(sender, "sender")
 
 
 def build(
@@ -108,12 +114,21 @@ def encode(envelope: dict[str, Any]) -> bytes:
 
 
 def decode(data: bytes, subject_name: str | None = None) -> dict[str, Any]:
-    """Parse and validate a received envelope. The subject must match project and thread."""
+    """Parse and validate a received envelope.
+
+    When the subject is given it must equal ``cpeer.msg.<project>.<thread>.<from>``. The hub only lets
+    a user publish on subjects ending in its own id, so this check is what makes ``from`` trustworthy.
+    """
     try:
         env = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidationError(f"received message is not valid JSON: {exc}") from None
     validate(env)
-    if subject_name is not None and subject_name != f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}":
-        raise ValidationError(f"envelope project/thread does not match subject {subject_name!r}")
+    if subject_name is not None:
+        expected = f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}.{env['from']}"
+        if subject_name != expected:
+            raise ValidationError(
+                f"envelope does not match subject {subject_name!r} (sender, project or thread differ; "
+                "possible impersonation)"
+            )
     return env

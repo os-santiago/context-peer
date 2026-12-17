@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, handoff
-from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer, to_json
+from .client import MAX_WAIT_SECONDS, PRESENCE_STATUSES, UNTRUSTED_NOTICE, Peer, to_json
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES
 from .errors import CpeerError
@@ -210,6 +210,26 @@ def cmd_decision(args: argparse.Namespace, cfg: Config) -> int:
     return asyncio.run(_with_peer(cfg, run))
 
 
+def cmd_presence(args: argparse.Namespace, cfg: Config) -> int:
+    async def run(peer: Peer) -> int:
+        if args.presence_cmd == "set":
+            entry = await peer.presence_set(args.status, args.note or "", args.project)
+            print(f"presence {entry['agent']}: {entry['status']}")
+            return 0
+        entries = await peer.presence_list()
+        if args.json:
+            print(to_json({"presence": entries}))
+        elif not entries:
+            print("no agent reported presence in the last 15 minutes")
+        else:
+            for e in entries:
+                note = f" - {e['note']}" if e.get("note") else ""
+                print(f"{e['agent']:<16} {e['status']:<15} {e.get('project') or '-':<20} {e['ts']}{note}")
+        return 0
+
+    return asyncio.run(_with_peer(cfg, run))
+
+
 def cmd_mcp(args: argparse.Namespace, cfg: Config) -> int:
     from .mcp_server import serve
 
@@ -298,6 +318,15 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--file")
     g.add_argument("--text")
 
+    s = sub.add_parser("presence", help="publish or list agent presence (expires after 15 minutes)")
+    psub = s.add_subparsers(dest="presence_cmd", required=True)
+    g = psub.add_parser("set")
+    g.add_argument("status", choices=PRESENCE_STATUSES)
+    g.add_argument("--note", help="short note (max 200 characters)")
+    g.add_argument("--project", help="project (default from config)")
+    g = psub.add_parser("list")
+    g.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="run the MCP server over stdio")
     return p
 
@@ -311,6 +340,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "ctx": cmd_ctx,
     "handoff": cmd_handoff,
     "decision": cmd_decision,
+    "presence": cmd_presence,
     "mcp": cmd_mcp,
 }
 

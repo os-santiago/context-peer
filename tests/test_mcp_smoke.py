@@ -20,6 +20,8 @@ EXPECTED_TOOLS = {
     "handoff_write",
     "handoff_latest",
     "decision_add",
+    "presence_set",
+    "presence_list",
 }
 
 
@@ -45,7 +47,7 @@ async def test_mcp_lists_all_tools(tmp_path):
         result = await client.list_tools()
     tools = {t.name: t for t in result.tools}
     assert set(tools) == EXPECTED_TOOLS
-    for name in ("msg_inbox", "msg_thread", "ctx_get", "handoff_latest"):
+    for name in ("msg_inbox", "msg_thread", "ctx_get", "handoff_latest", "presence_list"):
         assert "UNTRUSTED" in tools[name].description
     assert tools["msg_inbox"].input_schema["properties"]["wait_seconds"]
 
