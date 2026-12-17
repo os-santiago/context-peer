@@ -882,11 +882,9 @@ class Peer:
         kv = await self._kv(LOG_BUCKET)
         try:
             await kv.create(key, data)
-        except js_errors.KeyWrongLastSequenceError:
+        except js_errors.KeyWrongLastSequenceError:  # the only collision signal (err_code 10071)
             raise _KeyTaken(f"{key} already exists (append-only)") from None
         except js_errors.APIError as exc:
-            if exc.err_code in (10071, 10077):  # wrong last sequence / per-subject limit: key taken
-                raise _KeyTaken(f"{key} already exists (append-only)") from None
             raise CpeerError(f"write to {key} refused by the hub: {exc.description or exc}") from None
         except nats.errors.TimeoutError:
             raise CpeerError(f"write to {key} was not acknowledged (denied by the hub?)") from None
@@ -900,7 +898,8 @@ class Peer:
             try:
                 return await self._append(make_key(), value)
             except _KeyTaken:
-                await asyncio.sleep(random.uniform(0.002, 0.036) * (attempt + 1))  # noqa: S311 - jitter only
+                if attempt + 1 < APPEND_ATTEMPTS:  # no sleep after the last attempt
+                    await asyncio.sleep(random.uniform(0.002, 0.036) * (attempt + 1))  # noqa: S311 - jitter
         raise ConflictError("could not find a free log key after several attempts; retry")
 
     async def handoff_write(self, project: str, markdown: str) -> str:

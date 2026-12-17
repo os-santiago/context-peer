@@ -122,9 +122,13 @@ class LocalState:
         Deletion must not trust the local clock alone: one run with the clock ahead would forget ids
         whose messages are still inside the acceptance window once the clock is back, and a
         reflected copy would then be accepted again. The cutoff is therefore bounded by the newest
-        signed timestamp ever accepted (itself stored no later than its arrival time plus skew),
-        which a running-ahead local clock cannot move. Nothing is deleted before the first accepted
-        message."""
+        signed timestamp ever accepted. Nothing is deleted before the first accepted message.
+
+        Scope: this protects against a clock glitch on this client only. If the senders share the
+        glitch (same workstation, or a shared NTP source that jumps forward), a message signed
+        during the glitch raises the newest accepted timestamp too, ids are pruned early, and after
+        recovery the replay window is open again until real time catches up. A monotonic or
+        fail-closed bound is a follow-up."""
         now = time.time() if now is None else now
         if now - self._last_prune < 60:
             return
@@ -156,21 +160,30 @@ class LocalState:
     @_db_errors
     def add_unread(self, msg_id: str, sender: str, ts: float, subject: str, data: bytes) -> bool:
         """Record a newly accepted message. False if the id was already known (a replay, or a
-        redelivery of a message already read: its read mark is never overwritten)."""
-        cur = self.db.execute(
-            "INSERT OR IGNORE INTO messages (id, sender, ts, status, subject, data) "
-            "VALUES (?, ?, ?, 'unread', ?, ?)",
-            (msg_id, sender, ts, subject, data),
-        )
-        if cur.rowcount != 1:
-            return False
-        # Newest accepted signed time, never later than arrival plus skew: bounds pruning (see prune).
-        self.db.execute(
-            "INSERT INTO meta (k, v) VALUES ('newest_accepted', ?) "
-            "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
-            (min(ts, time.time() + self.skew),),
-        )
-        return True
+        redelivery of a message already read: its read mark is never overwritten).
+
+        Also raises the newest accepted signed timestamp that bounds pruning (see prune for its
+        scope). The caller only passes messages that passed the freshness check, so ``ts`` is at
+        most this client's now plus the clock-skew allowance."""
+        self.db.execute("BEGIN IMMEDIATE")  # the id and the pruning bound change together
+        try:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO messages (id, sender, ts, status, subject, data) "
+                "VALUES (?, ?, ?, 'unread', ?, ?)",
+                (msg_id, sender, ts, subject, data),
+            )
+            added = cur.rowcount == 1
+            if added:
+                self.db.execute(
+                    "INSERT INTO meta (k, v) VALUES ('newest_accepted', ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
+                    (ts,),
+                )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return added
 
     @_db_errors
     def unread(self) -> list[tuple[str, str, bytes]]:

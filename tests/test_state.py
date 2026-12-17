@@ -125,3 +125,24 @@ def test_nothing_is_pruned_before_the_first_accepted_message(tmp_path):
         st.db.execute("INSERT INTO messages (id, sender, ts, status) VALUES ('x', 'claude', 0, 'read')")
     st.prune(time.time() + 10 * 365 * 86400)
     assert st.seen("x")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="known limitation (follow-up): a forward glitch shared by the senders moves the pruning bound",
+)
+def test_limitation_shared_clock_glitch_reopens_replay(tmp_path):
+    """If the receiver and a co-located signer jump forward together, the glitch-time message is
+    fresh to the receiver, raises the newest accepted timestamp, and the next prune forgets an
+    approval id that is still acceptable once the clocks recover. Strict xfail: if this starts
+    passing, the limitation is fixed and the README must be updated."""
+    day = 86400
+    st = state.LocalState("codex", tmp_path, retention_seconds=7 * day + 1200, skew_seconds=600)
+    real = time.time()
+    st.add_unread("approved-once", "human", real - 6 * day, "s", MSG)
+    st.mark_read("approved-once")
+    glitch = real + 3 * day
+    st.add_unread("during-glitch", "claude", glitch, "s", MSG)  # signed by a co-located, glitched sender
+    st.mark_read("during-glitch")
+    st.prune(glitch)
+    assert st.seen("approved-once")  # fails today: the id was forgotten while still acceptable
