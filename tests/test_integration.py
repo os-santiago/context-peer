@@ -888,3 +888,33 @@ async def test_ctx_put_refuses_a_write_readers_would_not_select(make_peer):
             await codex.ctx_put(project, "environment", "mine", expected_revision=rev)
     finally:
         await close_all(claude, codex)
+
+
+async def test_concurrent_log_writes_from_one_identity_all_land(make_peer):
+    claude = await make_peer("claude")
+    project = claude.cfg.project
+    try:
+        keys = await asyncio.gather(
+            *(claude.decision_add(project, f"d{i}", f"decision {i}") for i in range(10))
+        )
+        assert len(set(keys)) == 10
+        listed = {d["key"]: d["text"] for d in await claude.decision_list(project)}
+        assert listed == {k: f"decision {i}" for i, k in enumerate(keys)}
+    finally:
+        await close_all(claude)
+
+
+async def test_non_collision_log_errors_keep_their_cause(make_peer, monkeypatch):
+    claude = await make_peer("claude")
+    try:
+        from context_peer import client as client_mod
+
+        monkeypatch.setattr(client_mod, "MAX_DOC_BYTES", 10**9)  # let an oversized document reach the hub
+        monkeypatch.setattr(client_mod, "MAX_CTX_VALUE_BYTES", 10**9)
+        with pytest.raises(CpeerError, match="message size exceeds maximum") as exc:
+            await claude._append_new(
+                lambda: f"{claude.cfg.project}.decision.20261217T000000000Z.big.x", "x" * 300_000
+            )
+        assert not isinstance(exc.value, ConflictError)
+    finally:
+        await close_all(claude)
