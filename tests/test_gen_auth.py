@@ -153,3 +153,36 @@ def test_an_observer_file_with_a_signing_key_is_refused(tmp_path):
     result = run(hub, "claude")
     assert result.returncode == 1 and "observers never sign" in result.stderr
     assert digest(hub / "auth.conf") == conf
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'signing_key = "x"',
+        'signing_key="x"',
+        '  signing_key = "x"',
+        '"signing_key" = "x"',
+        "'signing_key'='x'",
+    ],
+)
+def test_every_toml_spelling_of_a_signing_key_is_refused(tmp_path, line):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    assert run(hub, "claude", "--observer", "tiamos").returncode == 0
+    with (hub / "observers" / "tiamos.toml").open("a") as fh:
+        fh.write(line + "\n")
+    result = run(hub, "claude")
+    assert result.returncode == 1 and "observers never sign" in result.stderr
+
+
+def test_an_observer_only_hub_is_generated(tmp_path):
+    """No agent: the operator and the observer only; nothing fails on an empty secrets/."""
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    result = run(hub, "--observer", "tiamos")
+    assert result.returncode == 0, result.stderr
+    assert (hub / "observers" / "tiamos.toml").stat().st_mode & 0o777 == 0o600
+    assert (hub / "auth.conf").stat().st_mode & 0o777 == 0o600
+    assert sorted(tomllib.loads((hub / "trusted_keys.toml").read_text())) == ["human"]

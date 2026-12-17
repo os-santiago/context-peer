@@ -202,8 +202,12 @@ checks that every reader rejects the result and keeps working.
   has no inbox. It has no signing key and is not in `trusted_keys.toml`, so
   nothing it could make appear on the hub is ever accepted as signed. Like every
   user, it can still use the reply-subject reflection above. Because it cannot
-  publish any bytes of its own, it can only replay messages that are already
-  stored, and readers reject those as replays or invalid.
+  publish any bytes of its own, it can only replay content that is already
+  stored, under its original signature, author and timestamp. Readers reject a
+  replayed message, and a replayed context value older than the last one seen;
+  the log bucket refuses a second write to a key.
+  A replayed presence entry is accepted only within its 15-minute lifetime, so
+  the worst case is an agent's stale status for up to 15 minutes.
 - **`from` is verified.** Receivers check that the signature belongs to the
   pinned key of `from` and that the last subject token equals `from`.
 - **No secrets travel through the channel.** The secret guard is a best-effort

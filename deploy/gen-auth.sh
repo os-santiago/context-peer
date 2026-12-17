@@ -174,7 +174,8 @@ observer_block() {
     printf 'user = "%s"\npassword = "%s"\n' "$o" "$(gen_password)" > "$creds"
     echo "created $creds" >&2
   fi
-  if grep -q '^signing_key = ' "$creds"; then
+  # Any TOML spelling of the key: bare or quoted, with or without spaces.
+  if grep -Eq "^[[:space:]]*[\"']?signing_key[\"']?[[:space:]]*=" "$creds"; then
     echo "$creds has a signing_key; observers never sign. Remove that line and rerun" >&2; exit 1
   fi
   pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
@@ -236,7 +237,8 @@ trap 'rm -f "$tmp" "$trusted"' EXIT
 mv "$tmp" auth.conf
 chmod 644 "$trusted"
 mv "$trusted" trusted_keys.toml
-chmod 600 auth.conf secrets/*.toml "$HUMAN_DIR/human.toml"
+chmod 600 auth.conf "$HUMAN_DIR/human.toml"
+for f in secrets/*.toml; do [ ! -e "$f" ] || chmod 600 "$f"; done  # none on an observer-only hub
 for o in $observers; do chmod 600 "observers/$o.toml"; done
 echo "wrote auth.conf (bcrypt) and trusted_keys.toml for: human$agents${observers:+ (observers:$observers)}" >&2
 cat >&2 <<WARN
