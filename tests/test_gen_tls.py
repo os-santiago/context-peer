@@ -166,7 +166,20 @@ def test_lifetimes_are_configurable_and_input_is_validated(tmp_path):
     assert run(d, "--ca-days", "30", "--days", "7", "--ip", "127.0.0.1", "codex").returncode == 0
     cert = load(d / "pki" / "clients" / "codex-cert.pem")
     assert (cert.not_valid_after_utc - dt.datetime.now(dt.UTC)).days in (6, 7)
-    for bad in (["--ip", "1.2.3.4;rm"], ["--dns", "a b"], ["--days", "0"], ["Bad-Name"], ["--bogus"]):
+    bad_inputs = (
+        ["--ip", "1.2.3.4;rm"],
+        ["--ip", "256.1.1.1"],
+        ["--ip", "1.2.3"],
+        ["--ip", "1..2.3"],
+        ["--ip", "fe80:::1"],
+        ["--dns", "a b"],
+        ["--dns", "-hub.lan"],
+        ["--dns", "hub..lan"],
+        ["--days", "0"],
+        ["Bad-Name"],
+        ["--bogus"],
+    )
+    for bad in bad_inputs:
         assert run(d, *bad).returncode == 2, bad
     fresh = tmp_path / "fresh"
     fresh.mkdir()
@@ -210,3 +223,35 @@ def test_a_certificate_that_does_not_match_its_key_is_reissued(pki):
     unchanged = digest(pki / "pki" / "clients" / "claude-cert.pem")
     assert run(pki).returncode == 0
     assert digest(pki / "pki" / "clients" / "claude-cert.pem") == unchanged  # matching pairs are kept
+
+
+def test_renew_reissues_only_what_was_asked(pki):
+    server, codex, claude = (
+        pki / "tls" / "server-cert.pem",
+        pki / "pki" / "clients" / "codex-cert.pem",
+        pki / "pki" / "clients" / "claude-cert.pem",
+    )
+    before = {p: digest(p) for p in (server, codex, claude)}
+    assert run(pki, "--renew", "codex").returncode == 0
+    assert digest(codex) != before[codex]
+    assert digest(server) == before[server] and digest(claude) == before[claude]  # no hub restart needed
+    assert run(pki, "--renew-hub").returncode == 0
+    assert digest(server) != before[server] and digest(claude) == before[claude]
+
+
+def test_keys_without_a_ca_are_never_overwritten_silently(tmp_path):
+    d = tmp_path / "hub"
+    (d / "tls").mkdir(parents=True)
+    shutil.copy(SCRIPT, d / "gen-tls.sh")
+    (d / "tls" / "server-key.pem").write_text("an old key from elsewhere\n")
+    result = run(d, "--ip", "127.0.0.1")
+    assert result.returncode == 1 and "there is no CA" in result.stderr
+    assert (d / "tls" / "server-key.pem").read_text() == "an old key from elsewhere\n"
+    assert not (d / "tls" / "ca.pem").exists()
+    assert run(d, "--ip", "127.0.0.1", "--force").returncode == 0
+
+
+def test_openssl_errors_are_shown(pki):
+    (pki / "pki" / "ca-key.pem").write_text("not a key\n")
+    result = run(pki, "newagent")
+    assert result.returncode == 1 and "openssl x509 failed:" in result.stderr

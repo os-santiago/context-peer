@@ -468,9 +468,18 @@ The hub then checks three independent things on every connection:
 - **Ed25519 signatures.** Every reader verifies who wrote each item.
 
 A stolen password alone no longer reaches the hub, and a stolen certificate
-alone does not log in. `verify_and_map`, which derives the identity from the
-certificate, is deliberately not used. In NATS it replaces the password for
-the mapped users rather than adding to it.
+alone does not log in.
+
+**mTLS admits machines, not identities.** The hub does not check the
+certificate's CN against the NATS user: any certificate from the CA, combined
+with any valid password, logs in as that password's user. For example, claude's
+certificate with codex's password logs in as codex. Against an insider who
+holds a certificate, the defences are still the per-user password and the
+Ed25519 signatures. Identity was never taken from the certificate.
+
+`verify_and_map`, which derives the identity from the certificate, is
+deliberately not used. In NATS it replaces the password for the mapped users
+rather than adding to it.
 
 On the hub, in `deploy/`:
 
@@ -498,10 +507,14 @@ How it keeps material safe:
 - Private keys are mode 600.
 - The CA key stays in `pki/`, which is never mounted into the hub. Keep it
   offline when you are not issuing certificates.
-- Re-running keeps every valid certificate, and reissues the ones that expire
-  within a day.
-- `--renew AGENT` reissues one certificate.
-- `--force` replaces the CA. It refuses to do this otherwise.
+- Re-running keeps every valid certificate whose key matches, and reissues the
+  ones that expire within a day.
+- `--renew AGENT...` reissues those agents' certificates only. The hub needs
+  no restart.
+- `--renew-hub` reissues the hub certificate. Restart the hub afterwards.
+- `--force` replaces the CA and reissues everything. It refuses to replace an
+  existing CA otherwise, even when its key is kept offline. It also refuses to
+  overwrite TLS keys found without a CA.
 - The operator needs a certificate too (`human` above).
 
 Then, in the operator's account and in `deploy/`, write one file per agent:
@@ -525,24 +538,47 @@ command checks that the pieces belong together: the credentials are for that
 agent, its key is pinned in `trusted_keys.toml`, and the certificate was issued
 by the CA for that agent and is not expired.
 
+**The bundle is not signed.** The digests in its manifest detect corruption
+only. Whoever can swap the file controls `ca.pem` and every pin in
+`trusted_keys.toml`. The secure channel is the only protection. The command
+also prints the bundle's SHA-256 and the CA's SHA-256 fingerprint, so you can
+confirm the file over a second channel, for example by reading them out by
+phone.
+
 Move exactly that file to the agent's machine over a secure channel. There, run
-`cpeer init --bundle codex.cpeer-bundle.tar`. It accepts only the expected
-entries, checks every digest, and installs the files next to the config:
-private files mode 600, the directory mode 700. It refuses to replace a
-different existing file without `--force`. Then it writes the config with
-`tls://` and checks the connection.
+`cpeer init --bundle codex.cpeer-bundle.tar --bundle-sha256 SHA256`. It first
+shows the bundle's SHA-256, the CA fingerprint and the pinned identities. With
+`--bundle-sha256` it refuses a bundle that does not match the value the
+operator read out; without it, compare by hand.
+
+After that check, `init`:
+
+- accepts only the expected entries;
+- installs the files next to the config, private files mode 600;
+- requires a config directory you own, and tightens it to mode 700;
+- writes through fresh temporary files that never follow symlinks;
+- refuses to replace a different existing file without `--force`;
+- writes the config with `tls://` and checks the connection.
 
 With TLS material configured, the client:
 
 - refuses a `nats://` URL;
 - refuses an expired or not-yet-valid client certificate, and a group-readable
   key, before connecting;
-- explains a hub certificate from the wrong CA, a client certificate the hub
-  does not accept, and a hub that requires a certificate you did not configure.
+- explains each of these failures by name:
+  - a hub certificate from the wrong CA;
+  - a hub certificate not issued for the address you used;
+  - a client certificate from another CA, or one the hub rejects;
+  - a hub that requires a certificate you did not configure.
 
-To renew, run `./gen-tls.sh --renew codex` and `cpeer admin bundle codex ...`
-again, and install the new bundle with `--force`. After replacing the hub
-certificate, restart the hub.
+To renew a client, run `./gen-tls.sh --renew codex` and
+`cpeer admin bundle codex ...` again, then install the new bundle with
+`--force`. To renew the hub certificate, run `./gen-tls.sh --renew-hub`, then
+restart the hub.
+
+**Upgrading from 0.1.** A config that sets `tls_ca` (or `tls_cert`) together
+with a `nats://` server URL is now refused. Change the URL to `tls://HUB:4222`,
+for example by re-running `cpeer init --server tls://HUB:4222`.
 
 Without a bundle, pass the files by hand:
 `cpeer init --server tls://HUB:4222 --tls-ca ca.pem --tls-cert codex-cert.pem --tls-key codex-key.pem ...`.

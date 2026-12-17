@@ -14,9 +14,10 @@
 #                            first time; giving a different set later reissues the hub certificate.
 #   --ca-days N              CA lifetime in days (default 365)
 #   --days N                 hub and client certificate lifetime in days (default 90)
-#   --renew                  reissue the hub certificate and the listed agents' certificates
+#   --renew                  reissue the listed agents' certificates (even if still valid)
+#   --renew-hub              reissue the hub certificate (restart the hub afterwards)
 #   --force                  replace an existing CA. Every certificate it signed stops working:
-#                            reissue them all and redistribute ca.pem.
+#                            all are reissued; redistribute ca.pem and restart the hub.
 #
 # Re-running is safe: the CA and every existing, valid certificate are kept. Private keys are mode
 # 600 and never printed. The CA carries basicConstraints and keyUsage, and every leaf carries an
@@ -24,11 +25,15 @@
 set -eu
 
 cd "$(dirname "$0")"
-usage() { echo "usage: $0 [--ip ADDR]... [--dns NAME]... [--ca-days N] [--days N] [--renew] [--force] [AGENT...]" >&2; exit 2; }
+usage() {
+  echo "usage: $0 [--ip ADDR]... [--dns NAME]... [--ca-days N] [--days N] [--renew] [--renew-hub] [--force] [AGENT...]" >&2
+  exit 2
+}
 
 ca_days=365
 days=90
 renew=0
+renew_hub=0
 force=0
 sans=""
 agents=""
@@ -39,19 +44,33 @@ valid_id() {
   [ "${#1}" -le 64 ]
 }
 positive() { case "$1" in ''|*[!0-9]*|0) return 1 ;; esac; }
+# IPv4 as four 0-255 decimal octets, or an IPv6 address (hex groups and colons, at most 45 chars).
+valid_ip() {
+  case "$1" in
+    *:*) case "$1" in *[!0-9a-fA-F:.]*|*:::*) return 1 ;; esac; [ "${#1}" -le 45 ] ;;
+    *) printf '%s\n' "$1" | awk -F. 'NF != 4 { exit 1 }
+         { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i + 0 > 255) exit 1 }' ;;
+  esac
+}
+# DNS name: dot-separated labels of 1-63 letters, digits or hyphens, not starting or ending with a hyphen.
+valid_dns() {
+  [ "${#1}" -le 253 ] && printf '%s\n' "$1" | awk -F. '{ for (i = 1; i <= NF; i++)
+    if ($i !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/ || length($i) > 63) exit 1 }'
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --ip)
       [ "$#" -ge 2 ] || usage
-      case "$2" in *[!0-9a-fA-F.:]*|"") echo "invalid IP address: '$2'" >&2; exit 2 ;; esac
+      valid_ip "$2" || { echo "invalid IP address: '$2'" >&2; exit 2; }
       sans="${sans:+$sans,}IP:$2"; shift 2 ;;
     --dns)
       [ "$#" -ge 2 ] || usage
-      case "$2" in *[!a-zA-Z0-9.-]*|"") echo "invalid DNS name: '$2'" >&2; exit 2 ;; esac
+      valid_dns "$2" || { echo "invalid DNS name: '$2'" >&2; exit 2; }
       sans="${sans:+$sans,}DNS:$2"; shift 2 ;;
     --ca-days) [ "$#" -ge 2 ] && positive "$2" || usage; ca_days=$2; shift 2 ;;
     --days) [ "$#" -ge 2 ] && positive "$2" || usage; days=$2; shift 2 ;;
     --renew) renew=1; shift ;;
+    --renew-hub) renew_hub=1; shift ;;
     --force) force=1; shift ;;
     -h|--help) usage ;;
     -*) echo "unknown option: $1" >&2; usage ;;
@@ -69,8 +88,18 @@ umask 077
 mkdir -p tls pki/clients
 work=$(mktemp -d pki/.work.XXXXXX)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM  # dash runs the EXIT trap only on exit, not on a signal
 
-new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+# Run openssl quietly, but show its own error message (never key material) if it fails.
+ossl() {
+  openssl "$@" 2>"$work/openssl.err" || {
+    echo "openssl $1 failed:" >&2
+    sed 's/^/  /' "$work/openssl.err" >&2
+    exit 1
+  }
+}
+
+new_key() { ossl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
 
 # --- CA -------------------------------------------------------------------------------
 # An existing CA (its certificate or its key) is never replaced without --force, even when the key
@@ -84,16 +113,23 @@ if [ "$force" -ne 1 ] && { [ -s tls/ca.pem ] || [ -s pki/ca-key.pem ]; }; then
   fi
 else
   if [ -s tls/ca.pem ] || [ -s pki/ca-key.pem ]; then
-    echo "replacing the CA (--force): reissue every certificate and redistribute tls/ca.pem" >&2
-    renew=1
+    echo "replacing the CA (--force): every certificate is reissued; redistribute tls/ca.pem" >&2
+    renew_hub=1
+  elif [ "$force" -ne 1 ]; then
+    # No CA yet, but keys from somewhere else: do not overwrite them silently.
+    for k in tls/server-key.pem pki/clients/*-key.pem; do
+      [ -e "$k" ] || continue
+      echo "$k exists but there is no CA (tls/ca.pem); move the old TLS files away, or use --force" >&2
+      exit 1
+    done
   fi
   new_key "$work/ca-key.pem"
-  openssl req -x509 -new -key "$work/ca-key.pem" -sha256 -days "$ca_days" \
+  ossl req -x509 -new -key "$work/ca-key.pem" -sha256 -days "$ca_days" \
     -subj "/O=context-peer/CN=context-peer CA" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -addext "subjectKeyIdentifier=hash" \
-    -out "$work/ca.pem" 2>/dev/null
+    -out "$work/ca.pem"
   mv "$work/ca-key.pem" pki/ca-key.pem
   chmod 644 "$work/ca.pem"
   mv "$work/ca.pem" tls/ca.pem
@@ -107,9 +143,9 @@ issue() {
     exit 1
   }
   new_key "$work/leaf-key.pem"
-  openssl req -new -key "$work/leaf-key.pem" -subj "/O=context-peer/CN=$1" -out "$work/leaf.csr" 2>/dev/null
-  openssl x509 -req -in "$work/leaf.csr" -CA tls/ca.pem -CAkey pki/ca-key.pem -CAcreateserial \
-    -CAserial "$work/serial" -sha256 -days "$days" -extfile "$4" -out "$work/leaf.pem" 2>/dev/null
+  ossl req -new -key "$work/leaf-key.pem" -subj "/O=context-peer/CN=$1" -out "$work/leaf.csr"
+  ossl x509 -req -in "$work/leaf.csr" -CA tls/ca.pem -CAkey pki/ca-key.pem -CAcreateserial \
+    -CAserial "$work/serial" -sha256 -days "$days" -extfile "$4" -out "$work/leaf.pem"
   chmod 644 "$work/leaf.pem"
   mv "$work/leaf-key.pem" "$3"
   mv "$work/leaf.pem" "$2"
@@ -131,7 +167,7 @@ if [ -z "$sans" ]; then
   sans=$current_sans
   [ -n "$sans" ] || { echo "the hub certificate needs at least one --ip or --dns" >&2; exit 2; }
 fi
-if [ "$renew" -eq 1 ] || [ "$sans" != "$current_sans" ] || ! reusable tls/server-cert.pem tls/server-key.pem; then
+if [ "$renew_hub" -eq 1 ] || [ "$sans" != "$current_sans" ] || ! reusable tls/server-cert.pem tls/server-key.pem; then
   cat > "$work/server.ext" <<EXT
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature

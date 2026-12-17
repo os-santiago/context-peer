@@ -112,16 +112,35 @@ def cmd_init(args: argparse.Namespace) -> int:
         ]
         if clash:
             raise CpeerError(f"--bundle provides {', '.join(clash)}; do not pass them as well")
-        found, warnings = bundle.read(Path(args.bundle).expanduser())
+        bundle_path = Path(args.bundle).expanduser()
+        found, warnings = bundle.read(bundle_path)
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
+        digest = bundle.file_sha256(bundle_path)
+        print(f"bundle sha256: {digest}")
+        if found.tls:
+            print(f"CA sha256 fingerprint: {bundle.ca_fingerprint(found.files[bundle.CA])}")
+        print(f"pinned identities: {', '.join(found.pinned)}")
+        if args.bundle_sha256:
+            if args.bundle_sha256.strip().lower() != digest:
+                raise CpeerError("the bundle's sha256 does not match --bundle-sha256; do not install it")
+            print("bundle sha256 matches --bundle-sha256")
+        else:
+            print(
+                "warning: compare these values with the operator over a second channel before relying on "
+                "this setup (or pass --bundle-sha256)",
+                file=sys.stderr,
+            )
         settings = bundle.settings_for(found, path.parent)
         overrides.update({k: v for k, v in settings.items() if overrides.get(k) is None})
         cfg = load(path, overrides, drop_from_file=bundle.CONNECTION_SETTINGS)  # validate before writing
-        bundle.install(found, path.parent, force=args.force)
+        notes: list[str] = []
+        bundle.install(found, path.parent, force=args.force, report=notes)
+        for note in notes:
+            print(f"note: {note}", file=sys.stderr)
         print(f"installed the bundle for '{found.agent}' in {path.parent.expanduser().absolute()}")
-    elif args.force:
-        raise CpeerError("--force only applies to --bundle")
+    elif args.force or args.bundle_sha256:
+        raise CpeerError("--force and --bundle-sha256 only apply to --bundle")
     else:
         cfg = load(path, overrides)
     if any(v is not None for v in overrides.values()) or not path.exists():
@@ -156,8 +175,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         credentials=Path(args.credentials).expanduser() if args.credentials else None,
         tls=not args.no_tls,
     )
+    digest = bundle.file_sha256(out)
     print(f"wrote {out} (mode 600). Move it to {args.agent}'s machine over a secure channel, then run there:")
-    print(f"  cpeer init --bundle {out.name}")
+    print(f"  cpeer init --bundle {out.name} --bundle-sha256 {digest}")
+    print(
+        "Confirm these values with the agent's owner over a second channel (phone, chat), not with the file:"
+    )
+    print(f"  bundle sha256:         {digest}")
+    if not args.no_tls:
+        ca = (Path(args.hub_dir).expanduser() / "tls" / bundle.CA).read_bytes()
+        print(f"  CA sha256 fingerprint: {bundle.ca_fingerprint(ca)}")
     return 0
 
 
@@ -375,6 +402,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument(
         "--force", action="store_true", help="with --bundle: replace different files installed earlier"
+    )
+    s.add_argument(
+        "--bundle-sha256",
+        help="with --bundle: the bundle's SHA-256 as the operator told you; refuse the bundle if it differs",
     )
     s.add_argument("--no-connect", action="store_true", help="only write the config")
 

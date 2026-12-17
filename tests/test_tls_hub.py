@@ -95,6 +95,27 @@ async def test_a_hub_certificate_from_another_ca_is_refused(other_ca):
         await Peer(cfg_for("codex", tls_ca=str(other_ca / "tls" / "ca.pem"))).connect()
 
 
+async def test_a_hub_name_the_certificate_was_not_issued_for_is_refused():
+    """The hub certificate carries IP:127.0.0.1 only; reaching it as 'localhost' must fail clearly."""
+    url = TLS_URL.replace("127.0.0.1", "localhost")
+    with pytest.raises(CpeerError, match="not valid for 'localhost'"):
+        await Peer(cfg_for("codex", server=url)).connect()
+
+
+async def test_mtls_does_not_bind_the_certificate_to_the_user():
+    """Documented limitation (README, nats-tls.conf): the hub does not check the certificate CN
+    against the user. claude's certificate with codex's password logs in as codex; per-user identity
+    rests on the password and the signatures."""
+    base = Path(TLS_DIR)
+    cfg = cfg_for(
+        "codex",
+        tls_cert=str(base / "pki" / "clients" / "claude-cert.pem"),
+        tls_key=str(base / "pki" / "clients" / "claude-key.pem"),
+    )
+    peer = await Peer(cfg).connect()
+    await peer.close()
+
+
 async def test_a_valid_certificate_with_a_wrong_password_is_still_refused(tmp_path):
     """mTLS adds to the password; it does not replace it."""
     fake = tmp_path / "codex.toml"

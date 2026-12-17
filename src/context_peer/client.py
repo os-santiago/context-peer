@@ -165,17 +165,29 @@ def _build_tls(cfg: Config) -> ssl.SSLContext | None:
 def _tls_failure(cfg: Config, exc: BaseException) -> str | None:
     """A specific explanation for a TLS failure, or None if the error is not about TLS."""
     if isinstance(exc, ssl.SSLCertVerificationError):
+        reason = exc.verify_message or str(exc)
+        if "mismatch" in reason.lower():
+            host = urlsplit(cfg.server).hostname
+            return (
+                f"the hub's certificate is not valid for '{host}' ({reason}). Connect with the address or "
+                "name it was issued for, or ask the operator to add it (gen-tls.sh --ip/--dns)"
+            )
         source = f"the CA in {cfg.tls_ca}" if cfg.tls_ca else "the system CAs (set tls_ca for a private CA)"
         return (
-            f"the hub's certificate failed verification against {source}: {exc.verify_message}. "
+            f"the hub's certificate failed verification against {source}: {reason}. "
             "Check that tls_ca is the ca.pem from your operator and that the hub certificate is current"
         )
     text = str(exc).upper()
     if isinstance(exc, ssl.SSLError):
-        if "UNKNOWN_CA" in text or "BAD_CERTIFICATE" in text:
+        if "UNKNOWN_CA" in text:
             return (
                 "the hub refused this client certificate: it was not issued by the hub's CA. "
                 "Ask the operator for a new bundle"
+            )
+        if "BAD_CERTIFICATE" in text or "UNSUPPORTED_CERTIFICATE" in text:
+            return (
+                "the hub refused this client certificate as unacceptable (for example the wrong key usage, "
+                "or not a client certificate). Use the certificate from your bundle, or ask the operator"
             )
         if "CERTIFICATE_EXPIRED" in text:
             return "the hub refused this client certificate as expired; ask the operator to renew it"

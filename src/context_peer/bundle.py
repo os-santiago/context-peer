@@ -12,10 +12,12 @@ manifest digests, and written under names chosen by the client.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import os
+import secrets
 import stat
 import tarfile
 import time
@@ -25,7 +27,7 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 
 from . import signing, tlsinfo
 from .config import load_credentials
@@ -200,6 +202,11 @@ class Bundle:
     def tls(self) -> bool:
         return CA in self.files
 
+    @property
+    def pinned(self) -> list[str]:
+        """Identities whose keys the bundled trusted_keys.toml pins (shown before installing)."""
+        return sorted(tomllib.loads(self.files[TRUSTED].decode("utf-8")))
+
 
 def read(path: Path) -> tuple[Bundle, list[str]]:
     """Parse and verify a bundle. Returns (bundle, warnings)."""
@@ -305,25 +312,75 @@ def settings_for(bundle: Bundle, directory: Path) -> dict[str, str]:
     return settings
 
 
-def install(bundle: Bundle, directory: Path, force: bool = False) -> dict[str, str]:
-    """Write the bundle's files into ``directory`` (created mode 700). Returns settings_for().
-    Refuses to replace a different existing file unless ``force``; nothing is written then."""
-    directory = directory.expanduser().absolute()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if directory.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise ConfigError(f"{directory} is writable by group/others; run: chmod 700 {directory}")
-    plan = []
-    for name, (filename, mode) in _targets(bundle).items():
-        dest = directory / filename
-        data = bundle.files[name]
-        if dest.exists() and not force and dest.read_bytes() != data:
-            raise ConfigError(f"{dest} exists with different content; use --force to replace it")
-        plan.append((dest, data, mode))
-    for dest, data, mode in plan:
-        tmp = dest.with_name(f".{dest.name}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _write_private(dest: Path, data: bytes, mode: int) -> None:
+    """Write via a fresh, randomly named temp file opened with O_EXCL|O_NOFOLLOW, set its mode on the
+    descriptor, then rename it over the destination (rename replaces a symlink, never follows it)."""
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
         with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
             fh.write(data)
-        os.chmod(tmp, mode)
         os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _prepare_directory(directory: Path) -> list[str]:
+    """Create the directory mode 700, or check an existing one: it must be a real directory owned by
+    the current user, and is tightened to 700 if group or others have any access."""
+    notes = []
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ConfigError(f"{directory} is not a directory (a symlink?); use a real directory")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise ConfigError(f"{directory} is not owned by you; install into a directory you own")
+    if st.st_mode & 0o077:
+        os.chmod(directory, 0o700)
+        notes.append(f"tightened {directory} to mode 700")
+    return notes
+
+
+def install(
+    bundle: Bundle, directory: Path, force: bool = False, report: list[str] | None = None
+) -> dict[str, str]:
+    """Write the bundle's files into ``directory`` (mode 700, owned by the user). Returns
+    settings_for(). Refuses to replace a different existing file unless ``force``; nothing is
+    written then. File system errors are reported as ConfigError. Notes (such as a tightened
+    directory mode) are appended to ``report``."""
+    directory = directory.expanduser().absolute()
+    try:
+        notes = _prepare_directory(directory)
+        plan = []
+        for name, (filename, mode) in _targets(bundle).items():
+            dest = directory / filename
+            data = bundle.files[name]
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise ConfigError(f"{dest} exists and is not a regular file; move it away")
+            if dest.exists() and not force and dest.read_bytes() != data:
+                raise ConfigError(f"{dest} exists with different content; use --force to replace it")
+            plan.append((dest, data, mode))
+        for dest, data, mode in plan:
+            _write_private(dest, data, mode)
+    except OSError as exc:
+        raise ConfigError(f"cannot install the bundle in {directory}: {exc.strerror or exc}") from None
+    if report is not None:
+        report.extend(notes)
     return settings_for(bundle, directory)
+
+
+def file_sha256(path: Path) -> str:
+    """SHA-256 of the bundle file, to compare out of band. The manifest digests inside the bundle
+    only detect corruption: whoever can swap the bundle can rewrite them too."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def ca_fingerprint(pem: bytes) -> str:
+    """SHA-256 fingerprint of a CA certificate, colon-separated, as openssl prints it."""
+    cert = x509.load_pem_x509_certificate(pem)
+    digest = cert.fingerprint(hashes.SHA256()).hex().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))

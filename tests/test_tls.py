@@ -116,6 +116,13 @@ def _verify_error(message: str) -> ssl.SSLCertVerificationError:
         ),
         (ssl.SSLError(1, "[SSL: SSLV3_ALERT_CERTIFICATE_EXPIRED] sslv3 alert"), True, "as expired"),
         (
+            ssl.SSLError(1, "[SSL: SSLV3_ALERT_BAD_CERTIFICATE] sslv3 alert bad certificate"),
+            True,
+            "unacceptable",
+        ),
+        (_verify_error("Hostname mismatch, certificate is not valid for 'hub'."), True, "not valid for 'h'"),
+        (_verify_error("IP address mismatch, certificate is not valid for '10.0.0.1'."), True, "issued for"),
+        (
             ssl.SSLError(1, "[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] alert"),
             False,
             "requires a client certificate",

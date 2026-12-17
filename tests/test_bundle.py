@@ -168,6 +168,9 @@ def _symlink(name, target):
         ("duplicate entry", "unexpected entry"),
         ("missing key", "do not match the manifest"),
         ("foreign manifest", "not a context-peer bundle"),
+        ("hardlink instead of a file", "not a small regular file"),
+        ("device instead of a file", "not a small regular file"),
+        ("oversize entry", "not a small regular file"),
     ],
 )
 def test_install_refuses_a_tampered_or_hostile_bundle(tmp_path, hub, case, error):
@@ -186,6 +189,18 @@ def test_install_refuses_a_tampered_or_hostile_bundle(tmp_path, hub, case, error
             return [(info, data), (info, data)]
         if case == "missing key" and info.name == "client-key.pem":
             return []
+        if case == "hardlink instead of a file" and info.name == "ca.pem":
+            link = tarfile.TarInfo("ca.pem")
+            link.type = tarfile.LNKTYPE
+            link.linkname = "credentials.toml"
+            return [(link, b"")]
+        if case == "device instead of a file" and info.name == "ca.pem":
+            dev = tarfile.TarInfo("ca.pem")
+            dev.type = tarfile.CHRTYPE
+            dev.devmajor, dev.devminor = 1, 3
+            return [(dev, b"")]
+        if case == "oversize entry" and info.name == "README.txt":
+            return [(info, b"x" * (bundle.MAX_MEMBER_BYTES + 1))]
         if case == "foreign manifest" and info.name == "manifest.json":
             m = json.loads(data)
             m["format"] = "something-else"
@@ -303,3 +318,103 @@ def test_an_invalid_effective_config_writes_no_files(tmp_path, hub, capsys):
     )
     assert rc == 1 and "must use tls://" in capsys.readouterr().err
     assert not (tmp_path / "peer").exists()
+
+
+def test_a_planted_temp_symlink_cannot_redirect_the_private_key(tmp_path, hub):
+    """L3: install writes through a fresh O_EXCL|O_NOFOLLOW temp file, never through a planted link."""
+    found, _ = bundle.read(bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar"))
+    dest = tmp_path / "cfg"
+    dest.mkdir(mode=0o700)
+    outside = tmp_path / "stolen.pem"
+    for name in (".codex-key.pem.tmp", ".codex-credentials.toml.tmp"):
+        (dest / name).symlink_to(outside)  # the old fixed temp names
+    bundle.install(found, dest)
+    assert not outside.exists()
+    assert (dest / "codex-key.pem").stat().st_mode & 0o777 == 0o600
+    assert not [p for p in dest.iterdir() if p.name.endswith(".tmp") and not p.is_symlink()]
+
+
+def test_a_symlinked_destination_is_refused(tmp_path, hub):
+    found, _ = bundle.read(bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar"))
+    dest = tmp_path / "cfg"
+    dest.mkdir(mode=0o700)
+    (dest / "codex-key.pem").symlink_to(tmp_path / "elsewhere.pem")
+    with pytest.raises(ConfigError, match="not a regular file"):
+        bundle.install(found, dest, force=True)
+    assert not (tmp_path / "elsewhere.pem").exists()
+
+
+def test_the_config_directory_must_be_yours_and_is_tightened(tmp_path, hub, monkeypatch):
+    found, _ = bundle.read(bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar"))
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    os.chmod(loose, 0o755)  # noqa: S103 - the test checks that a loose directory is tightened
+    notes = []
+    bundle.install(found, loose, report=notes)
+    assert loose.stat().st_mode & 0o777 == 0o700 and any("700" in n for n in notes)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(loose).st_uid + 4242)
+    with pytest.raises(ConfigError, match="not owned by you"):
+        bundle.install(found, loose)
+
+
+def test_file_system_errors_are_one_line_cli_errors(tmp_path, hub, capsys, monkeypatch):
+    out = bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar")
+
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(bundle, "_write_private", full)
+    rc = cli.main(
+        ["--config", str(tmp_path / "cfg" / "config.toml"), "init", "--bundle", str(out), "--no-connect"]
+    )
+    err = capsys.readouterr().err
+    assert (
+        rc == 1 and "cannot install the bundle" in err and "No space left" in err and "Traceback" not in err
+    )
+
+
+def test_values_for_out_of_band_comparison(tmp_path, hub, capsys, monkeypatch):
+    """M1: the manifest is not a signature. The operator reads the bundle's sha256 and the CA
+    fingerprint to the agent's owner; init shows the same values and the pinned identities, and
+    --bundle-sha256 refuses a swapped bundle."""
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["admin", "bundle", "codex", "--server", SERVER, "--hub-dir", str(hub)]) == 0
+    printed = capsys.readouterr().out
+    digest = bundle.file_sha256(tmp_path / "codex.cpeer-bundle.tar")
+    ca_fp = bundle.ca_fingerprint((hub / "tls" / "ca.pem").read_bytes())
+    assert digest in printed and ca_fp in printed and f"--bundle-sha256 {digest}" in printed
+
+    # A swapped bundle: same agent, an extra pin and recomputed manifest digests.
+    evil_hub = make_hub(tmp_path / "evil", agents=("codex", "mallory"))
+    swapped = bundle.create("codex", SERVER, evil_hub, output=tmp_path / "swapped.tar")
+    cfg = str(tmp_path / "peer" / "config.toml")
+    assert cli.main(["--config", cfg, "init", "--bundle", str(swapped), "--bundle-sha256", digest]) == 1
+    out = capsys.readouterr()
+    assert "does not match --bundle-sha256" in out.err and "pinned identities: codex, mallory" in out.out
+    assert not (tmp_path / "peer").exists()
+
+    rc = cli.main(
+        [
+            "--config",
+            cfg,
+            "init",
+            "--bundle",
+            "codex.cpeer-bundle.tar",
+            "--bundle-sha256",
+            digest,
+            "--no-connect",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 0 and "matches --bundle-sha256" in out.out and ca_fp in out.out
+    rc = cli.main(
+        [
+            "--config",
+            str(tmp_path / "p2" / "config.toml"),
+            "init",
+            "--bundle",
+            "codex.cpeer-bundle.tar",
+            "--no-connect",
+        ]
+    )
+    assert rc == 0 and "second channel" in capsys.readouterr().err
