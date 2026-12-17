@@ -653,6 +653,7 @@ class Peer:
         refs: list[str] | None = None,
         reply_to: str | None = None,
         project: str | None = None,
+        verdict: str | None = None,
     ) -> dict[str, Any]:
         self._require_writer("send messages")
         sender = self.cfg.require_agent()
@@ -667,6 +668,7 @@ class Peer:
             body=body,
             refs=refs,
             reply_to=reply_to,
+            verdict=verdict,
         )
         secret_guard.ensure_clean_parts([body, *env["refs"]], "message")
         subj = envelope.subject(project, thread, sender)

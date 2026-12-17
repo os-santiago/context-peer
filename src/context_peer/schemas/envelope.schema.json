@@ -92,8 +92,32 @@
       "type": "string",
       "description": "Ed25519 signature (base64) over the canonical message payload; see signing.py. Required by readers.",
       "pattern": "^[A-Za-z0-9+/]{86}==$"
+    },
+    "verdict": {
+      "enum": [
+        "approve",
+        "changes-requested",
+        "comment"
+      ],
+      "description": "Optional, only on review-result: the reviewer's structured outcome. Advisory: GitHub reviews stay the source of truth and a verdict never authorizes a merge. Covered by the signature like every other field. Readers older than this field reject envelopes that carry it."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "verdict"
+        ]
+      },
+      "then": {
+        "properties": {
+          "type": {
+            "const": "review-result"
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "agent": {
       "type": "string",

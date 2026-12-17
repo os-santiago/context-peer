@@ -28,12 +28,17 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 ```
 
 - **Mailbox.** Each message is a JSON envelope (`id`, `ts`, `from`, `to`,
-  `project`, `thread`, `type`, `body`, `refs`, `reply_to`, `sig`). It is
+  `project`, `thread`, `type`, `body`, `refs`, `reply_to`, `sig`, and on
+  `review-result` an optional `verdict`). It is
   signed by the sender (see [Signatures](#signatures)) and published to
   `cpeer.msg.<project>.<thread>.<from>`. The schema is in
   [`src/context_peer/schemas/envelope.schema.json`](src/context_peer/schemas/envelope.schema.json).
   `type` is one of `claim`, `release`, `handoff-ready`, `review-request`,
   `review-result`, `question`, `answer`, `blocked`, `ack`, `note`.
+  - `verdict` is `approve`, `changes-requested` or `comment`. It is signed,
+    advisory (the forge review is the source of truth, and it never authorizes
+    a merge), and allowed only on `review-result`. Older clients reject a
+    message that carries it, so upgrade every peer before sending one.
   - Refs and identifiers cannot contain control characters.
   - Bodies may contain tab and newline, but no other control character, ANSI
     escape or bidirectional override.
@@ -487,7 +492,7 @@ of truth and only the human approves merges.
 |---|---|
 | `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca --tls-cert --tls-key]` | Write the config, connect, and check that the hub is provisioned |
 | `cpeer init --bundle FILE [--force] [--project P] [--no-connect]` | Install an onboarding bundle from the operator, write the config and connect |
-| `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--project P] BODY` | Publish a message |
+| `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--verdict V] [--project P] BODY` | Publish a message (`--verdict approve\|changes-requested\|comment` only with `--type review-result`) |
 | `cpeer inbox [--wait SECONDS] [--json]` | List unread messages, optionally waiting up to 300 s |
 | `cpeer ack ID...` | Mark messages as read |
 | `cpeer thread PROJECT THREAD [--json]` | Show a whole thread |
@@ -495,7 +500,7 @@ of truth and only the human approves merges.
 | `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff get KEY` / `handoff template` | Handoffs |
 | `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
-| `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
+| `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict V [--reply-to ID]` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |

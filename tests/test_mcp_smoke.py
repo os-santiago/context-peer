@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import sys
 
 from mcp import Client
@@ -28,9 +27,8 @@ EXPECTED_TOOLS = {
 
 
 def server_params(env: dict[str, str]) -> StdioServerParameters:
-    exe = shutil.which("cpeer")
-    if exe:
-        return StdioServerParameters(command=exe, args=["mcp"], env=env)
+    # The interpreter running the tests, so the server is the code under test, never another
+    # cpeer installation that happens to be first on PATH.
     return StdioServerParameters(command=sys.executable, args=["-m", "context_peer.cli", "mcp"], env=env)
 
 
@@ -44,6 +42,7 @@ def base_env(tmp_path, agent: str, project: str, keyring=None) -> dict[str, str]
         "CPEER_AGENT": agent,
         "CPEER_PROJECT": project,
         "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),  # e.g. a worktree's src
     }
     if keyring is not None:
         env["CPEER_CREDENTIALS"] = str(keyring.base / f"{agent}.toml")
@@ -59,6 +58,8 @@ async def test_mcp_lists_all_tools(tmp_path):
     for name in ("msg_inbox", "msg_thread", "ctx_get", "handoff_get", "handoff_latest", "presence_list"):
         assert "UNTRUSTED" in tools[name].description
     assert tools["msg_inbox"].input_schema["properties"]["wait_seconds"]
+    verdict = json.dumps(tools["msg_send"].input_schema["properties"]["verdict"])
+    assert all(v in verdict for v in ("approve", "changes-requested", "comment"))
 
 
 def structured(result):
@@ -99,6 +100,22 @@ async def test_mcp_send_and_inbox_round_trip(tmp_path, run_id, keyring):
         )
         assert refused.is_error
         assert "secret" in refused.content[0].text
+        reviewed = structured(
+            await client.call_tool(
+                "msg_send",
+                {
+                    "to": receiver,
+                    "thread": "mcp",
+                    "type": "review-result",
+                    "body": "lgtm",
+                    "verdict": "approve",
+                },
+            )
+        )
+        wrong_type = await client.call_tool(
+            "msg_send", {"to": receiver, "thread": "mcp", "type": "note", "body": "x", "verdict": "approve"}
+        )
+        assert wrong_type.is_error and "review-result" in wrong_type.content[0].text
     # An unsigned message claiming the sender: dropped, reported only as a count in `warning`.
     from context_peer import envelope
 
@@ -111,7 +128,8 @@ async def test_mcp_send_and_inbox_round_trip(tmp_path, run_id, keyring):
         )
     async with Client(server_params(base_env(tmp_path, receiver, project, keyring))) as client:
         inbox = structured(await client.call_tool("msg_inbox", {"wait_seconds": 2}))
-        assert [m["id"] for m in inbox["messages"]] == [sent["sent"]]
+        assert [m["id"] for m in inbox["messages"]] == [sent["sent"], reviewed["sent"]]
+        assert inbox["messages"][1]["verdict"] == "approve"  # signed and verified with the rest
         assert "untrusted" in inbox["notice"]
         assert "1 bad or missing signature" in inbox["warning"]
         assert "FORGED" not in json.dumps(inbox)

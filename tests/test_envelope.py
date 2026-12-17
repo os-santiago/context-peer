@@ -185,3 +185,60 @@ def test_validation_errors_never_echo_values():
         with pytest.raises(ValidationError) as exc:
             envelope.check_token(bad, "project")
         assert "Zq9" not in str(exc.value)
+
+
+# -- verdict (review-result only) ------------------------------------------------
+
+
+@pytest.mark.parametrize("verdict", envelope.VERDICTS)
+def test_review_result_may_carry_a_verdict(verdict):
+    env = make(type="review-result", verdict=verdict)
+    assert env["verdict"] == verdict
+    assert envelope.decode(envelope.encode(env))["verdict"] == verdict
+
+
+def test_verdict_is_left_out_when_not_given():
+    assert "verdict" not in make(type="review-result")
+
+
+def test_schema_verdict_enum_matches_python_constant():
+    assert tuple(envelope.schema()["properties"]["verdict"]["enum"]) == envelope.VERDICTS
+
+
+@pytest.mark.parametrize("message_type", [t for t in envelope.MESSAGE_TYPES if t != "review-result"])
+def test_verdict_is_refused_on_every_other_type(message_type):
+    with pytest.raises(ValidationError, match="only allowed on review-result"):
+        make(type=message_type, verdict="approve")
+    env = make(type=message_type)
+    env["verdict"] = "approve"
+    # The schema refuses it on its own (for other implementations), not only the Python check.
+    assert [e.validator for e in envelope._validator().iter_errors(env)] == ["const"]
+    with pytest.raises(ValidationError):
+        envelope.validate(env)
+
+
+@pytest.mark.parametrize("bad", ["approved", "APPROVE", "", None, 1, ["approve"]])
+def test_unknown_verdicts_are_refused(bad):
+    env = make(type="review-result")
+    env["verdict"] = bad
+    with pytest.raises(ValidationError):
+        envelope.validate(env)
+    if isinstance(bad, str):
+        with pytest.raises(ValidationError, match="invalid verdict"):
+            make(type="review-result", verdict=bad)
+
+
+def test_an_old_reader_rejects_a_verdict_and_keeps_reading():
+    """Backward compatibility: a reader built before the field (schema without 'verdict', and
+    additionalProperties false) refuses such an envelope with a ValidationError, the error every
+    reader already turns into a counted rejection, and still accepts envelopes without one."""
+    from jsonschema import Draft202012Validator
+
+    old = json.loads(json.dumps(envelope.schema()))
+    del old["properties"]["verdict"]
+    del old["allOf"]
+    old_reader = Draft202012Validator(old)
+    plain, with_verdict = make(type="review-result"), make(type="review-result", verdict="approve")
+    assert old_reader.is_valid(plain)
+    assert not old_reader.is_valid(with_verdict)
+    assert [e.validator for e in old_reader.iter_errors(with_verdict)] == ["additionalProperties"]
