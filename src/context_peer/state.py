@@ -74,10 +74,17 @@ def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
 
 class LocalState:
     @_db_errors
-    def __init__(self, identity: str, directory: Path | None = None, retention_seconds: float = 7 * 86400):
+    def __init__(
+        self,
+        identity: str,
+        directory: Path | None = None,
+        retention_seconds: float = 7 * 86400,
+        skew_seconds: float = 600,
+    ):
         self.dir = directory or default_state_dir()
         self.path = self.dir / f"{identity}.sqlite3"
         self.retention = retention_seconds
+        self.skew = skew_seconds
         self.db: sqlite3.Connection | None = None
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -110,11 +117,22 @@ class LocalState:
 
     @_db_errors
     def prune(self, now: float | None = None) -> None:
-        """Forget read messages older than the retention window. Unread ones are kept until read."""
+        """Forget read messages older than the retention window. Unread ones are kept until read.
+
+        Deletion must not trust the local clock alone: one run with the clock ahead would forget ids
+        whose messages are still inside the acceptance window once the clock is back, and a
+        reflected copy would then be accepted again. The cutoff is therefore bounded by the newest
+        signed timestamp ever accepted (itself stored no later than its arrival time plus skew),
+        which a running-ahead local clock cannot move. Nothing is deleted before the first accepted
+        message."""
         now = time.time() if now is None else now
         if now - self._last_prune < 60:
             return
-        cutoff = now - self.retention
+        newest = self._meta("newest_accepted")
+        if newest <= 0:
+            self._last_prune = now
+            return
+        cutoff = min(now, newest + self.skew) - self.retention
         # One explicit transaction (autocommit mode: 'with db' would not open one), so no reader
         # ever sees ids forgotten without the floor that refuses them.
         self.db.execute("BEGIN IMMEDIATE")
@@ -144,7 +162,15 @@ class LocalState:
             "VALUES (?, ?, ?, 'unread', ?, ?)",
             (msg_id, sender, ts, subject, data),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        # Newest accepted signed time, never later than arrival plus skew: bounds pruning (see prune).
+        self.db.execute(
+            "INSERT INTO meta (k, v) VALUES ('newest_accepted', ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
+            (min(ts, time.time() + self.skew),),
+        )
+        return True
 
     @_db_errors
     def unread(self) -> list[tuple[str, str, bytes]]:

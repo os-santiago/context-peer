@@ -93,3 +93,35 @@ def test_corrupt_or_unusable_state_is_a_clear_error(tmp_path):
     (tmp_path / "codex.sqlite3").write_bytes(b"this is not a database" * 100)
     with pytest.raises(StateError, match="move it aside"):
         state.LocalState("codex", tmp_path)
+
+
+def test_a_forward_clock_glitch_cannot_delete_ids_early(tmp_path):
+    """M1 (delta audit): one prune with the clock days ahead must not forget an id whose message
+    is still acceptable once the clock is back; deletion is bounded by the newest accepted message."""
+    st = state.LocalState("codex", tmp_path, retention_seconds=7 * 86400 + 1200, skew_seconds=600)
+    now = time.time()
+    st.add_unread("approved-once", "human", now - 7 * 86400 + 1200, "s", MSG)  # near the end of its window
+    st.add_unread("recent", "claude", now, "s", MSG)
+    st.mark_read("approved-once")
+    st.mark_read("recent")
+    st.prune(now + 7 * 86400)  # the glitch
+    assert st.seen("approved-once") and st.seen("recent")
+    assert st._meta("pruned_before") < now - 7 * 86400 + 1200  # nor does the pruning mark refuse it
+
+
+def test_pruning_still_happens_as_messages_keep_arriving(tmp_path):
+    st = state.LocalState("codex", tmp_path, retention_seconds=60, skew_seconds=0)
+    now = time.time()
+    st.add_unread("old", "claude", now - 3600, "s", MSG)
+    st.mark_read("old")
+    st.add_unread("new", "claude", now, "s", MSG)
+    st.prune(now)
+    assert not st.seen("old") and st.seen("new")
+
+
+def test_nothing_is_pruned_before_the_first_accepted_message(tmp_path):
+    st = state.LocalState("codex", tmp_path, retention_seconds=60)
+    with st.db:
+        st.db.execute("INSERT INTO messages (id, sender, ts, status) VALUES ('x', 'claude', 0, 'read')")
+    st.prune(time.time() + 10 * 365 * 86400)
+    assert st.seen("x")

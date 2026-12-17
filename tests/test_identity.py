@@ -15,6 +15,7 @@ signed by the identity it claims, or because it is a replay, and must never cras
 import asyncio
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -447,5 +448,27 @@ async def test_c1_forged_presence_is_rejected(project):
         entries = {e["agent"]: e for e in await codex.presence_list()}
         assert "human" not in entries  # the forged value hides the real one (DoS) but is never shown
         assert codex.rejected["bad or missing signature"] >= 1
+    finally:
+        await close_all(human, claude, codex)
+
+
+async def test_forward_clock_glitch_does_not_reopen_replay(project):
+    """M1 (delta audit): after codex read a human approval, one prune with its clock 8 days ahead
+    must not forget the id; a reflected copy afterwards is still a replay."""
+    human = await connect("human", project)
+    await human.provision(["claude", "codex"])
+    claude = await agent("claude", project)
+    codex = await agent("codex", project)
+    try:
+        await drain(codex, project)
+        sent = await human.send(to="codex", thread="ok", type="answer", body="APPROVED once")
+        assert [m["id"] for m in mine(await codex.inbox(), project)] == [sent["id"]]
+        await codex.ack(sent["id"])
+        codex.state._last_prune = 0
+        codex.state.prune(time.time() + 8 * 86400)
+        original = await claude.js_short.get_last_msg("CPEER_MSG", envelope.subject(project, "ok", "human"))
+        await inject(claude, project, envelope.subject(project, "ok", "human"), original.data, "CPEER_MSG")
+        assert mine(await codex.inbox(), project) == []
+        assert codex.rejected["replayed id"] == 1
     finally:
         await close_all(human, claude, codex)

@@ -127,7 +127,11 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
   - Replay protection is bounded by age, never by count. The inbox accepts a
     message only if it is younger than `max_message_age_days` (default 7) and
     its id has not been seen. Ids are kept for that whole window, so no flood
-    can evict one early.
+    can evict one early. Pruning is bounded by the newest message accepted,
+    not by the local clock alone, so a clock that runs ahead for a while
+    cannot forget ids early (which would reopen replay). The floors are
+    clamped against the current time when read, so the same glitch cannot
+    make the client refuse new messages either.
   - The inbox also refuses messages signed before the client's local state
     was created (with 10 minutes of clock-skew tolerance). A new client, or one
     whose state directory was wiped, therefore does not accept older messages,
