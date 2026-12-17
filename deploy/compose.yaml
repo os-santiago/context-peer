@@ -1,5 +1,7 @@
-# Works with `podman-compose up -d` and `docker compose up -d`.
-# Generate auth.conf first: ./gen-auth.sh claude codex
+# Works with `podman-compose up -d` and `docker compose up -d`. Without compose, use the
+# equivalent `podman run` command in the README.
+# Generate auth.conf first (bcrypt hashes only): ./gen-auth.sh claude codex
+# After the first start, provision once on the hub: cpeer init --agent human ...
 #
 # The client port binds to 127.0.0.1 by default. To accept remote agents, set
 # CPEER_BIND to a private interface (LAN or Tailscale IP), e.g.

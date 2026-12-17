@@ -60,11 +60,28 @@ jobs:
             sleep 1
           done
           docker logs cpeer-test-nats 2>&1 | tail -n 3
+      - name: Start an authenticated hub with the generated permissions
+        run: |
+          cp -r deploy "$RUNNER_TEMP/cpeer-auth"
+          "$RUNNER_TEMP/cpeer-auth/gen-auth.sh" claude codex
+          docker run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
+            -v "$RUNNER_TEMP/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro" \
+            -v "$RUNNER_TEMP/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro" \
+            docker.io/library/nats:2.15.4 -c /etc/nats/nats.conf
+          for i in $(seq 1 30); do
+            docker logs cpeer-test-auth 2>&1 | grep -q "Server is ready" && break
+            sleep 1
+          done
+          docker logs cpeer-test-auth 2>&1 | tail -n 3
       - run: pip install -e '.[dev]'
       - name: Integration and MCP tests
         env:
           CPEER_TEST_NATS_URL: nats://127.0.0.1:14222
+          CPEER_TEST_AUTH_NATS_URL: nats://127.0.0.1:14223
+          CPEER_TEST_AUTH_SECRETS: ${{ runner.temp }}/cpeer-auth/secrets
         run: pytest -v
-      - name: Stop NATS
+      - name: Stop NATS and remove generated credentials
         if: always()
-        run: docker rm -f cpeer-test-nats || true
+        run: |
+          docker rm -f cpeer-test-nats cpeer-test-auth || true
+          rm -rf "$RUNNER_TEMP/cpeer-auth"
