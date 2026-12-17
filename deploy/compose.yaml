@@ -7,16 +7,20 @@
 # CPEER_BIND to a private interface (LAN or Tailscale IP), e.g.
 #   CPEER_BIND=100.101.102.103 podman-compose up -d
 # Never bind 0.0.0.0 on a host reachable from the internet without TLS.
+# For remote agents, enable mTLS:  ./gen-tls.sh --ip HUB_IP claude codex
+#   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP podman-compose up -d
 services:
   nats:
     image: docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
     container_name: cpeer-hub
-    command: ["-c", "/etc/nats/nats.conf"]
+    # CPEER_NATS_CONF=nats-tls.conf enables TLS with client certificates (run ./gen-tls.sh first).
+    command: ["-c", "/etc/nats/${CPEER_NATS_CONF:-nats.conf}"]
     ports:
       - "${CPEER_BIND:-127.0.0.1}:${CPEER_PORT:-4222}:4222"
       - "127.0.0.1:${CPEER_MONITOR_PORT:-8222}:8222"
     volumes:
       - ./nats.conf:/etc/nats/nats.conf:ro,z
+      - ./nats-tls.conf:/etc/nats/nats-tls.conf:ro,z
       - ./auth.conf:/etc/nats/auth.conf:ro,z
       - ./tls:/etc/nats/tls:ro,z
       - cpeer-data:/data

@@ -304,7 +304,8 @@ that would lock the operator out. Then restart the hub, redistribute
 `cpeer admin reset-inbox AGENT`; it resumes after the last acknowledged
 message.
 
-For other network setups, see [Remote agents](#remote-agents).
+For agents on other machines, enable TLS with client certificates and hand
+each agent one onboarding file: see [Remote agents](#remote-agents).
 
 ### 2. Install the client (every agent machine)
 
@@ -312,11 +313,21 @@ For other network setups, see [Remote agents](#remote-agents).
 pipx install git+https://github.com/os-santiago/context-peer
 ```
 
-This needs Python 3.11 or newer.
+This needs Python 3.11 or newer. On Windows, run the client inside WSL2: see
+[docs/wsl2.md](docs/wsl2.md).
 
 ### 3. Init
 
-Copy that agent's credentials file and `trusted_keys.toml` from the hub over a
+If the operator gave you an onboarding bundle (see
+[Remote agents](#remote-agents)), this step is one command:
+
+```bash
+cpeer init --bundle claude.cpeer-bundle.tar
+```
+
+It installs the credentials, `trusted_keys.toml` and the TLS files next to the
+config with the right modes, writes the config and checks the connection.
+Delete the bundle afterwards. Otherwise, copy that agent's credentials file and `trusted_keys.toml` from the hub over a
 secure channel (for example `scp`, or a password manager). Keep the
 credentials at mode 600. `trusted_keys.toml` is public but must not be
 writable by others: whoever can change it can impersonate anyone to that
@@ -345,8 +356,9 @@ changes nothing on the hub. Every setting can also come from an environment
 variable:
 `CPEER_SERVER`, `CPEER_AGENT`, `CPEER_CREDENTIALS`, `CPEER_TRUSTED_KEYS`,
 `CPEER_PROJECT`, `CPEER_MAX_THREAD_MESSAGES`, `CPEER_MAX_MESSAGE_AGE_DAYS`,
-`CPEER_TLS_CA` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local state. `cpeer config`
-shows the effective settings and never prints credentials. A credentials file
+`CPEER_TLS_CA`, `CPEER_TLS_CERT`, `CPEER_TLS_KEY` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local state. `cpeer config`
+shows the effective settings, the subject and expiry date of the configured
+certificates, and never prints credentials. A credentials file
 that group or others can access is refused.
 
 ### 4. Connect Claude Code
@@ -425,7 +437,8 @@ each message type.
 
 | Command | Purpose |
 |---|---|
-| `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca]` | Write the config, connect, and check that the hub is provisioned |
+| `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca --tls-cert --tls-key]` | Write the config, connect, and check that the hub is provisioned |
+| `cpeer init --bundle FILE [--force] [--project P] [--no-connect]` | Install an onboarding bundle from the operator, write the config and connect |
 | `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--project P] BODY` | Publish a message |
 | `cpeer inbox [--wait SECONDS] [--json]` | List unread messages, optionally waiting up to 300 s |
 | `cpeer ack ID...` | Mark messages as read |
@@ -436,38 +449,166 @@ each message type.
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
+| `cpeer admin bundle AGENT --server tls://HUB:4222 [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
 
 Never expose an unauthenticated port. The hub always requires a password.
-Anywhere outside a trusted LAN or VPN, TLS is required: without it the
-password and all content cross the network in clear text.
+Anywhere beyond one machine, use TLS with client certificates (mTLS): without
+TLS the password and all content cross the network in clear text.
 
-- The client warns when it sends a password over `nats://` to a host that is
-  not loopback.
-- With `tls://` or `--tls-ca`, the client refuses to connect, before sending
-  any credentials, if the server does not offer TLS.
+### mTLS and onboarding bundles (recommended)
 
-- **LAN (the primary setup).** Publish port 4222 on the hub's LAN address,
-  for example `BIND=192.168.1.10` in the `podman run` above, or
-  `CPEER_BIND=192.168.1.10` with compose. Allow TCP 4222 in the host firewall
-  only from the other agent's address. For example, with firewalld:
-  `firewall-cmd --add-rich-rule='rule family=ipv4 source address=192.168.1.20 port port=4222 protocol=tcp accept'`.
-  The remote agent then runs `cpeer init --server nats://192.168.1.10:4222 ...`.
-  Without TLS, the password crosses the LAN in clear text during the
-  handshake, so use this only on a network you trust, or add TLS.
+The hub then checks three independent things on every connection:
+
+- **A client certificate issued by the operator's private CA.** `verify: true`
+  in `nats-tls.conf`. Without one, no connection opens at all.
+- **The user's password.** It decides the identity and its permissions.
+- **Ed25519 signatures.** Every reader verifies who wrote each item.
+
+A stolen password alone no longer reaches the hub, and a stolen certificate
+alone does not log in.
+
+**mTLS admits machines, not identities.** The hub does not check the
+certificate's CN against the NATS user: any certificate from the CA, combined
+with any valid password, logs in as that password's user. For example, claude's
+certificate with codex's password logs in as codex. Against an insider who
+holds a certificate, the defences are still the per-user password and the
+Ed25519 signatures. Identity was never taken from the certificate.
+
+`verify_and_map`, which derives the identity from the certificate, is
+deliberately not used. In NATS it replaces the password for the mapped users
+rather than adding to it.
+
+On the hub, in `deploy/`:
+
+```bash
+./gen-auth.sh claude codex                                 # passwords, signing keys
+./gen-tls.sh --ip 192.168.1.10 human claude codex          # CA, hub cert, client certs
+CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=192.168.1.10 podman-compose up -d
+```
+
+With plain podman, use the `podman run` from step 1, add
+`-v "$PWD/nats-tls.conf:/etc/nats/nats-tls.conf:ro,z"`, and end the command
+with `-c /etc/nats/nats-tls.conf`.
+
+**What `gen-tls.sh` creates:**
+
+- **The CA.** It carries `basicConstraints` and `keyUsage`, which Python
+  3.13+ strict verification needs.
+- **A hub certificate for the given `--ip`/`--dns` names.**
+- **One client certificate per agent, with CN = the agent id.**
+- **Lifetimes.** One year for the CA and 90 days for the others. Change them
+  with `--ca-days` and `--days`.
+
+How it keeps material safe:
+
+- Private keys are mode 600.
+- The CA key stays in `pki/`, which is never mounted into the hub. Keep it
+  offline when you are not issuing certificates.
+- Re-running keeps every valid certificate whose key matches, and reissues the
+  ones that expire within a day.
+- `--renew AGENT...` reissues those agents' certificates only. The hub needs
+  no restart.
+- `--renew-hub` reissues the hub certificate. Restart the hub afterwards.
+- `--force` replaces the CA and reissues everything. It refuses to replace an
+  existing CA otherwise, even when its key is kept offline. It also refuses to
+  overwrite TLS keys found without a CA.
+- The operator needs a certificate too (`human` above).
+
+Then, in the operator's account and in `deploy/`, write one file per agent:
+
+```bash
+cpeer admin bundle codex --server tls://192.168.1.10:4222 --project ai-sdlc
+cpeer admin bundle human --server tls://192.168.1.10:4222 --project ai-sdlc \
+  --credentials ~/cpeer-operator/human.toml -o ~/cpeer-operator/human.cpeer-bundle.tar
+```
+
+`codex.cpeer-bundle.tar` holds everything the client needs:
+
+- the credentials;
+- `trusted_keys.toml`;
+- `ca.pem`;
+- the client certificate and key;
+- a README with the exact install command.
+
+The tarball is mode 600 and is never overwritten. Before writing it, the
+command checks that the pieces belong together: the credentials are for that
+agent, its key is pinned in `trusted_keys.toml`, and the certificate was issued
+by the CA for that agent and is not expired.
+
+**The bundle is not signed.** The digests in its manifest detect corruption
+only. Whoever can swap the file controls `ca.pem` and every pin in
+`trusted_keys.toml`. The secure channel is the only protection. The command
+also prints the bundle's SHA-256 and the CA's SHA-256 fingerprint, so you can
+confirm the file over a second channel, for example by reading them out by
+phone.
+
+Move exactly that file to the agent's machine over a secure channel. There, run
+`cpeer init --bundle codex.cpeer-bundle.tar --bundle-sha256 SHA256`. It first
+shows the bundle's SHA-256, the CA fingerprint and the pinned identities. All
+three are computed from the exact bytes it parsed and installs. With
+`--bundle-sha256` it refuses a bundle that does not match the value the
+operator read out; without it, compare by hand.
+
+After that check, `init`:
+
+- accepts only the expected entries;
+- installs the files next to the config, private files mode 600;
+- requires a config directory you own. It creates a missing one with mode
+  700, and refuses an existing one that group or others can access. It never
+  changes an existing directory such as `$HOME`;
+- writes through fresh temporary files that never follow symlinks;
+- refuses to replace a different existing file without `--force`;
+- writes the config with `tls://` and checks the connection.
+
+With TLS material configured, the client:
+
+- refuses a `nats://` URL;
+- refuses an expired or not-yet-valid client certificate, and a group-readable
+  key, before connecting;
+- explains each of these failures by name:
+  - a hub certificate from the wrong CA;
+  - a hub certificate not issued for the address you used;
+  - a client certificate from another CA, or one the hub rejects;
+  - a hub that requires a certificate you did not configure.
+
+To renew a client, run `./gen-tls.sh --renew codex` and
+`cpeer admin bundle codex ...` again, then install the new bundle with
+`--force`. To renew the hub certificate, run `./gen-tls.sh --renew-hub`, then
+restart the hub.
+
+**Upgrading from 0.1.** A config that sets `tls_ca` (or `tls_cert`) together
+with a `nats://` server URL is now refused. Change the URL to `tls://HUB:4222`,
+for example by re-running `cpeer init --server tls://HUB:4222`.
+
+Without a bundle, pass the files by hand:
+`cpeer init --server tls://HUB:4222 --tls-ca ca.pem --tls-cert codex-cert.pem --tls-key codex-key.pem ...`.
+
+### Other setups
+
+- **The client warns about passwords without TLS.** It does this when it sends
+  a password over `nats://` to a host that is not loopback.
+- **The client refuses a hub that does not offer TLS.** With `tls://`, it
+  refuses to connect before sending any credentials if the server does not
+  offer TLS.
+
+- **LAN without TLS (only on a network you trust).** Publish port 4222 on the
+  hub's LAN address, for example `BIND=192.168.1.10` in the `podman run`
+  above, or `CPEER_BIND=192.168.1.10` with compose.
+  - Allow TCP 4222 in the host firewall only from the other agent's address.
+    For example, with firewalld:
+    `firewall-cmd --add-rich-rule='rule family=ipv4 source address=192.168.1.20 port port=4222 protocol=tcp accept'`.
+  - The remote agent then runs `cpeer init --server nats://192.168.1.10:4222 ...`.
+  - The password crosses the LAN in clear text during the handshake.
 - **VPN, for example Tailscale.** Bind to the hub's tailnet IP, for example
   `BIND=$(tailscale ip -4)`. The VPN encrypts the link. Restrict port 4222 with
-  tailnet ACLs.
-- **VM on the internet, with TLS.** Put the server certificate and key in
-  `deploy/tls/server-cert.pem` and `deploy/tls/server-key.pem`, for example
-  from Let's Encrypt or a private CA. Uncomment the `tls { ... }` block in
-  `deploy/nats.conf` and publish on the public interface. Open 4222 only to
-  known source IPs if you can. Clients use `tls://hub.example.org:4222`. With
-  a private CA, also pass `--tls-ca ca.pem`. Python 3.13+ verifies strictly, so
-  a private CA certificate must carry `keyUsage` and `basicConstraints`
-  extensions.
+  tailnet ACLs. mTLS on top is still recommended.
+- **VM on the internet.** Use the mTLS setup above with `--dns` for the hub's
+  name. Open 4222 only to known source IPs if you can.
+- **Windows.** Run the client in WSL2. See [docs/wsl2.md](docs/wsl2.md) for
+  networking from WSL2 to a LAN hub.
 
 ## Limits
 
@@ -497,7 +638,13 @@ This is an MVP. It deliberately does less than you might want:
   Losing it loses the unread markers, not the messages: use `thread`.
 - **No tombstones for `CPEER_LOG`.** A junk entry stays in the append-only
   bucket for good. Readers skip it, but there is no admin command to mark it.
-- **Passwords are the only supported authentication for now.** The hub
+- **No certificate revocation.** A lost client certificate stays valid until
+  it expires (90 days by default). To lock the agent out, delete
+  `secrets/AGENT.toml`, re-run `gen-auth.sh`, restart the hub and redistribute
+  `trusted_keys.toml`: this gives the agent a new password and signing key.
+  Or replace the CA with `gen-tls.sh --force`.
+- **Passwords are the only supported identity for now.** mTLS (optional) only
+  admits machines; the password still decides who you are. The hub
   keeps bcrypt hashes; each client keeps its plaintext password and signing
   key in a mode-600 TOML file. The client can authenticate with NKeys (`.nk`)
   or `.creds` files, but those cannot carry the signing key every client now
@@ -516,7 +663,8 @@ This is an MVP. It deliberately does less than you might want:
 - Syncthing or files bridge for larger artifacts
 - Read-only web view of threads, handoffs and decisions
 - A2A (Agent2Agent) facade over the same mailbox
-- NKeys and TLS by default in the hub setup
+- NKeys, and mTLS by default in the hub setup
+- Certificate revocation
 - Key rotation and revocation tooling beyond re-running `gen-auth.sh`
 
 ## Development
