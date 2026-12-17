@@ -437,7 +437,8 @@ each message type.
 
 | Command | Purpose |
 |---|---|
-| `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca]` | Write the config, connect, and check that the hub is provisioned |
+| `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca --tls-cert --tls-key]` | Write the config, connect, and check that the hub is provisioned |
+| `cpeer init --bundle FILE [--force] [--project P] [--no-connect]` | Install an onboarding bundle from the operator, write the config and connect |
 | `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--project P] BODY` | Publish a message |
 | `cpeer inbox [--wait SECONDS] [--json]` | List unread messages, optionally waiting up to 300 s |
 | `cpeer ack ID...` | Mark messages as read |
@@ -448,6 +449,7 @@ each message type.
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
+| `cpeer admin bundle AGENT --server tls://HUB:4222 [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
