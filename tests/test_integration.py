@@ -845,3 +845,46 @@ async def test_rollup_headers_are_refused_on_every_bucket(make_peer):
                 await claude.js.publish(subject, b"x", stream=stream, headers={"Nats-Rollup": "all"})
     finally:
         await close_all(claude)
+
+
+async def test_local_trust_store_fault_does_not_lose_the_delivery(make_peer, keyring):
+    """A missing trusted keys file is a local fault: the inbox call fails and the delivery is not
+    acked, so the message arrives once the file is back."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        sent = await claude.send(to=codex.cfg.agent, thread="t", type="note", body="keep me")
+        saved = keyring.trusted.read_bytes()
+        keyring.trusted.unlink()
+        with pytest.raises(CpeerError, match="trusted keys file not found"):
+            await codex.inbox()
+        keyring.trusted.write_bytes(saved)
+        keyring.trusted.chmod(0o644)
+        got = []
+        for _ in range(40):  # redelivered after the ack wait or immediately if never fetched
+            got = await codex.inbox(wait=1)
+            if got:
+                break
+        assert [m["id"] for m in got] == [sent["id"]]
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_ctx_put_refuses_a_write_readers_would_not_select(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        key = f"{project}.environment"
+        ahead = (datetime.now(UTC) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        sig = claude.signer.sign(
+            signing.doc_payload("CPEER_CTX", key, claude.cfg.agent, ahead, "from the future")
+        )
+        doc = {"v": 1, "author": claude.cfg.agent, "ts": ahead, "content": "from the future", "sig": sig}
+        await (await claude.js.key_value("CPEER_CTX")).create(key, signing.canonical(doc))
+        content, rev = await codex.ctx_get(project, "environment")
+        assert content == "from the future"
+        with pytest.raises(ConflictError, match="clock"):
+            await codex.ctx_put(project, "environment", "mine", expected_revision=rev)
+    finally:
+        await close_all(claude, codex)

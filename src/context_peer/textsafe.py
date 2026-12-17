@@ -49,7 +49,7 @@ def neutralize_obj(obj: Any) -> Any:
     """Neutralise every string inside a JSON-like structure (for MCP tool output)."""
     if isinstance(obj, str):
         return neutralize(obj)
-    if isinstance(obj, list):
+    if isinstance(obj, list | tuple):  # tuples too: ctx_get and handoff_latest return them
         return [neutralize_obj(v) for v in obj]
     if isinstance(obj, dict):
         return {k: neutralize_obj(v) for k, v in obj.items()}

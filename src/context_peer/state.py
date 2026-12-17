@@ -114,15 +114,22 @@ class LocalState:
         now = time.time() if now is None else now
         if now - self._last_prune < 60:
             return
-        self._last_prune = now
         cutoff = now - self.retention
-        with self.db:
+        # One explicit transaction (autocommit mode: 'with db' would not open one), so no reader
+        # ever sees ids forgotten without the floor that refuses them.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
             self.db.execute("DELETE FROM messages WHERE ts < ? AND status = 'read'", (cutoff,))
             self.db.execute(
                 "INSERT INTO meta (k, v) VALUES ('pruned_before', ?) "
                 "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
                 (cutoff,),
             )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self._last_prune = now
 
     @_db_errors
     def seen(self, msg_id: str) -> bool:

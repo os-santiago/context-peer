@@ -14,7 +14,7 @@ authors = [{ name = "OS Santiago" }]
 keywords = ["mcp", "nats", "jetstream", "agents", "coordination"]
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Operating System :: OS Independent",
+  "Operating System :: POSIX",
   "Topic :: Software Development",
 ]
 dependencies = [

@@ -127,3 +127,11 @@ def _fake_owner(real_stat, target, uid):
         return st
 
     return fake
+
+
+def test_trust_store_needs_posix(tmp_path, monkeypatch):
+    claude, _ = signing.Signer.generate("claude")
+    _, store = make_store(tmp_path, {"claude": claude.public_key_line()})
+    monkeypatch.delattr(os, "getuid")
+    with pytest.raises(ConfigError, match="POSIX"):
+        store.identities()

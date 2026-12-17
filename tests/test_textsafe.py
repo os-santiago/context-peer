@@ -52,3 +52,9 @@ def test_spoof_payload_renders_inert():
     assert all(line.startswith("  ") for line in lines[1:])
     assert not any(line.startswith("[") for line in lines[1:])
     assert all("\x1b" not in line and "\r" not in line and "\x07" not in line for line in lines)
+
+
+def test_neutralize_obj_covers_tuples():
+    """ctx_get and handoff_latest return tuples; their text must be neutralised too (CWE-150)."""
+    out = textsafe.neutralize_obj({"r": ("\x1b[31mred", 3), "nested": [("\u202eevil",)]})
+    assert out == {"r": ["\\x1b[31mred", 3], "nested": [["\\u202eevil"]]}

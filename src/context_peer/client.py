@@ -452,7 +452,9 @@ class Peer:
         counted rejection. Local database errors are real faults and still propagate."""
         try:
             return fn(*args)
-        except (sqlite3.Error, StateError):
+        except (sqlite3.Error, StateError, ConfigError):
+            # Local faults (database, missing or unsafe trust store) say nothing about the item:
+            # propagate before the delivery is acked, so it is not lost.
             raise
         except Exception:  # noqa: BLE001
             self._reject("unprocessable item")
@@ -823,8 +825,17 @@ class Peer:
         if key == "context" and self.cfg.agent != HUMAN:
             raise ValidationError(f"only the '{HUMAN}' identity may write {full}")
         content = self._check_doc(value, full)
-        data = self._sign_doc(CTX_BUCKET, full, content)
         doc, vrev, latest = await self._ctx_state(project, key)
+        data = self._sign_doc(CTX_BUCKET, full, content)
+        if doc is not None:
+            # Readers pick the newest signed timestamp; a write that is not newer than the current
+            # value (a clock behind the previous writer's) would be accepted by CAS but never read.
+            mine = _parse_ts(json.loads(data)["ts"]).timestamp()
+            if mine <= _parse_ts(doc["ts"]).timestamp():
+                raise ConflictError(
+                    f"{full}: the current value is signed later than your clock says it is now; "
+                    "check this machine's clock (NTP) and retry"
+                )
         kv = await self._kv(CTX_BUCKET)
         if not expected_revision and doc is not None:
             raise ConflictError(

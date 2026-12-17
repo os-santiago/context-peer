@@ -30,6 +30,14 @@ cd "$(dirname "$0")"
 
 HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34"
 HUMAN_DIR="${CPEER_HUMAN_DIR:-human}"
+# An existing installation (auth.conf present) must reuse the operator's credential. If it was
+# moved away, as recommended, regenerating it would lock the operator out: stop instead.
+if [ -s auth.conf ] && [ ! -s "$HUMAN_DIR/human.toml" ]; then
+  echo "auth.conf exists but $HUMAN_DIR/human.toml does not. Point CPEER_HUMAN_DIR at the directory" >&2
+  echo "that holds the operator's existing human.toml (keep it outside the agents' reach) and rerun;" >&2
+  echo "to really start over, remove auth.conf first." >&2
+  exit 1
+fi
 umask 077
 mkdir -p secrets "$HUMAN_DIR"
 
