@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, handoff
+from . import __version__, handoff, work
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -291,6 +291,40 @@ def cmd_presence(args: argparse.Namespace, cfg: Config) -> int:
     return asyncio.run(_with_peer(cfg, run))
 
 
+ISSUE_ACTIONS = {
+    # action: (message type, presence status, default note)
+    "claim": ("claim", "working", "claimed"),
+    "review": ("review-request", "waiting-review", "review requested"),
+    "release": ("release", "idle", "released"),
+}
+
+
+def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
+    """Issue-driven coordination: deterministic wrappers around send and presence."""
+    project = cfg.resolve_project(args.project)
+    thread = work.thread_for(project, args.issue)
+    if args.issue_cmd == "thread":
+        print(thread)
+        return 0
+    msg_type, status, default = ISSUE_ACTIONS[args.issue_cmd]
+    refs = [args.issue.strip()]
+    if args.issue_cmd == "review":
+        work.parse_pr(args.pr)
+        refs.insert(0, args.pr.strip())
+    subject = refs[0] if args.issue_cmd == "review" else args.issue.strip()
+    body = (args.note or f"{default}: {subject}").strip()
+
+    async def run(peer: Peer) -> int:
+        env = await peer.send(to=args.to, thread=thread, type=msg_type, body=body, refs=refs, project=project)
+        print(f"sent {msg_type} {env['id']} to {project}/{thread}")
+        if not args.no_presence:
+            await peer.presence_set(status, work.presence_note(thread, args.note, default), project)
+            print(f"presence {status}")
+        return 0
+
+    return asyncio.run(_with_peer(cfg, run))
+
+
 def cmd_mcp(args: argparse.Namespace, cfg: Config) -> int:
     from .mcp_server import serve
 
@@ -403,6 +437,29 @@ def build_parser() -> argparse.ArgumentParser:
     g = asub.add_parser("reset-inbox", help="recreate an agent's inbox consumer after the last ack")
     g.add_argument("agent")
 
+    s = sub.add_parser(
+        "issue", help="issue-driven coordination: one thread per GitHub issue (docs/ai-sdlc-protocol.md)"
+    )
+    isub = s.add_subparsers(dest="issue_cmd", required=True)
+    for name, text in (
+        ("thread", "print the thread name of an issue (<project>-<number>)"),
+        ("claim", "announce that you start work on an issue (assign yourself on GitHub first)"),
+        ("review", "ask an agent to review the pull request for an issue"),
+        ("release", "announce that you stopped working on an issue"),
+    ):
+        g = isub.add_parser(name, help=text)
+        g.add_argument("issue", help="https://github.com/OWNER/REPO/issues/N")
+        g.add_argument("--project", help="project (default from config), e.g. ai-sdlc")
+        if name == "thread":
+            continue
+        if name == "review":
+            g.add_argument("--pr", required=True, help="https://github.com/OWNER/REPO/pull/N")
+            g.add_argument("--to", required=True, help="reviewer agent id")
+        else:
+            g.add_argument("--to", default="*", help="recipient (default '*', everyone)")
+        g.add_argument("--note", help="short body; also the presence note")
+        g.add_argument("--no-presence", action="store_true", help="do not update presence")
+
     sub.add_parser("mcp", help="run the MCP server over stdio")
     return p
 
@@ -418,6 +475,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "decision": cmd_decision,
     "presence": cmd_presence,
     "admin": cmd_admin,
+    "issue": cmd_issue,
     "mcp": cmd_mcp,
 }
 

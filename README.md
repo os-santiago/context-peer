@@ -419,7 +419,9 @@ Inside an agent, the same operations are MCP tools: `msg_send`, `msg_inbox`,
 `handoff_get`, `handoff_latest`, `decision_add`, `decision_list`, `presence_set` and
 `presence_list`. See
 [docs/coordination-protocol.md](docs/coordination-protocol.md) for when to send
-each message type.
+each message type, and [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md)
+for the issue-driven protocol used on ai-sdlc. In both, GitHub stays the source
+of truth and only the human approves merges.
 
 ## CLI reference
 
@@ -434,6 +436,7 @@ each message type.
 | `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff get KEY` / `handoff template` | Handoffs |
 | `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
+| `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue thread ISSUE_URL` | Issue-driven coordination: one thread per GitHub issue (`<project>-<number>`), message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer mcp` | Run the MCP server over stdio |
