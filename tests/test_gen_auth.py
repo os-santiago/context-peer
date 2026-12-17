@@ -4,8 +4,10 @@ script in a temporary directory; only digests of credential files are compared, 
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -82,3 +84,72 @@ def test_human_dir_reuses_the_operator_password_and_signing_key(installed):
     assert human_key_line(hub) == key_before
     assert (hub / "secrets" / "codex.toml").exists()
     assert not (hub / "human" / "human.toml").exists()
+
+
+OBSERVER_PUBLISH = sorted(
+    [f"$JS.API.STREAM.INFO.{s}" for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")]
+    + [
+        f"$JS.API.DIRECT.GET.{s}{suffix}"
+        for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")
+        for suffix in ("", ".>")
+    ]
+    + [
+        f"$JS.API.STREAM.MSG.GET.{s}"
+        for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")
+    ]
+)
+
+
+def user_permissions(auth_conf: str, user: str) -> tuple[list[str], list[str], str]:
+    """(publish allow, subscribe allow, whole block) of one user in the generated auth.conf."""
+    start = auth_conf.index(f'user: "{user}"')
+    block = auth_conf[start : auth_conf.index("\n    }", start)]
+    publish = block[block.index("publish:") : block.index("subscribe:")]
+    subscribe = block[block.index("subscribe:") :]
+    return re.findall(r'"([^"]+)"', publish), re.findall(r'"([^"]+)"', subscribe), block
+
+
+def test_observer_gets_the_read_only_permission_set_and_no_signing_key(tmp_path):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    result = run(hub, "claude", "--observer", "tiamos")
+    assert result.returncode == 0, result.stderr
+    publish, subscribe, block = user_permissions((hub / "auth.conf").read_text(), "tiamos")
+    assert sorted(publish) == OBSERVER_PUBLISH  # nothing more (a write), nothing less (a read)
+    assert subscribe == ["_INBOX_tiamos.>"]
+    assert "deny" not in block and "allow_responses" not in block
+    cred = hub / "observers" / "tiamos.toml"
+    assert cred.stat().st_mode & 0o777 == 0o600
+    assert sorted(tomllib.loads(cred.read_text())) == ["password", "user"]  # keys only, no values
+    assert "tiamos" not in tomllib.loads((hub / "trusted_keys.toml").read_text())
+    before = digest(cred)
+    again = run(hub, "codex")  # a later run keeps the observer and its password
+    assert again.returncode == 0, again.stderr
+    assert digest(cred) == before
+    assert user_permissions((hub / "auth.conf").read_text(), "tiamos")[0] == publish
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["claude", "--observer", "claude"], ["--observer", "human"], ["--observer", "Bad!"], ["--observer"]],
+)
+def test_observer_names_are_checked(tmp_path, args):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    assert run(hub, *args).returncode == 2
+    assert not (hub / "auth.conf").exists()
+
+
+def test_an_observer_file_with_a_signing_key_is_refused(tmp_path):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    assert run(hub, "claude", "--observer", "tiamos").returncode == 0
+    conf = digest(hub / "auth.conf")
+    with (hub / "observers" / "tiamos.toml").open("a") as fh:
+        fh.write('signing_key = "not-a-real-key"\n')
+    result = run(hub, "claude")
+    assert result.returncode == 1 and "observers never sign" in result.stderr
+    assert digest(hub / "auth.conf") == conf

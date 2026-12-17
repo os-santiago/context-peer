@@ -194,6 +194,16 @@ checks that every reader rejects the result and keeps working.
   `human` may also write `<project>.context`, create the stream and buckets,
   and create or reset inbox consumers. Nobody may delete or purge the stream or
   the buckets.
+- **Observers are read-only.** `gen-auth.sh --observer NAME` creates an
+  identity for a dashboard or monitor (see [Observers](#observers-read-only-identities)).
+  An observer may only request stream info, direct gets and message gets on the
+  four context-peer streams, and receive the replies on `_INBOX_<name>.>`. It
+  cannot publish messages, write any KV key, or create or read consumers, and it
+  has no inbox. It has no signing key and is not in `trusted_keys.toml`, so
+  nothing it could make appear on the hub is ever accepted as signed. Like every
+  user, it can still use the reply-subject reflection above. Because it cannot
+  publish any bytes of its own, it can only replay messages that are already
+  stored, and readers reject those as replays or invalid.
 - **`from` is verified.** Receivers check that the signature belongs to the
   pinned key of `from` and that the last subject token equals `from`.
 - **No secrets travel through the channel.** The secret guard is a best-effort
@@ -307,6 +317,38 @@ message.
 For agents on other machines, enable TLS with client certificates and hand
 each agent one onboarding file: see [Remote agents](#remote-agents).
 
+### Observers (read-only identities)
+
+A dashboard or monitor needs to read presence, the log (handoffs and
+decisions), context and threads, but never to write. Give it an observer
+identity rather than an agent's:
+
+```bash
+CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex --observer tiamos
+./gen-tls.sh tiamos                                     # with TLS: its client certificate
+cpeer admin bundle tiamos --observer --server tls://192.168.1.10:4222 --project ai-sdlc
+```
+
+`gen-auth.sh` writes `observers/tiamos.toml`, which holds the user and
+password only (no signing key), and keeps it on later runs. The name must not
+also be an agent. Restart the hub afterwards; `cpeer admin provision` is not
+needed, because an observer has no inbox. On the observer's machine,
+`cpeer init --bundle tiamos.cpeer-bundle.tar` installs it and writes
+`role = "observer"` to the config. The bundle's `trusted_keys.toml` lets it
+verify what the agents signed.
+
+With `role = "observer"`:
+
+- `thread`, `ctx get`, `handoff latest|get`, `decision list`, `presence list`
+  and `issue thread|pin` work.
+- `send`, `inbox`, `ack`, `ctx put`, `handoff write`, `decision add`,
+  `presence set`, `issue claim|review|release` and `admin provision|reset-inbox`
+  are refused before connecting.
+- `cpeer mcp` offers only the read tools.
+
+Removing the role from the config gains nothing: the hub still refuses every
+write, and the identity has no key to sign with.
+
 ### 2. Install the client (every agent machine)
 
 ```bash
@@ -356,7 +398,7 @@ changes nothing on the hub. Every setting can also come from an environment
 variable:
 `CPEER_SERVER`, `CPEER_AGENT`, `CPEER_CREDENTIALS`, `CPEER_TRUSTED_KEYS`,
 `CPEER_PROJECT`, `CPEER_MAX_THREAD_MESSAGES`, `CPEER_MAX_MESSAGE_AGE_DAYS`,
-`CPEER_TLS_CA`, `CPEER_TLS_CERT`, `CPEER_TLS_KEY` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local state. `cpeer config`
+`CPEER_TLS_CA`, `CPEER_TLS_CERT`, `CPEER_TLS_KEY`, `CPEER_ISSUE_REPOS`, `CPEER_ROLE` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local state. `cpeer config`
 shows the effective settings, the subject and expiry date of the configured
 certificates, and never prints credentials. A credentials file
 that group or others can access is refused.
@@ -452,7 +494,7 @@ of truth and only the human approves merges.
 | `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
-| `cpeer admin bundle AGENT --server tls://HUB:4222 [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent |
+| `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
@@ -685,11 +727,11 @@ podman rm -f cpeer-test-nats
 The identity and exploit tests need a hub that runs the generated permissions:
 
 ```bash
-cp -r deploy /tmp/cpeer-auth && /tmp/cpeer-auth/gen-auth.sh claude codex
+cp -r deploy /tmp/cpeer-auth && /tmp/cpeer-auth/gen-auth.sh claude codex --observer tiamos
 podman run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
   -v /tmp/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro,z -v /tmp/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro,z \
   docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats.conf
-CPEER_TEST_AUTH_NATS_URL=nats://127.0.0.1:14223 CPEER_TEST_AUTH_DIR=/tmp/cpeer-auth pytest tests/test_identity.py
+CPEER_TEST_AUTH_NATS_URL=nats://127.0.0.1:14223 CPEER_TEST_AUTH_DIR=/tmp/cpeer-auth pytest tests/test_identity.py tests/test_observer.py
 podman rm -f cpeer-test-auth && rm -rf /tmp/cpeer-auth
 ```
 
