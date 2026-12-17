@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, handoff, work
+from . import __version__, handoff
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -303,6 +303,8 @@ ISSUE_ACTIONS = {
 
 def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     """Issue-driven coordination: deterministic wrappers around send and presence."""
+    from . import work  # imported here: keeps this command's dependency local
+
     project = cfg.resolve_project(args.project)
     repo = work.check_repo(args.repo, "--repo") if args.repo else cfg.issue_repo
     thread = work.thread_for(project, args.issue, repo)

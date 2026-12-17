@@ -158,6 +158,13 @@ def _build_tls(cfg: Config) -> ssl.SSLContext | None:
     return ctx
 
 
+def _not_provisioned(what: str) -> ConfigError:
+    return ConfigError(
+        f"{what} does not exist on the hub. The operator must provision it once, on the hub, with the "
+        "'human' identity: cpeer admin provision AGENT..."
+    )
+
+
 def check_presence_note(note: str | None) -> str:
     """Validate a presence note (also before sending anything that should be followed by it)."""
     note = (note or "").strip()
@@ -166,13 +173,6 @@ def check_presence_note(note: str | None) -> str:
     textsafe.check(note, "presence note", multiline=False)
     secret_guard.ensure_clean(note, "presence note")
     return note
-
-
-def _not_provisioned(what: str) -> ConfigError:
-    return ConfigError(
-        f"{what} does not exist on the hub. The operator must provision it once, on the hub, with the "
-        "'human' identity: cpeer admin provision AGENT..."
-    )
 
 
 class Peer:
