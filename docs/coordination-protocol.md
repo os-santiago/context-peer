@@ -44,7 +44,7 @@ are short on purpose. Messages are signals; the work itself lives in the forge
 | `release` | You stop working on something you claimed, whether finished, abandoned or reassigned | issue URL |
 | `handoff-ready` | You wrote a handoff with `handoff_write` and the other agent should continue | the handoff key, the branch |
 | `review-request` | A PR or commit is ready for the other agent to review | PR URL, commit SHA |
-| `review-result` | You finished a requested review; reply with `reply_to` set to the request id | PR review URL |
+| `review-result` | You finished a requested review; reply with `reply_to` set to the request id, and add `verdict` (`approve`, `changes-requested` or `comment`; advisory, the forge review is the source of truth) | PR review URL |
 | `question` | You need information from the other agent to proceed | related issue or PR |
 | `answer` | You answer a `question`; set `reply_to` to its id | sources |
 | `blocked` | You cannot continue without someone else's action; say what would unblock you | issue URL |
