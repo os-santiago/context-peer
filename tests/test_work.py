@@ -1,6 +1,7 @@
 """Issue-driven coordination helpers: strict URL parsing, thread naming, and the CLI wrappers."""
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -53,7 +54,7 @@ def test_repository_names_follow_github_rules(repo, tmp_path):
     with pytest.raises(ConfigError):
         work.check_repo(repo)
     with pytest.raises(ConfigError):
-        config.load(tmp_path / "none.toml", {"issue_repo": repo})
+        config.load(tmp_path / "none.toml", {"issue_repos": {"ai-sdlc": repo}})
     assert work.check_repo("os-santiago/ai-sdlc.v2_x") == "os-santiago/ai-sdlc.v2_x"
 
 
@@ -113,7 +114,9 @@ def fake(monkeypatch, tmp_path):
     FakePeer.calls = []
     monkeypatch.setattr(cli, "Peer", FakePeer)
     path = tmp_path / "config.toml"
-    path.write_text('agent = "codex"\nproject = "ai-sdlc"\nissue_repo = "os-santiago/ai-sdlc"\n')
+    path.write_text(
+        'agent = "codex"\nproject = "ai-sdlc"\nissue_repos = { ai-sdlc = "os-santiago/ai-sdlc" }\n'
+    )
     return ["--config", str(path)]
 
 
@@ -165,11 +168,59 @@ def test_bad_urls_are_refused_before_sending(fake, capsys):
     )
 
 
-def test_repo_flag_overrides_the_config(fake, capsys):
+def test_a_repo_flag_that_differs_from_the_pin_is_refused(fake, capsys):
+    """B2: --repo must not override a pin, or a fork's #3 would land in ai-sdlc-3 again."""
     other = "https://github.com/os-santiago/context-peer/issues/3"
-    assert cli.main([*fake, "issue", "thread", other]) == 1
-    assert cli.main([*fake, "issue", "thread", other, "--repo", "os-santiago/context-peer"]) == 0
-    assert capsys.readouterr().out.strip() == "ai-sdlc-3"
+    assert cli.main([*fake, "issue", "claim", other, "--repo", "os-santiago/context-peer"]) == 1
+    assert "differs from os-santiago/ai-sdlc" in capsys.readouterr().err
+    assert cli.main([*fake, "issue", "thread", ISSUE, "--repo", "OS-Santiago/AI-SDLC"]) == 0  # same repo
+    assert FakePeer.calls == []
+
+
+def test_pins_are_per_project(fake, capsys):
+    """B2: with --project context-peer an ai-sdlc issue must not map to context-peer-<n>."""
+    assert cli.main([*fake, "issue", "thread", ISSUE, "--project", "context-peer"]) == 1
+    assert "no repository is pinned" in capsys.readouterr().err
+    assert cli.main([*fake, "issue", "pin", "os-santiago/context-peer", "--project", "context-peer"]) == 0
+    capsys.readouterr()
+    assert cli.main([*fake, "issue", "thread", ISSUE, "--project", "context-peer"]) == 1
+    assert "not an issue of os-santiago/context-peer" in capsys.readouterr().err
+    cp_issue = "https://github.com/os-santiago/context-peer/issues/3"
+    assert cli.main([*fake, "issue", "thread", cp_issue, "--project", "context-peer"]) == 0
+    assert capsys.readouterr().out.strip() == "context-peer-3"
+    assert cli.main([*fake, "issue", "thread", ISSUE]) == 0  # the ai-sdlc pin is untouched
+    assert capsys.readouterr().out.strip() == "ai-sdlc-1405"
+
+
+def test_pin_command_lists_writes_and_needs_replace(fake, capsys):
+    cfg_path = fake[1]
+    assert cli.main([*fake, "issue", "pin"]) == 0
+    assert capsys.readouterr().out.strip() == "ai-sdlc = os-santiago/ai-sdlc"
+    assert cli.main([*fake, "issue", "pin", "someone/fork"]) == 1
+    assert "--replace" in capsys.readouterr().err
+    assert cli.main([*fake, "issue", "pin", "someone/fork", "--replace"]) == 0
+    assert config.load(Path(cfg_path)).issue_repos == {"ai-sdlc": "someone/fork"}
+    assert cli.main([*fake, "issue", "pin", "a/.."]) == 1
+
+
+def test_pins_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "CPEER_ISSUE_REPOS", "ai-sdlc=os-santiago/ai-sdlc, context-peer=os-santiago/context-peer"
+    )
+    cfg = config.load(tmp_path / "none.toml")
+    assert cfg.issue_repos == {"ai-sdlc": "os-santiago/ai-sdlc", "context-peer": "os-santiago/context-peer"}
+    monkeypatch.setenv("CPEER_ISSUE_REPOS", "ai-sdlc")
+    with pytest.raises(ConfigError, match="project=OWNER/REPO"):
+        config.load(tmp_path / "none.toml")
+
+
+def test_resolve_repo_rules():
+    pins = {"ai-sdlc": REPO}
+    assert work.resolve_repo(pins, "ai-sdlc", None) == REPO
+    assert work.resolve_repo(pins, "other", None) is None
+    assert work.resolve_repo(pins, "other", "o/r") == "o/r"  # no pin: --repo is used
+    with pytest.raises(ConfigError, match="differs"):
+        work.resolve_repo(pins, "ai-sdlc", "someone/ai-sdlc")
 
 
 def test_an_invalid_note_sends_nothing(fake, capsys):
@@ -192,7 +243,7 @@ async def test_issue_flow_on_a_hub(make_peer, keyring, tmp_path, run_id):
         path.write_text(
             f'server = "{NATS_URL}"\nagent = "{codex.cfg.agent}"\nproject = "{project}"\n'
             f'credentials = "{codex.cfg.credentials}"\ntrusted_keys = "{keyring.trusted}"\n'
-            'issue_repo = "os-santiago/ai-sdlc"\n'
+            f'issue_repos = {{ {project} = "os-santiago/ai-sdlc" }}\n'
         )
         base = ["--config", str(path), "issue"]
         assert await asyncio.to_thread(cli.main, [*base, "claim", ISSUE]) == 0

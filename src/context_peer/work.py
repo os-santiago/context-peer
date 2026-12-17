@@ -1,8 +1,9 @@
 """Deterministic helpers for issue-driven coordination (docs/ai-sdlc-protocol.md).
 
-One thread per GitHub issue, named ``<project>-<issue number>``. A project is pinned to one
-repository (``issue_repo``, for example ``os-santiago/ai-sdlc``), so the number alone identifies the
-issue: URLs from any other repository, such as a fork with the same issue numbers, are refused.
+One thread per GitHub issue, named ``<project>-<issue number>``. Each project is pinned to one
+repository (``issue_repos = { ai-sdlc = "os-santiago/ai-sdlc" }``), so the number alone identifies
+the issue: URLs from any other repository, such as a fork with the same issue numbers, are refused.
+Pins are local to each agent's config, so every agent must pin the same repository.
 
 These helpers only parse URLs and name threads; they never call GitHub and never decide anything.
 GitHub stays the source of truth.
@@ -24,7 +25,7 @@ _ISSUE_RE = re.compile(rf"https://github\.com/({_OWNER})/({_REPO})/issues/([1-9]
 _PR_RE = re.compile(rf"https://github\.com/({_OWNER})/({_REPO})/pull/([1-9][0-9]{{0,8}})")
 
 
-def check_repo(value: str, origin: str = "issue_repo") -> str:
+def check_repo(value: str, origin: str = "repository") -> str:
     """Validate OWNER/REPO; returns it unchanged."""
     if not isinstance(value, str) or not _REPO_RE.fullmatch(value):
         raise ConfigError(
@@ -56,8 +57,8 @@ def issue_in_repo(url: str, pinned: str | None) -> int:
     """The issue number, if the URL is an issue of the pinned repository."""
     if not pinned:
         raise ConfigError(
-            "no repository is pinned for this project: set issue_repo (cpeer init --issue-repo OWNER/REPO "
-            "or CPEER_ISSUE_REPO) or pass --repo OWNER/REPO"
+            "no repository is pinned for this project: run 'cpeer issue pin OWNER/REPO --project P' "
+            "(or set CPEER_ISSUE_REPOS), or pass --repo OWNER/REPO"
         )
     owner, repo, number = parse_issue(url)
     if not _same_repo(owner, repo, check_repo(pinned)):
@@ -70,6 +71,21 @@ def pr_in_repo(url: str, pinned: str) -> int:
     if not _same_repo(owner, repo, pinned):
         raise CpeerError(f"{url} is not a pull request of {pinned}, the repository of the issue")
     return number
+
+
+def resolve_repo(pins: dict[str, str] | None, project: str, override: str | None) -> str | None:
+    """The repository for a project: its pin, or --repo when there is no pin. A --repo that differs
+    from the pin is refused: overriding it would bring back cross-repository thread collisions."""
+    pinned = (pins or {}).get(project)
+    if override is None:
+        return pinned
+    check_repo(override, "--repo")
+    if pinned and override.lower() != pinned.lower():
+        raise ConfigError(
+            f"--repo {override} differs from {pinned}, the repository pinned for project {project}; "
+            "threads of one project must follow one repository"
+        )
+    return pinned or override
 
 
 def thread_for(project: str, issue_url: str, pinned: str | None) -> str:

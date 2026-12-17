@@ -30,12 +30,21 @@ runs in it.
 
 - **Project:** `ai-sdlc`. Set it once with `cpeer init --project ai-sdlc`, or
   take it from the operator's bundle.
-- **Pinned repository:** a project follows the issues of exactly one
-  repository. Set it once with
-  `cpeer init --issue-repo os-santiago/ai-sdlc`, `CPEER_ISSUE_REPO`, or
-  `--repo` on each `cpeer issue` command. `cpeer issue` refuses an issue or PR
-  URL from any other repository. Otherwise a fork's `#27` would land in the
-  same thread as `os-santiago/ai-sdlc#27`.
+- **Pinned repository, per project:** a project follows the issues of exactly
+  one repository. Pin it once with
+  `cpeer issue pin os-santiago/ai-sdlc --project ai-sdlc`. That writes
+  `issue_repos = { ai-sdlc = "os-santiago/ai-sdlc" }` into your config. You can
+  also set `CPEER_ISSUE_REPOS="ai-sdlc=os-santiago/ai-sdlc"`, and
+  `cpeer issue pin` lists the pins.
+  - `cpeer issue` refuses an issue or PR URL from any other repository.
+    Otherwise a fork's `#27` would land in the same thread as
+    `os-santiago/ai-sdlc#27`.
+  - `--repo` works only for a project without a pin. A `--repo` that differs
+    from the pin is refused, and changing a pin needs
+    `cpeer issue pin ... --replace`.
+- **Pins are local to each agent.** They live in each agent's own config, and
+  nothing on the hub enforces them. Every agent of a project must pin the same
+  repository; the operator states it in the project's shared `context`.
 - **Thread:** one per GitHub issue of the pinned repository, named
   `ai-sdlc-<issue number>`, for example `ai-sdlc-1405`. Work without an issue
   gets an issue first. `cpeer issue thread URL` prints the name.

@@ -99,7 +99,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         "agent": args.agent,
         "credentials": args.credentials,
         "project": args.project,
-        "issue_repo": args.issue_repo,
         "max_thread_messages": args.max_thread_messages,
         "tls_ca": args.tls_ca,
         "trusted_keys": args.trusted_keys,
@@ -306,7 +305,9 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     from . import work  # imported here: keeps this command's dependency local
 
     project = cfg.resolve_project(args.project)
-    repo = work.check_repo(args.repo, "--repo") if args.repo else cfg.issue_repo
+    if args.issue_cmd == "pin":
+        return _issue_pin(args, cfg, project)
+    repo = work.resolve_repo(cfg.issue_repos, project, args.repo)
     thread = work.thread_for(project, args.issue, repo)
     if args.issue_cmd == "thread":
         print(thread)
@@ -330,6 +331,39 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
         return 0
 
     return asyncio.run(_with_peer(cfg, run))
+
+
+def _issue_pin(args: argparse.Namespace, cfg: Config, project: str) -> int:
+    """Show or set the repository a project follows. Writes only the config file's own settings."""
+    import tomllib
+
+    from . import work
+    from .config import _coerce
+
+    if args.repo_pin is None:
+        pins = cfg.issue_repos or {}
+        for proj, repo in sorted(pins.items()):
+            print(f"{proj} = {repo}")
+        if not pins:
+            print("no repositories pinned")
+        return 0
+    repo = work.check_repo(args.repo_pin, "OWNER/REPO")
+    path = Path(args.config).expanduser() if args.config else default_config_path()
+    values: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            values = _coerce(tomllib.loads(path.read_text("utf-8")), str(path))
+        except tomllib.TOMLDecodeError as exc:
+            raise CpeerError(f"{path}: invalid TOML: {exc}") from None
+    pins = dict(values.get("issue_repos") or {})
+    current = pins.get(project)
+    if current and current.lower() != repo.lower() and not args.replace:
+        raise CpeerError(f"project {project} is pinned to {current}; pass --replace to change it")
+    pins[project] = repo
+    values["issue_repos"] = pins
+    write(Config(**values), path)
+    print(f"pinned {project} to {repo} in {path}. Every agent of this project must pin the same repository.")
+    return 0
 
 
 def cmd_mcp(args: argparse.Namespace, cfg: Config) -> int:
@@ -357,9 +391,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--agent", help="this agent's id, e.g. claude or codex")
     s.add_argument("--credentials", help="path to the credentials file (never its content)")
     s.add_argument("--project", help="default project")
-    s.add_argument(
-        "--issue-repo", help="OWNER/REPO whose issues the project's threads follow, e.g. os-santiago/ai-sdlc"
-    )
     s.add_argument(
         "--max-thread-messages", type=int, help="turn limit: your own messages per thread (default 40)"
     )
@@ -451,6 +482,10 @@ def build_parser() -> argparse.ArgumentParser:
         "issue", help="issue-driven coordination: one thread per GitHub issue (docs/ai-sdlc-protocol.md)"
     )
     isub = s.add_subparsers(dest="issue_cmd", required=True)
+    g = isub.add_parser("pin", help="show or set the GitHub repository a project's threads follow")
+    g.add_argument("repo_pin", nargs="?", metavar="OWNER/REPO", help="omit to list the pins")
+    g.add_argument("--project", help="project (default from config)")
+    g.add_argument("--replace", action="store_true", help="change an existing pin")
     for name, text in (
         ("thread", "print the thread name of an issue (<project>-<number>)"),
         ("claim", "announce that you start work on an issue (assign yourself on GitHub first)"),
@@ -460,7 +495,9 @@ def build_parser() -> argparse.ArgumentParser:
         g = isub.add_parser(name, help=text)
         g.add_argument("issue", help="https://github.com/OWNER/REPO/issues/N")
         g.add_argument("--project", help="project (default from config), e.g. ai-sdlc")
-        g.add_argument("--repo", help="OWNER/REPO pinned for the project (default: issue_repo from config)")
+        g.add_argument(
+            "--repo", help="OWNER/REPO when the project has no pin; must equal the pin if there is one"
+        )
         if name == "thread":
             continue
         if name == "review":
