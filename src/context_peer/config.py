@@ -93,6 +93,24 @@ class Config:
         return "\n".join(lines) + "\n"
 
 
+def _issue_repos(value: Any, origin: str) -> dict[str, str]:
+    """{project: OWNER/REPO} from a TOML table, or "proj=owner/repo,proj2=owner/repo" (environment)."""
+    from .work import check_repo
+
+    if isinstance(value, str):
+        pairs = [p.split("=", 1) for p in value.split(",") if p.strip()]
+        if any(len(p) != 2 for p in pairs):
+            raise ConfigError(f"{origin}: issue_repos must look like project=OWNER/REPO[,project=OWNER/REPO]")
+        value = {k.strip(): v.strip() for k, v in pairs}
+    if not isinstance(value, dict):
+        raise ConfigError(f'{origin}: issue_repos must be a table of project = "OWNER/REPO"')
+    out = {}
+    for project, repo in value.items():
+        check_token(project, "project")
+        out[project] = check_repo(str(repo), f"{origin}: issue_repos.{project}")
+    return out
+
+
 def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
     known = {f.name for f in fields(Config)} - {"source"}
     unknown = set(data) - known
@@ -119,24 +137,6 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
     for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
         if out.get(key):
             out[key] = str(Path(str(out[key])).expanduser())
-    return out
-
-
-def _issue_repos(value: Any, origin: str) -> dict[str, str]:
-    """{project: OWNER/REPO} from a TOML table, or "proj=owner/repo,proj2=owner/repo" (environment)."""
-    from .work import check_repo
-
-    if isinstance(value, str):
-        pairs = [p.split("=", 1) for p in value.split(",") if p.strip()]
-        if any(len(p) != 2 for p in pairs):
-            raise ConfigError(f"{origin}: issue_repos must look like project=OWNER/REPO[,project=OWNER/REPO]")
-        value = {k.strip(): v.strip() for k, v in pairs}
-    if not isinstance(value, dict):
-        raise ConfigError(f'{origin}: issue_repos must be a table of project = "OWNER/REPO"')
-    out = {}
-    for project, repo in value.items():
-        check_token(project, "project")
-        out[project] = check_repo(str(repo), f"{origin}: issue_repos.{project}")
     return out
 
 
