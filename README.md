@@ -112,7 +112,7 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
   - A document signature (context, environment, handoff, decision, presence)
     covers the bucket, key, author, timestamp and content.
   - Every read checks signatures: `inbox`, `thread`, the unread set, `ctx
-    get`, `handoff latest`, `decision list` and `presence list`. Items with a
+    get`, `handoff latest`, `handoff get`, `decision list` and `presence list`. Items with a
     missing or invalid signature, an unknown signer, or a signer that differs
     from `from`, the author or the key's agent token are dropped.
   - Every item is treated as hostile. Anything that fails to decode (invalid
@@ -364,6 +364,7 @@ Write and read a handoff:
 cpeer handoff template > handoff.md   # fill it in
 cpeer handoff write my-project --file handoff.md
 cpeer handoff latest my-project
+cpeer handoff get my-project.handoff.20261217T101500123Z.claude   # the key from handoff-ready refs
 ```
 
 Announce what you are doing:
@@ -375,7 +376,8 @@ cpeer presence list
 
 Inside an agent, the same operations are MCP tools: `msg_send`, `msg_inbox`,
 `msg_ack`, `msg_thread`, `ctx_get`, `ctx_put`, `handoff_write`,
-`handoff_latest`, `decision_add`, `presence_set` and `presence_list`. See
+`handoff_get`, `handoff_latest`, `decision_add`, `decision_list`, `presence_set` and
+`presence_list`. See
 [docs/coordination-protocol.md](docs/coordination-protocol.md) for when to send
 each message type.
 
@@ -389,7 +391,7 @@ each message type.
 | `cpeer ack ID...` | Mark messages as read |
 | `cpeer thread PROJECT THREAD [--json]` | Show a whole thread |
 | `cpeer ctx get\|put PROJECT context\|environment [--file F\|--value V] [--expected-revision N]` | Read or write shared context |
-| `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff template` | Handoffs |
+| `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff get KEY` / `handoff template` | Handoffs |
 | `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
@@ -398,8 +400,14 @@ each message type.
 
 ## Remote agents
 
-Never expose an unauthenticated port. The hub always requires a password. On
-an untrusted network it also needs TLS.
+Never expose an unauthenticated port. The hub always requires a password.
+Anywhere outside a trusted LAN or VPN, TLS is required: without it the
+password and all content cross the network in clear text.
+
+- The client warns when it sends a password over `nats://` to a host that is
+  not loopback.
+- With `tls://` or `--tls-ca`, the client refuses to connect, before sending
+  any credentials, if the server does not offer TLS.
 
 - **LAN (the primary setup).** Publish port 4222 on the hub's LAN address,
   for example `BIND=192.168.1.10` in the `podman run` above, or

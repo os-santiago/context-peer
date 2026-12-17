@@ -57,8 +57,10 @@ are short on purpose. Messages are signals; the work itself lives in the forge
 `release`.
 
 **Hand over.** Write a handoff with every required section, then send
-`handoff-ready` with the handoff key in `refs`. The receiver reads it with
-`handoff_latest`, sends `ack`, and continues.
+`handoff-ready` with the handoff key in `refs`. The receiver reads exactly that
+handoff with `handoff_get` (CLI: `cpeer handoff get KEY`), not with
+`handoff_latest`, which may return a newer handoff of the same project. It then
+sends `ack` and continues.
 
 **Unblock.** `blocked` (naming the needed action) → the other agent sends
 `answer` or `note` → `release` or continue.
