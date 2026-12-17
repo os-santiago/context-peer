@@ -12,7 +12,6 @@ from typing import Any
 
 from . import __version__, handoff
 from .client import (
-    DEFAULT_MAX_PER_SENDER,
     HUMAN,
     MAX_WAIT_SECONDS,
     PRESENCE_STATUSES,
@@ -82,7 +81,11 @@ def _warn(peer: Peer) -> None:
 async def _with_peer(cfg: Config, fn: Callable[[Peer], Awaitable[int]]) -> int:
     async with Peer(cfg) as peer:
         _warn(peer)
-        return await fn(peer)
+        try:
+            return await fn(peer)
+        finally:
+            if summary := peer.rejected_summary():
+                print(f"warning: {summary}", file=sys.stderr)
 
 
 # -- commands -------------------------------------------------------------------------
@@ -97,6 +100,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "project": args.project,
         "max_thread_messages": args.max_thread_messages,
         "tls_ca": args.tls_ca,
+        "trusted_keys": args.trusted_keys,
     }
     cfg = load(path, overrides)
     if any(v is not None for v in overrides.values()) or not path.exists():
@@ -129,7 +133,7 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
 
     async def run(peer: Peer) -> int:
         if args.admin_cmd == "provision":
-            for name, state in (await peer.provision(args.agents, args.max_per_sender)).items():
+            for name, state in (await peer.provision(args.agents)).items():
                 print(f"ok {name}: {state}")
         else:
             print(f"ok inbox-{args.agent}: {await peer.reset_inbox(args.agent)}")
@@ -236,6 +240,22 @@ def cmd_handoff(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_decision(args: argparse.Namespace, cfg: Config) -> int:
+    if args.decision_cmd == "list":
+
+        async def show(peer: Peer) -> int:
+            entries = await peer.decision_list(args.project)
+            if args.json:
+                print(to_json({"notice": UNTRUSTED_NOTICE, "decisions": neutralize_obj(entries)}))
+                return 0
+            if not entries:
+                print("no verified decisions")
+            for e in entries:
+                print(f"{e['key']}  ({e['author']}, {e['ts']})")
+                for line in neutralize(e["text"]).split("\n"):
+                    print("  | " + line)
+            return 0
+
+        return asyncio.run(_with_peer(cfg, show))
     text = _read_text(args.file, args.text, "decision text")
 
     async def run(peer: Peer) -> int:
@@ -291,8 +311,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--agent", help="this agent's id, e.g. claude or codex")
     s.add_argument("--credentials", help="path to the credentials file (never its content)")
     s.add_argument("--project", help="default project")
-    s.add_argument("--max-thread-messages", type=int, help="turn limit per thread (default 40)")
+    s.add_argument(
+        "--max-thread-messages", type=int, help="turn limit: your own messages per thread (default 40)"
+    )
     s.add_argument("--tls-ca", help="CA bundle to verify the hub's TLS certificate")
+    s.add_argument("--trusted-keys", help="pinned public keys file from the operator (trusted_keys.toml)")
     s.add_argument("--no-connect", action="store_true", help="only write the config")
 
     sub.add_parser("config", help="show the effective configuration (credentials are never shown)")
@@ -353,6 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("slug", help="short lowercase slug, e.g. use-nats")
     g.add_argument("--file")
     g.add_argument("--text")
+    g = dsub.add_parser("list", help="list verified decisions, oldest first")
+    g.add_argument("project")
+    g.add_argument("--json", action="store_true")
 
     s = sub.add_parser("presence", help="publish or list agent presence (expires after 15 minutes)")
     psub = s.add_subparsers(dest="presence_cmd", required=True)
@@ -367,13 +393,6 @@ def build_parser() -> argparse.ArgumentParser:
     asub = s.add_subparsers(dest="admin_cmd", required=True)
     g = asub.add_parser("provision", help="create the stream, buckets and inbox consumers (idempotent)")
     g.add_argument("agents", nargs="*", metavar="AGENT", help="agents that need an inbox")
-    g.add_argument(
-        "--max-per-sender",
-        type=int,
-        default=DEFAULT_MAX_PER_SENDER,
-        help=f"hub turn limit: messages per sender per thread (default {DEFAULT_MAX_PER_SENDER}; "
-        "only applied when the stream is created)",
-    )
     g = asub.add_parser("reset-inbox", help="recreate an agent's inbox consumer after the last ack")
     g.add_argument("agent")
 

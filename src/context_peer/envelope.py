@@ -31,6 +31,7 @@ MESSAGE_TYPES = (
 AGENT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SIG_RE = re.compile(r"[A-Za-z0-9+/]{86}==")
 TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
 SUBJECT_PREFIX = "cpeer.msg"
 
@@ -74,6 +75,8 @@ def _strict(env: dict[str, Any]) -> None:
         checks.append(("to", AGENT_RE, env["to"]))
     if env["reply_to"] is not None:
         checks.append(("reply_to", UUID_RE, env["reply_to"]))
+    if "sig" in env:
+        checks.append(("sig", SIG_RE, env["sig"]))
     for name, regex, value in checks:
         if not regex.fullmatch(value):
             raise ValidationError(f"invalid message envelope: {name}: {value!r} is not valid")

@@ -87,6 +87,11 @@
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         }
       ]
+    },
+    "sig": {
+      "type": "string",
+      "description": "Ed25519 signature (base64) over the canonical message payload; see signing.py. Required by readers.",
+      "pattern": "^[A-Za-z0-9+/]{86}==$"
     }
   },
   "$defs": {

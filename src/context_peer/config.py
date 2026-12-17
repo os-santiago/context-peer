@@ -29,7 +29,10 @@ ENV_VARS = {
     "tls_ca": "CPEER_TLS_CA",
     "tls_cert": "CPEER_TLS_CERT",
     "tls_key": "CPEER_TLS_KEY",
+    "trusted_keys": "CPEER_TRUSTED_KEYS",
+    "max_message_age_days": "CPEER_MAX_MESSAGE_AGE_DAYS",
 }
+DEFAULT_MAX_MESSAGE_AGE_DAYS = 30
 
 
 def default_config_path() -> Path:
@@ -49,6 +52,8 @@ class Config:
     tls_ca: str | None = None
     tls_cert: str | None = None
     tls_key: str | None = None
+    trusted_keys: str | None = None
+    max_message_age_days: int = DEFAULT_MAX_MESSAGE_AGE_DAYS
     source: str = field(default="defaults", compare=False)
 
     def require_agent(self) -> str:
@@ -61,6 +66,10 @@ class Config:
         if not value:
             raise ConfigError("no project given and no default project configured (CPEER_PROJECT)")
         return check_token(value, "project")
+
+    def trusted_keys_path(self) -> str:
+        """Pinned public keys. Defaults to trusted_keys.toml next to the config file."""
+        return self.trusted_keys or str(default_config_path().parent / "trusted_keys.toml")
 
     def public_dict(self) -> dict[str, Any]:
         """Settings safe to display: the credentials path is shown, its content never is."""
@@ -85,13 +94,14 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
     if unknown:
         raise ConfigError(f"{origin}: unknown setting(s): {', '.join(sorted(unknown))}")
     out = dict(data)
-    if "max_thread_messages" in out:
-        try:
-            out["max_thread_messages"] = int(out["max_thread_messages"])
-        except (TypeError, ValueError):
-            raise ConfigError(f"{origin}: max_thread_messages must be an integer") from None
-        if out["max_thread_messages"] < 1:
-            raise ConfigError(f"{origin}: max_thread_messages must be >= 1")
+    for name in ("max_thread_messages", "max_message_age_days"):
+        if name in out:
+            try:
+                out[name] = int(out[name])
+            except (TypeError, ValueError):
+                raise ConfigError(f"{origin}: {name} must be an integer") from None
+            if out[name] < 1:
+                raise ConfigError(f"{origin}: {name} must be >= 1")
     if "server" in out:
         server = str(out["server"])
         netloc = urlsplit(server).netloc if "://" in server else server
@@ -99,7 +109,7 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
             raise ConfigError(
                 f"{origin}: the server URL must not embed credentials; use a credentials file instead"
             )
-    for key in ("credentials", "tls_ca", "tls_cert", "tls_key"):
+    for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
         if out.get(key):
             out[key] = str(Path(str(out[key])).expanduser())
     return out
@@ -148,6 +158,7 @@ class Credentials:
     user: str | None = field(default=None, repr=False)
     password: str | None = field(default=None, repr=False)
     path: str | None = None
+    signing_key: str | None = field(default=None, repr=False)
 
 
 def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
@@ -158,7 +169,9 @@ def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
     Supported formats:
       * ``*.creds`` - a NATS decentralized-auth credentials file (JWT + NKey seed).
       * ``*.nk``    - an NKey seed file (needs the ``nkeys`` extra).
-      * anything else - TOML with ``user`` and ``password``.
+      * anything else - TOML with ``user`` and ``password`` (hub login) and ``signing_key`` (base64
+        Ed25519 seed used to sign messages and documents). A file with only ``signing_key`` is valid
+        for a hub without authentication (development).
     """
     warnings: list[str] = []
     if not path:
@@ -180,7 +193,15 @@ def load_credentials(path: str | None) -> tuple[Credentials, list[str]]:
             data = tomllib.load(fh)
     except tomllib.TOMLDecodeError:
         raise ConfigError(f"credentials file {p} is not valid TOML (expected user and password)") from None
-    user, password = data.get("user"), data.get("password")
+    user, password, signing_key = data.get("user"), data.get("password"), data.get("signing_key")
+    if signing_key is not None and (not isinstance(signing_key, str) or not signing_key):
+        raise ConfigError(f"credentials file {p}: 'signing_key' must be a non-empty string")
+    if user is None and password is None:
+        if signing_key is None:
+            raise ConfigError(f"credentials file {p} must define 'user' and 'password' and/or 'signing_key'")
+        return Credentials("none", path=str(p), signing_key=signing_key), warnings
     if not isinstance(user, str) or not isinstance(password, str) or not user or not password:
         raise ConfigError(f"credentials file {p} must define non-empty 'user' and 'password'")
-    return Credentials("userpass", user=user, password=password, path=str(p)), warnings
+    return Credentials(
+        "userpass", user=user, password=password, path=str(p), signing_key=signing_key
+    ), warnings
