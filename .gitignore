@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+# Local credentials and TLS material must never be committed.
+*.creds
+*.nk
+deploy/secrets/
+deploy/human/
+deploy/trusted_keys.toml
+deploy/tls/*.pem
+deploy/tls/*.key
+deploy/auth.conf

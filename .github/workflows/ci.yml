@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.6,<1"
+      - run: ruff check .
+      - run: ruff format --check .
+
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e '.[dev]'
+      - run: pytest -v
+
+  integration:
+    runs-on: ubuntu-latest
+    # GitHub service containers cannot pass server arguments, and JetStream needs `-js`,
+    # so the NATS container is started explicitly and removed at the end of the job.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Start NATS JetStream
+        run: |
+          docker run -d --rm --name cpeer-test-nats -p 127.0.0.1:14222:4222 docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -js
+          for i in $(seq 1 30); do
+            docker logs cpeer-test-nats 2>&1 | grep -q "Server is ready" && break
+            sleep 1
+          done
+          docker logs cpeer-test-nats 2>&1 | tail -n 3
+      - name: Start an authenticated hub with the generated permissions
+        run: |
+          cp -r deploy "$RUNNER_TEMP/cpeer-auth"
+          "$RUNNER_TEMP/cpeer-auth/gen-auth.sh" claude codex
+          docker run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
+            -v "$RUNNER_TEMP/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro" \
+            -v "$RUNNER_TEMP/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro" \
+            docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats.conf
+          for i in $(seq 1 30); do
+            docker logs cpeer-test-auth 2>&1 | grep -q "Server is ready" && break
+            sleep 1
+          done
+          docker logs cpeer-test-auth 2>&1 | tail -n 3
+      - run: pip install -e '.[dev]'
+      - name: Integration and MCP tests
+        env:
+          CPEER_TEST_NATS_URL: nats://127.0.0.1:14222
+          CPEER_TEST_AUTH_NATS_URL: nats://127.0.0.1:14223
+          CPEER_TEST_AUTH_DIR: ${{ runner.temp }}/cpeer-auth
+        run: pytest -v
+      - name: Stop NATS and remove generated credentials
+        if: always()
+        run: |
+          docker rm -f cpeer-test-nats cpeer-test-auth || true
+          rm -rf "$RUNNER_TEMP/cpeer-auth"
