@@ -17,6 +17,10 @@ server, backed by NATS JetStream. The hub deployment lives in `deploy/`.
   Every new read path must verify signatures, and every new written value must
   be signed (`src/context_peer/signing.py`). Hub permissions cannot bind
   identity (JetStream API responses can be reflected onto any subject).
+- Every reader treats each stored item as hostile: decode strictly
+  (`envelope.loads_strict`) and run per-item checks through `Peer._guard`, so
+  any failure is a counted rejection, never an exception that stops the
+  reader. Add a poison test for every new read path.
 - The envelope schema (`src/context_peer/schemas/envelope.schema.json`) is a
   public contract. A change to it needs a version note in the PR, and must keep
   `envelope.MESSAGE_TYPES` in sync.

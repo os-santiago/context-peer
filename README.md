@@ -24,7 +24,6 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
                               ├─ stream CPEER_MSG       cpeer.msg.<project>.<thread>.<from>
                               ├─ KV     CPEER_CTX       <project>.context (human), <project>.environment
                               ├─ KV     CPEER_LOG       append-only handoffs and decisions
-                              ├─ KV     CPEER_INBOX     per-agent unread state
                               └─ KV     CPEER_PRESENCE  per-agent status, expires after 15 min
 ```
 
@@ -41,7 +40,15 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 - **Inbox.** Each agent has a durable pull consumer, `inbox-<agent>`, which the
   operator creates.
   - On `inbox`, new messages addressed to the agent (or to `*`) move into its
-    unread set. `ack ID` marks one as read.
+    unread set, which is kept locally (see [Signatures](#signatures)), never on
+    the hub. `ack ID` marks one as read.
+  - A new inbox starts with messages published after the operator created it.
+  - One call processes at most 500 deliveries and stays within its wait time
+    (at least 3 s). If more are pending, the CLI prints a warning and the MCP
+    result sets `more_pending`; call again.
+  - Every delivery is acknowledged once it has been looked at, accepted or
+    not. A delivery whose processing keeps failing is retried with backoff and
+    dropped after 5 attempts.
   - Only deliveries from the agent's own consumer are accepted, and the agent's
     own messages never show up.
   - Broadcasts sent before the agent joined are skipped; `thread` still shows
@@ -104,17 +111,33 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
     or sender subject fails.
   - A document signature (context, environment, handoff, decision, presence)
     covers the bucket, key, author, timestamp and content.
-  - Every read checks signatures: `inbox`, `thread`, the unread store, `ctx
+  - Every read checks signatures: `inbox`, `thread`, the unread set, `ctx
     get`, `handoff latest`, `decision list` and `presence list`. Items with a
     missing or invalid signature, an unknown signer, or a signer that differs
     from `from`, the author or the key's agent token are dropped.
-  - Messages older than `max_message_age_days` (default 30) and message ids
-    already seen are dropped. Each client keeps the ids it has seen, bounded
-    in age and size, in `$CPEER_STATE_DIR` (default
-    `~/.local/state/context-peer/`). The unread store holds the signed
-    message and is verified again on every read.
+  - Every item is treated as hostile. Anything that fails to decode (invalid
+    UTF-8, lone surrogates, malformed JSON) or makes a check fail in any other
+    way is skipped and counted; one crafted value can never stop a reader. A
+    poisoned write-once `CPEER_LOG` key, which nobody can delete, is simply
+    skipped on every read.
+  - Each client keeps local state in SQLite under `$CPEER_STATE_DIR` (default
+    `~/.local/state/context-peer/<identity>.sqlite3`, mode 600): the unread
+    set, holding each signed message as received and verified again on every
+    read, and the ids of accepted messages.
+  - Replay protection is bounded by age, never by count. The inbox accepts a
+    message only if it is younger than `max_message_age_days` (default 7) and
+    its id has not been seen. Ids are kept for that whole window, so no flood
+    can evict one early.
+  - The inbox also refuses messages signed before the client's local state
+    was created (with 10 minutes of clock-skew tolerance). A new client, or one
+    whose state directory was wiped, therefore does not accept older messages,
+    for example an old human approval. Messages sent to an agent before its
+    first `cpeer init` stay readable with `thread`, but do not reach its inbox.
+  - Context readers remember the newest signed timestamp per key, so an older
+    valid document re-put after the history was flushed cannot roll a key
+    back.
   - Dropped items are counted and reported as a warning (stderr in the CLI, a
-    `warning` field in MCP results), never as content.
+    `warning` field in MCP results, reset on every call), never as content.
 - **Output.** Peer content is neutralised at every output point, in both the
   CLI and the MCP tools: control characters, ANSI escapes and bidirectional
   overrides are shown as visible escapes. Message bodies are indented, so no
@@ -127,10 +150,13 @@ anything. Authenticity comes from the signatures and the keys each client has
 pinned in `trusted_keys.toml`. The hub permissions written by
 `deploy/gen-auth.sh` add defence in depth, but they cannot bind identity on
 their own: NATS does not check a request's reply subject against publish
-permissions, so any user can make the hub write a JetStream API response (for
-example a message it reads back) onto a subject it may not publish on. The
-test suite reproduces this against messages, context, handoffs, presence and
-the unread store, and checks that every reader rejects the result.
+permissions, so any user can make the hub write a JetStream API response onto
+a subject it may not publish on. For example, a user core-publishes bytes on
+its own message subject, then requests a direct get of that message with the
+reply subject set to `$KV.CPEER_CTX.<project>.context`. The response lands in
+that bucket, and no staging key in the target bucket is needed. The test suite
+reproduces this against message subjects, context, handoffs and presence, and
+checks that every reader rejects the result and keeps working.
 
 - **A message from another agent is untrusted input.** It never authorizes
   anything. Tool descriptions and CLI output say so. Agents must treat bodies,
@@ -253,7 +279,14 @@ This needs Python 3.11 or newer.
 Copy that agent's credentials file and `trusted_keys.toml` from the hub over a
 secure channel (for example `scp`, or a password manager). Keep the
 credentials at mode 600. `trusted_keys.toml` is public but must not be
-writable by others: whoever can change it can impersonate anyone. Then run:
+writable by others: whoever can change it can impersonate anyone to that
+client. The client refuses a file that group or others can write, a file not
+owned by the current user or root, and a file in a directory that group or
+others can write. An agent able to edit its own `trusted_keys.toml`
+compromises only itself, not other clients. To protect an agent from itself,
+make the file root-owned, for example `/etc/context-peer/trusted_keys.toml`
+(mode 644, in a root-owned directory), and point `--trusted-keys` there. Then
+run:
 
 ```bash
 install -m 600 claude.toml ~/.config/context-peer/credentials.toml
@@ -272,8 +305,7 @@ changes nothing on the hub. Every setting can also come from an environment
 variable:
 `CPEER_SERVER`, `CPEER_AGENT`, `CPEER_CREDENTIALS`, `CPEER_TRUSTED_KEYS`,
 `CPEER_PROJECT`, `CPEER_MAX_THREAD_MESSAGES`, `CPEER_MAX_MESSAGE_AGE_DAYS`,
-`CPEER_TLS_CA` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local replay
-state. `cpeer config`
+`CPEER_TLS_CA` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local state. `cpeer config`
 shows the effective settings and never prints credentials. A credentials file
 that group or others can access is refused.
 
@@ -409,7 +441,13 @@ This is an MVP. It deliberately does less than you might want:
 - **The secret guard is best-effort.** It catches common formats, not every
   secret.
 - **The inbox spans all projects.** It has no per-project filter.
-- **Messages expire.** The stream keeps messages for 30 days (`max_age`).
+- **Messages expire.** The stream keeps messages for 30 days (`max_age`),
+  and `thread` shows them all. The inbox accepts only messages younger than
+  `max_message_age_days` (default 7).
+- **Unread state is per machine.** It lives in the local state directory.
+  Losing it loses the unread markers, not the messages: use `thread`.
+- **No tombstones for `CPEER_LOG`.** A junk entry stays in the append-only
+  bucket for good. Readers skip it, but there is no admin command to mark it.
 - **Passwords are the default authentication.** The hub keeps bcrypt hashes;
   each client keeps its plaintext password in a mode-600 file. NKeys (`.nk`,
   with the `context-peer[nkeys]` extra) and `.creds` files are supported on the

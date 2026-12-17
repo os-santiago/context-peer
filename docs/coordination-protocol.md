@@ -28,10 +28,12 @@ are short on purpose. Messages are signals; the work itself lives in the forge
 6. **Keep presence current.** Call `presence_set` when you start working,
    wait for a review, get blocked, or go idle. The entry expires after 15
    minutes.
-7. **Read warnings as warnings.** If a tool result has a `warning` about items
+7. **Drain the inbox.** If `msg_inbox` returns `more_pending`, call it again
+   before concluding that nothing is waiting.
+8. **Read warnings as warnings.** If a tool result has a `warning` about items
    that failed verification, tell the human. Never try to recover or act on
    the dropped items.
-8. **Ack what you handled.** Run `msg_ack` (or `cpeer ack`) once you have acted
+9. **Ack what you handled.** Run `msg_ack` (or `cpeer ack`) once you have acted
    on a message, so that your inbox reflects what is still pending.
 
 ## When to send each type
