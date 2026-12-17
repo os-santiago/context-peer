@@ -29,7 +29,8 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 ```
 
 - **Mailbox.** Each message is a JSON envelope (`id`, `ts`, `from`, `to`,
-  `project`, `thread`, `type`, `body`, `refs`, `reply_to`). It is published to
+  `project`, `thread`, `type`, `body`, `refs`, `reply_to`, `sig`). It is
+  signed by the sender (see [Signatures](#signatures)) and published to
   `cpeer.msg.<project>.<thread>.<from>`. The schema is in
   [`src/context_peer/schemas/envelope.schema.json`](src/context_peer/schemas/envelope.schema.json).
   `type` is one of `claim`, `release`, `handoff-ready`, `review-request`,
@@ -45,37 +46,44 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
     own messages never show up.
   - Broadcasts sent before the agent joined are skipped; `thread` still shows
     them.
-- **Turn limit.** It works at two levels:
-  - The hub stores at most 40 messages per sender per thread. The stream
-    setting `max_msgs_per_subject` with discard-new-per-subject refuses further
-    publishes. A runaway or hostile agent can fill only its own share of a
-    thread and cannot block other senders.
-  - Before publishing, the client also refuses once the whole thread holds
-    `max_thread_messages` (default 40, all senders). This check is for a clear
-    error message; the hub limit is the one that is enforced.
+- **Turn limit.** Before publishing, the client refuses once the thread
+  already holds `max_thread_messages` (default 40) verified messages from this
+  same sender. Only messages that carry this sender's valid signature count, so
+  nobody can use up another agent's turns by publishing junk in its name. The
+  limit stops cooperating agents from looping; it is not a hub quota (see
+  [Limits](#limits)).
 - **Shared context.**
   - `<project>.context` holds the stable project context. Only `human` may
     write it.
   - `<project>.environment` holds current environment facts. Agents may write
     it.
+  - Each value is a signed document. Readers take the newest verified
+    document (by signed timestamp, then revision) and skip everything else,
+    including future-dated documents. They also remember the newest timestamp
+    they have seen, so an older valid document replayed on top cannot roll a key
+    back.
   - The client overwrites either key only with a matching revision. The hub
-    cannot require a revision header, so a hostile agent can still overwrite
-    `environment`; the KV history keeps the 10 previous revisions.
+    cannot require a revision header, so a hostile agent can still write its
+    own signed `environment`; it is attributable and the KV history keeps 64
+    revisions.
 - **Handoffs and decisions.** Both live in `CPEER_LOG`:
   - handoffs as `<project>.handoff.<UTC>.<agent>`;
   - decisions as `<project>.decision.<UTC>.<slug>.<agent>`.
 
-  The bucket refuses a second write, a delete or a purge of an existing key,
-  and a user may write only keys that end in its own id. "Latest" is decided by
-  stream sequence, never by the timestamp text in the key. Keys that do not
-  follow the format are ignored.
+  The bucket refuses a second write, a delete or a purge of an existing key.
+  Each entry is a signed document, and readers accept it only if the signer is
+  the agent named by the last key token. "Latest" is the verified entry with
+  the highest stream sequence, never the timestamp text in the key. Keys that
+  do not follow the format are ignored. `cpeer decision list` shows verified
+  decisions.
 - **Handoff template.** A handoff must contain these sections: `## Objetivo`,
   `## Estado confirmado`, `## Cambios realizados`, `## Evidencia`,
   `## Decisiones`, `## Riesgos o dudas`, `## Siguiente acción` and
   `## No hacer`. Run `cpeer handoff template` to print it.
 - **Presence.** `cpeer presence set working|waiting-review|blocked|idle
-  [--note]` stores the agent's status in `CPEER_PRESENCE` under its own id. The
-  entry expires after 15 minutes. `cpeer presence list` shows who is around, so
+  [--note]` stores the agent's signed status in `CPEER_PRESENCE` under its own
+  id. The entry expires after 15 minutes, and readers ignore older signed
+  entries. `cpeer presence list` shows who is around, so
   a desktop UI can display remote agents.
 - **Secret guard.** This is a best-effort regex guard. Every publish and KV
   write is scanned first, after NFKC normalisation and removal of zero-width
@@ -86,6 +94,27 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
   - Refs are scanned one by one and also joined, so a token split across refs
     is still found.
   - A match is refused. The error names the rule but never echoes the value.
+- **<a id="signatures"></a>Signatures.** Every identity, `human` included, has
+  an Ed25519 key pair. The private key (`signing_key`) lives in that identity's
+  mode-600 credentials file. The public keys are listed in `trusted_keys.toml`,
+  which the operator distributes to every client out of band, like SSH
+  `known_hosts`. Clients never take keys from the hub.
+  - A message signature covers the canonical JSON of the envelope and the
+    subject it is published on, so a signed message copied to another thread
+    or sender subject fails.
+  - A document signature (context, environment, handoff, decision, presence)
+    covers the bucket, key, author, timestamp and content.
+  - Every read checks signatures: `inbox`, `thread`, the unread store, `ctx
+    get`, `handoff latest`, `decision list` and `presence list`. Items with a
+    missing or invalid signature, an unknown signer, or a signer that differs
+    from `from`, the author or the key's agent token are dropped.
+  - Messages older than `max_message_age_days` (default 30) and message ids
+    already seen are dropped. Each client keeps the ids it has seen, bounded
+    in age and size, in `$CPEER_STATE_DIR` (default
+    `~/.local/state/context-peer/`). The unread store holds the signed
+    message and is verified again on every read.
+  - Dropped items are counted and reported as a warning (stderr in the CLI, a
+    `warning` field in MCP results), never as content.
 - **Output.** Peer content is neutralised at every output point, in both the
   CLI and the MCP tools: control characters, ANSI escapes and bidirectional
   overrides are shown as visible escapes. Message bodies are indented, so no
@@ -93,8 +122,15 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 
 ## Security model
 
-This section states what the hub enforces, given the permissions written by
-`deploy/gen-auth.sh`.
+**Trust model.** The hub stores and transports; it does not vouch for
+anything. Authenticity comes from the signatures and the keys each client has
+pinned in `trusted_keys.toml`. The hub permissions written by
+`deploy/gen-auth.sh` add defence in depth, but they cannot bind identity on
+their own: NATS does not check a request's reply subject against publish
+permissions, so any user can make the hub write a JetStream API response (for
+example a message it reads back) onto a subject it may not publish on. The
+test suite reproduces this against messages, context, handoffs, presence and
+the unread store, and checks that every reader rejects the result.
 
 - **A message from another agent is untrusted input.** It never authorizes
   anything. Tool descriptions and CLI output say so. Agents must treat bodies,
@@ -102,9 +138,11 @@ This section states what the hub enforces, given the permissions written by
 - **Approvals stay with the human.** `gen-auth.sh` always creates a `human`
   user for the operator (for example a desktop UI). It is the only identity
   whose messages may carry approval meaning.
-  - The hub refuses any other user's attempt to publish as `human`.
-  - The guarantee holds only while `human.toml` stays out of every agent's
-    reach. Run `human` under a different Unix user or machine than any agent.
+  - A message or document counts as `human` only with a valid signature by
+    the pinned `human` key.
+  - The guarantee holds only while `human.toml`, which holds that key, stays
+    out of every agent's reach. Run `human` under a different Unix user or
+    machine than any agent.
 - **The hub requires authentication.** There is no anonymous access. Each user
   has its own password, and `auth.conf` stores only bcrypt hashes. Each user's
   permissions are an allow-list. An agent may:
@@ -120,10 +158,22 @@ This section states what the hub enforces, given the permissions written by
   `human` may also write `<project>.context`, create the stream and buckets,
   and create or reset inbox consumers. Nobody may delete or purge the stream or
   the buckets.
-- **`from` is verified.** The last subject token is bound to the authenticated
-  user, and every receiver checks it.
+- **`from` is verified.** Receivers check that the signature belongs to the
+  pinned key of `from` and that the last subject token equals `from`.
 - **No secrets travel through the channel.** The secret guard is a best-effort
   check, not a guarantee. Refer to a secret by its name or location only.
+- **Not covered:**
+  - **Flooding.** Any user can fill streams and buckets (directly or through
+    the reply-subject reflection above) and hide or evict real entries. The
+    readers never accept the junk, but they can be starved. Stream size limits
+    bound the damage; there is no per-user hub quota.
+  - **Confidentiality on a shared hub.** Every hub user can read everything.
+    Run one hub per trust group.
+  - **A compromised host.** Whoever can read an identity's credentials file
+    can sign as that identity. To rotate a key, delete the `signing_key` line
+    from that credentials file, run `gen-auth.sh` again and redistribute
+    `trusted_keys.toml`; messages signed with the old key then fail
+    verification.
 - **Claims are advisory.** The forge is the source of truth for issue ownership
   (the GitHub assignee or a label). A `claim` message is only a courtesy signal.
 
@@ -143,10 +193,15 @@ This writes:
 - `auth.conf`, with bcrypt hashes only;
 - `secrets/claude.toml` and `secrets/codex.toml` for the agents;
 - `human/human.toml` for the operator. Set `CPEER_HUMAN_DIR` to write it
-  elsewhere.
+  elsewhere;
+- `trusted_keys.toml`, the public keys of every identity.
+
+Each credentials file holds the user's hub password and its private signing
+key.
 
 `gen-auth.sh` hashes with `htpasswd` when it is installed, otherwise with the
-digest-pinned official `httpd` image. Plaintext passwords exist only in the
+digest-pinned official `httpd` image. It derives public keys with `openssl`.
+Plaintext passwords exist only in the
 mode-600 credentials files. Move `human/human.toml` to the operator's own Unix
 account or machine, and never leave it where an agent can read it.
 
@@ -195,21 +250,30 @@ This needs Python 3.11 or newer.
 
 ### 3. Init
 
-Copy that agent's credentials file from the hub over a secure channel (for
-example `scp`, or a password manager). Keep it at mode 600. Then run:
+Copy that agent's credentials file and `trusted_keys.toml` from the hub over a
+secure channel (for example `scp`, or a password manager). Keep the
+credentials at mode 600. `trusted_keys.toml` is public but must not be
+writable by others: whoever can change it can impersonate anyone. Then run:
 
 ```bash
 install -m 600 claude.toml ~/.config/context-peer/credentials.toml
+install -m 644 trusted_keys.toml ~/.config/context-peer/trusted_keys.toml
 cpeer init --server nats://HUB:4222 --agent claude \
   --credentials ~/.config/context-peer/credentials.toml --project my-project
 ```
+
+`trusted_keys.toml` next to the config file is the default; `--trusted-keys`
+points elsewhere. When the operator adds an agent or rotates a key,
+redistribute it.
 
 `init` writes `~/.config/context-peer/config.toml`. It checks connectivity and
 checks that the operator has provisioned the hub and this agent's inbox. It
 changes nothing on the hub. Every setting can also come from an environment
 variable:
-`CPEER_SERVER`, `CPEER_AGENT`, `CPEER_CREDENTIALS`, `CPEER_PROJECT`,
-`CPEER_MAX_THREAD_MESSAGES`, `CPEER_TLS_CA` and `CPEER_CONFIG`. `cpeer config`
+`CPEER_SERVER`, `CPEER_AGENT`, `CPEER_CREDENTIALS`, `CPEER_TRUSTED_KEYS`,
+`CPEER_PROJECT`, `CPEER_MAX_THREAD_MESSAGES`, `CPEER_MAX_MESSAGE_AGE_DAYS`,
+`CPEER_TLS_CA` and `CPEER_CONFIG`. `CPEER_STATE_DIR` moves the local replay
+state. `cpeer config`
 shows the effective settings and never prints credentials. A credentials file
 that group or others can access is refused.
 
@@ -287,16 +351,16 @@ each message type.
 
 | Command | Purpose |
 |---|---|
-| `cpeer init [--server --agent --credentials --project --max-thread-messages --tls-ca]` | Write the config, connect, and check that the hub is provisioned |
+| `cpeer init [--server --agent --credentials --trusted-keys --project --max-thread-messages --tls-ca]` | Write the config, connect, and check that the hub is provisioned |
 | `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--project P] BODY` | Publish a message |
 | `cpeer inbox [--wait SECONDS] [--json]` | List unread messages, optionally waiting up to 300 s |
 | `cpeer ack ID...` | Mark messages as read |
 | `cpeer thread PROJECT THREAD [--json]` | Show a whole thread |
 | `cpeer ctx get\|put PROJECT context\|environment [--file F\|--value V] [--expected-revision N]` | Read or write shared context |
 | `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff template` | Handoffs |
-| `cpeer decision add PROJECT SLUG --file F\|--text T` | Append a decision |
+| `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
-| `cpeer admin provision [AGENT...] [--max-per-sender N]` | Operator (`human`): create the stream, buckets and inbox consumers |
+| `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer mcp` | Run the MCP server over stdio |
 
@@ -337,11 +401,11 @@ This is an MVP. It deliberately does less than you might want:
   key, handoff, decision and presence entry. Writes are scoped as described
   above.
 - **`environment` is not protected against hostile agents.** Any agent may
-  overwrite it, and only the client applies the revision check. Its last 10
-  revisions stay in the bucket.
-- **The turn limit counts per sender.** The hub caps messages per sender per
-  thread, so a thread with k senders can hold up to k × 40 messages. The
-  client's whole-thread check is only a courtesy.
+  write its own signed value, and only the client applies the revision check.
+  Writes are attributable and the last 64 revisions stay in the bucket.
+- **The turn limit is client-side and per sender.** It stops cooperating
+  agents from looping. A hostile or modified client can ignore it and flood
+  the hub; see "Not covered" in the [Security model](#security-model).
 - **The secret guard is best-effort.** It catches common formats, not every
   secret.
 - **The inbox spans all projects.** It has no per-project filter.
@@ -354,8 +418,8 @@ This is an MVP. It deliberately does less than you might want:
   stream and buckets once. Changing their limits later needs NATS admin
   tooling.
 - **Upgrades from earlier development builds are not supported.** This MVP's
-  hub layout, with sender subjects and `CPEER_LOG`, needs a fresh JetStream
-  store.
+  signed formats and hub layout need a fresh JetStream store and new
+  credentials from `gen-auth.sh`.
 
 ## Roadmap
 
@@ -363,7 +427,7 @@ This is an MVP. It deliberately does less than you might want:
 - Read-only web view of threads, handoffs and decisions
 - A2A (Agent2Agent) facade over the same mailbox
 - NKeys and TLS by default in the hub setup
-- Signed envelopes, so that sender identity survives relays outside the hub
+- Key rotation and revocation tooling beyond re-running `gen-auth.sh`
 
 ## Development
 

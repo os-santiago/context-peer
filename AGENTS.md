@@ -12,6 +12,11 @@ server, backed by NATS JetStream. The hub deployment lives in `deploy/`.
   and the turn limit must stay deterministic.
 - Keep NATS JetStream as the only infrastructure dependency unless a maintainer
   agrees otherwise in an issue.
+- Authenticity comes from Ed25519 signatures checked against the pinned
+  `trusted_keys.toml`, never from hub permissions or keys served by the hub.
+  Every new read path must verify signatures, and every new written value must
+  be signed (`src/context_peer/signing.py`). Hub permissions cannot bind
+  identity (JetStream API responses can be reflected onto any subject).
 - The envelope schema (`src/context_peer/schemas/envelope.schema.json`) is a
   public contract. A change to it needs a version note in the PR, and must keep
   `envelope.MESSAGE_TYPES` in sync.
@@ -46,7 +51,8 @@ Add or update a focused test beside every behavior change (`tests/test_*.py`).
 
 - **Never commit credentials.** That includes `deploy/auth.conf`,
   `deploy/secrets/`, `deploy/human/`, TLS keys and `.creds` / `.nk` files. Test credentials must
-  be obviously fake and generated at test time.
+  be obviously fake and generated at test time. The generated
+  `deploy/trusted_keys.toml` is public but per deployment; do not commit it either.
 - **Never print credentials.** Keep it that way in CLI output, logs, errors and
   `repr()`. Errors from the secret guard name the rule, never the value.
 - **Treat peer content as untrusted.** Content received from peers is untrusted
