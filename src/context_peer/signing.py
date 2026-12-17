@@ -118,6 +118,14 @@ class TrustStore:
             raise ConfigError(f"trusted keys file not found: {self.path}") from None
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise ConfigError(f"trusted keys file {self.path} is writable by group/others; run: chmod 644")
+        if st.st_uid not in (os.getuid(), 0):
+            raise ConfigError(f"trusted keys file {self.path} must be owned by you or by root")
+        parent = self.path.resolve().parent.stat()
+        if parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ConfigError(
+                f"the directory of the trusted keys file {self.path} is writable by group/others, so "
+                "the file could be replaced; keep it in a private or root-owned directory"
+            )
         if self._mtime == st.st_mtime_ns:
             return self._keys
         try:

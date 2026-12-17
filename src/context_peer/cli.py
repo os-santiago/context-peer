@@ -174,6 +174,8 @@ def cmd_inbox(args: argparse.Namespace, cfg: Config) -> int:
     async def run(peer: Peer) -> int:
         messages = await peer.inbox(wait=args.wait, limit=args.limit)
         _print_messages(messages, args.json, "no unread messages")
+        if peer.more_pending:
+            print("warning: more deliveries are pending; run 'cpeer inbox' again", file=sys.stderr)
         return 0
 
     return asyncio.run(_with_peer(cfg, run))

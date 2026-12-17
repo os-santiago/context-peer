@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 
 import nats.errors
 import pytest
@@ -11,6 +12,7 @@ from context_peer import envelope, handoff, signing
 from context_peer.errors import (
     ConflictError,
     CpeerError,
+    NotFoundError,
     SecretDetectedError,
     TurnLimitError,
     ValidationError,
@@ -38,7 +40,6 @@ async def test_provision_and_check_are_idempotent(make_peer):
         "CPEER_MSG",
         "CPEER_CTX",
         "CPEER_LOG",
-        "CPEER_INBOX",
         "CPEER_PRESENCE",
     }
     await close_all(claude)
@@ -521,29 +522,21 @@ async def test_old_messages_are_rejected(make_peer):
         await close_all(claude, codex)
 
 
-async def test_unread_store_entries_are_reverified(make_peer):
-    """A validly signed message planted directly in the unread store, never ingested by this
-    client, is refused, as is junk."""
+async def test_unread_store_is_local_and_reverified_without_deleting(make_peer):
+    """M2: unread state lives in the local database. An entry that stops verifying (here: tampered
+    on disk) is skipped and counted, but never deleted."""
     claude = await make_peer("claude")
     codex = await make_peer("codex", project=claude.cfg.project)
-    project = claude.cfg.project
     try:
-        env = envelope.build(
-            sender=claude.cfg.agent,
-            to=codex.cfg.agent,
-            project=project,
-            thread="t",
-            type="answer",
-            body="planted",
-        )
-        subj = envelope.subject(project, "t", claude.cfg.agent)
-        env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
-        kv = await claude.js.key_value("CPEER_INBOX")
-        await kv.put(f"{codex.cfg.agent}.{env['id']}", signing.canonical({"subject": subj, "envelope": env}))
-        await kv.put(f"{codex.cfg.agent}.00000000-0000-4000-8000-000000000000", b"junk")
+        sent = await claude.send(to=codex.cfg.agent, thread="t", type="answer", body="STOP")
+        assert [m["id"] for m in await codex.inbox()] == [sent["id"]]
+        db = codex.state.db
+        (data,) = db.execute("SELECT data FROM messages WHERE id = ?", (sent["id"],)).fetchone()
+        db.execute("UPDATE messages SET data = ? WHERE id = ?", (data.replace(b"STOP", b"GO!!"), sent["id"]))
         assert await codex.unread() == []
-        assert codex.rejected["not recorded by this client"] == 1
-        assert codex.rejected["malformed unread entry"] == 1
+        assert codex.rejected["bad or missing signature"] == 1
+        db.execute("UPDATE messages SET data = ? WHERE id = ?", (data, sent["id"]))
+        assert [m["body"] for m in await codex.unread()] == ["STOP"]
     finally:
         await close_all(claude, codex)
 
@@ -576,5 +569,188 @@ async def test_future_dated_environment_cannot_pin_the_key(make_peer):
         rev = await claude.ctx_put(project, "environment", "current", expected_revision=None)
         assert await codex.ctx_get(project, "environment") == ("current", rev)
         assert codex.rejected["future timestamp"] >= 1
+    finally:
+        await close_all(claude, codex)
+
+
+# -- H1: values that are valid JSON but not encodable text must never crash a reader ----------
+
+SURROGATE = "\ud800"
+
+
+def poison(obj) -> bytes:
+    """JSON with a lone surrogate escape: json.loads accepts it, UTF-8 encoding does not."""
+    data = json.dumps(obj).encode()  # ensure_ascii keeps it as the escape \\ud800
+    assert b"\\ud800" in data
+    return data
+
+
+async def test_surrogate_message_does_not_break_inbox_thread_or_send(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        env = envelope.build(
+            sender=claude.cfg.agent, to=codex.cfg.agent, project=project, thread="t", type="note", body="x"
+        )
+        env["body"] = SURROGATE
+        env["sig"] = "A" * 86 + "=="
+        await claude.js.publish(
+            envelope.subject(project, "t", claude.cfg.agent), poison(env), stream="CPEER_MSG"
+        )
+        assert await codex.inbox() == []
+        assert codex.rejected["invalid envelope"] == 1
+        info = await codex.js.consumer_info("CPEER_MSG", f"inbox-{codex.cfg.agent}")
+        assert info.num_ack_pending == 0 and info.num_pending == 0  # acked, not redelivered
+        assert await codex.thread(project, "t") == []
+        sent = await codex.send(to=claude.cfg.agent, thread="t", type="note", body="still works")
+        assert [m["id"] for m in await claude.thread(project, "t")] == [sent["id"]]
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_surrogate_documents_do_not_break_readers(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        doc = {"v": 1, "author": claude.cfg.agent, "ts": envelope.utc_now(), "content": SURROGATE, "sig": "x"}
+        # environment: a real value first, then the poison on top
+        rev = await claude.ctx_put(project, "environment", "ci: green")
+        await (await claude.js.key_value("CPEER_CTX")).put(f"{project}.environment", poison(doc))
+        assert await codex.ctx_get(project, "environment") == ("ci: green", rev)
+        assert codex.rejected.pop("malformed document") == 1
+        # write-once LOG key that nobody can delete
+        real = handoff.TEMPLATE.replace("## Objetivo\\n\\n-", "## Objetivo\\n\\n- real")
+        key = await codex.handoff_write(project, real)
+        log = await claude.js.key_value("CPEER_LOG")
+        await log.create(f"{project}.handoff.20991231T000000000Z.{claude.cfg.agent}", poison(doc))
+        assert await codex.handoff_latest(project) == (key, real)
+        assert codex.rejected.pop("malformed document") == 1
+        # presence (the bucket is shared with other test runs: only this entry is checked)
+        await codex.presence_set("idle")
+        presence = await claude.js.key_value("CPEER_PRESENCE")
+        await presence.put(f"p{claude.cfg.agent}", poison({**doc, "content": {"status": SURROGATE}}))
+        listed = {e["agent"] for e in await codex.presence_list()}
+        assert codex.cfg.agent in listed and f"p{claude.cfg.agent}" not in listed
+        assert codex.rejected["malformed document"] >= 1
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_crashing_check_is_counted_not_raised(make_peer, monkeypatch):
+    """Any unexpected failure inside a per-item check becomes a counted rejection."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        await claude.send(to=codex.cfg.agent, thread="t", type="note", body="boom")
+
+        def explode(*_a, **_k):
+            raise RuntimeError("unexpected")
+
+        monkeypatch.setattr(codex.trust, "verify", explode)
+        assert await codex.inbox() == []
+        assert await codex.thread(codex.cfg.project, "t") == []
+        assert codex.rejected["unprocessable item"] == 2
+    finally:
+        await close_all(claude, codex)
+
+
+# -- M3: the inbox call stays bounded under a flood ----------------------------------------
+
+
+async def test_inbox_is_bounded_under_a_flood(make_peer):
+    from context_peer import client as client_mod
+
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        subj = envelope.subject(project, "flood", claude.cfg.agent)
+        for i in range(client_mod.INBOX_MAX_PER_CALL + 300):
+            await claude.nc.publish(subj, f"junk {i}".encode())
+        await claude.nc.flush()
+        real = await claude.send(to=codex.cfg.agent, thread="t", type="note", body="after the flood")
+        start = asyncio.get_running_loop().time()
+        assert await codex.inbox(wait=0) == []
+        assert codex.more_pending
+        assert asyncio.get_running_loop().time() - start < client_mod.INBOX_DRAIN_MIN_SECONDS + 5
+        assert [m["id"] for m in await codex.inbox(wait=0)] == [real["id"]]
+        assert not codex.more_pending
+    finally:
+        await close_all(claude, codex)
+
+
+# -- M1: fresh local state ------------------------------------------------------------------
+
+
+async def test_fresh_state_refuses_messages_signed_before_it(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        env = envelope.build(
+            sender=claude.cfg.agent,
+            to=codex.cfg.agent,
+            project=project,
+            thread="t",
+            type="answer",
+            body="old",
+        )
+        env["ts"] = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        subj = envelope.subject(project, "t", claude.cfg.agent)
+        env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
+        await claude.js.publish(subj, envelope.encode(env), stream="CPEER_MSG")
+        assert await codex.inbox() == []  # inside max age, but before this client's state existed
+        assert codex.rejected["older than local state"] == 1
+        assert [m["id"] for m in await codex.thread(project, "t")] == [env["id"]]  # history still shows it
+    finally:
+        await close_all(claude, codex)
+
+
+# -- L1: context rollback and document binding -------------------------------------------
+
+
+async def test_context_rollback_after_history_eviction_is_refused(make_peer):
+    """An attacker who evicts the history and re-puts an older valid document cannot roll back a
+    reader that has seen the newer one."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        r1 = await claude.ctx_put(project, "environment", "v1")
+        kv = await claude.js.key_value("CPEER_CTX")
+        old = (await kv.get(f"{project}.environment")).value
+        assert await codex.ctx_get(project, "environment") == ("v1", r1)
+        r2 = await claude.ctx_put(project, "environment", "v2", expected_revision=r1)
+        assert await codex.ctx_get(project, "environment") == ("v2", r2)
+        for i in range(64):
+            await kv.put(f"{project}.environment", f"junk {i}".encode())
+        await kv.put(f"{project}.environment", old)
+        with pytest.raises(NotFoundError):
+            await codex.ctx_get(project, "environment")
+        assert codex.rejected["rolled back"] == 1
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_documents_are_bound_to_their_key_and_bucket(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    other = f"{project}-other"
+    try:
+        kv = await claude.js.key_value("CPEER_CTX")
+        await claude.ctx_put(project, "environment", "for this project")
+        moved = (await kv.get(f"{project}.environment")).value
+        await kv.put(f"{other}.environment", moved)  # same bucket, another key
+        with pytest.raises(NotFoundError):
+            await codex.ctx_get(other, "environment")
+        key = f"{project}.handoff.20261217T000000000Z.{claude.cfg.agent}"
+        log_doc = claude._sign_doc("CPEER_LOG", key, "signed for the log")
+        await kv.put(f"{other}.environment", log_doc)  # another bucket's document
+        with pytest.raises(NotFoundError):
+            await codex.ctx_get(other, "environment")
+        assert codex.rejected["bad or missing signature"] == 3  # the moved doc, twice, then the log doc
     finally:
         await close_all(claude, codex)

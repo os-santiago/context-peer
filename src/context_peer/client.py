@@ -12,8 +12,12 @@ Hub layout (created once by the operator with ``cpeer admin provision``):
 * KV ``CPEER_CTX``: ``<project>.context`` (human only) and ``<project>.environment``;
 * KV ``CPEER_LOG``: append-only ``<project>.handoff.<ts>.<agent>`` and
   ``<project>.decision.<ts>.<slug>.<agent>`` (one write per key, no delete, no purge);
-* KV ``CPEER_INBOX``: per-agent unread state; KV ``CPEER_PRESENCE``: per-agent status with a TTL;
+* KV ``CPEER_PRESENCE``: per-agent status with a TTL;
 * one pull consumer ``inbox-<agent>`` per agent.
+
+Unread state and replay protection are local (state.py), never on the hub. Every reader treats
+each item as hostile: any failure to decode or verify one item is counted and skipped, so a single
+crafted value can never take a reader down.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import contextlib
 import json
 import math
 import re
+import sqlite3
 import ssl
 import time
 from collections import Counter
@@ -42,7 +47,6 @@ STREAM = "CPEER_MSG"
 STREAM_SUBJECTS = ["cpeer.msg.>"]
 CTX_BUCKET = "CPEER_CTX"
 LOG_BUCKET = "CPEER_LOG"
-INBOX_BUCKET = "CPEER_INBOX"
 PRESENCE_BUCKET = "CPEER_PRESENCE"
 HUMAN = "human"
 PRESENCE_TTL_SECONDS = 15 * 60
@@ -54,6 +58,12 @@ MESSAGE_MAX_BYTES = 256 * 1024 * 1024
 MAX_CTX_VALUE_BYTES = 96 * 1024
 MAX_DOC_BYTES = 224 * 1024
 CLOCK_SKEW_SECONDS = 600
+FETCH_BATCH = 100
+INBOX_MAX_PER_CALL = 500  # deliveries processed per inbox call; the rest is reported as pending
+INBOX_DRAIN_MIN_SECONDS = 3.0
+INBOX_ACK_WAIT = 30
+INBOX_BACKOFF = [30, 60, 300, 900]  # redelivery delays for a message whose processing keeps failing
+INBOX_MAX_DELIVER = 5
 
 CTX_KEYS = ("context", "environment")
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -141,6 +151,7 @@ class Peer:
         self.signer: signing.Signer | None = None
         self.state: LocalState | None = None
         self.rejected: Counter[str] = Counter()
+        self.more_pending = False
 
     # -- connection ---------------------------------------------------------------
 
@@ -149,7 +160,9 @@ class Peer:
         if self.cfg.agent:
             if creds.signing_key:
                 self.signer = signing.Signer.from_seed(self.cfg.agent, creds.signing_key)
-            self.state = LocalState(self.cfg.agent, max_age_seconds=self.cfg.max_message_age_days * 86400)
+            retention = self.cfg.max_message_age_days * 86400 + 2 * CLOCK_SKEW_SECONDS
+            self.state = LocalState(self.cfg.agent, retention_seconds=retention)
+            self.state.prune()
         options: dict[str, Any] = {
             "servers": [self.cfg.server],
             "name": f"cpeer-{self.cfg.agent or 'anonymous'}",
@@ -188,6 +201,9 @@ class Peer:
     async def close(self) -> None:
         if self.nc is not None and not self.nc.is_closed:
             await self.nc.close()
+        if self.state is not None:
+            self.state.close()
+            self.state = None
 
     async def __aenter__(self) -> Peer:
         return await self.connect()
@@ -234,7 +250,6 @@ class Peer:
         for bucket, history, ttl, append_only, desc in (
             (CTX_BUCKET, 64, None, False, "context-peer project context and environment"),
             (LOG_BUCKET, 1, None, True, "context-peer append-only handoffs and decisions"),
-            (INBOX_BUCKET, 1, MESSAGE_MAX_AGE_SECONDS, False, "context-peer per-agent unread messages"),
             (PRESENCE_BUCKET, 1, PRESENCE_TTL_SECONDS, False, "context-peer agent presence"),
         ):
             try:
@@ -279,10 +294,16 @@ class Peer:
         config = api.ConsumerConfig(
             durable_name=name,
             description=f"inbox cursor for {agent}",
-            deliver_policy=api.DeliverPolicy.BY_START_SEQUENCE if start_seq else api.DeliverPolicy.ALL,
+            # A new inbox starts at new messages: older ones would be refused by the client's
+            # local floor anyway, and replaying the whole stream only costs time.
+            deliver_policy=api.DeliverPolicy.BY_START_SEQUENCE if start_seq else api.DeliverPolicy.NEW,
             opt_start_seq=start_seq,
             ack_policy=api.AckPolicy.EXPLICIT,
-            ack_wait=30,
+            ack_wait=INBOX_ACK_WAIT,
+            # A delivery whose processing keeps failing is retried with backoff and then dropped,
+            # so nothing is redelivered forever. Readers ack rejected items right away.
+            max_deliver=INBOX_MAX_DELIVER,
+            backoff=INBOX_BACKOFF,
             max_ack_pending=1000,
             filter_subject="cpeer.msg.>",
             metadata={"cpeer_joined": joined or datetime.now(UTC).isoformat()},
@@ -326,7 +347,7 @@ class Peer:
             result[STREAM] = f"ok ({info.state.messages} messages)"
         except js_errors.NotFoundError:
             raise _not_provisioned(f"stream {STREAM}") from None
-        for bucket in (CTX_BUCKET, LOG_BUCKET, INBOX_BUCKET, PRESENCE_BUCKET):
+        for bucket in (CTX_BUCKET, LOG_BUCKET, PRESENCE_BUCKET):
             await self._kv(bucket)
             result[bucket] = "ok"
         await self._load_inbox()
@@ -391,16 +412,47 @@ class Peer:
         limit = max_age if max_age is not None else self.cfg.max_message_age_days * 86400
         return -CLOCK_SKEW_SECONDS <= age <= limit
 
-    def _verify_msg(self, env: dict[str, Any], subject: str) -> bool:
+    def _guard(self, fn: Any, *args: Any) -> Any:
+        """Run one per-item check. Hostile input must never crash a reader: any failure becomes a
+        counted rejection. Local database errors are real faults and still propagate."""
+        try:
+            return fn(*args)
+        except sqlite3.Error:
+            raise
+        except Exception:  # noqa: BLE001
+            self._reject("unprocessable item")
+            return None
+
+    def _verify_msg(self, env: dict[str, Any], subject: str, *, fresh: bool = True) -> bool:
         """Signature by the pinned key of env['from'] over the envelope AND the subject it arrived on.
-        A signed message copied to another subject (another thread, another sender) fails here."""
+        A signed message copied to another subject (another thread, another sender) fails here.
+        With ``fresh`` (new deliveries) it must also be inside the acceptance window: not older than
+        max age and not older than this client's local state."""
         if not self.trust.verify(env["from"], signing.message_payload(subject, env), env.get("sig")):
             self._reject("bad or missing signature")
             return False
-        if not self._fresh(env["ts"]):
-            self._reject("too old")
-            return False
+        if fresh:
+            if not self._fresh(env["ts"]):
+                self._reject("too old")
+                return False
+            floor = self.state.floor() - CLOCK_SKEW_SECONDS if self.state is not None else 0.0
+            if _parse_ts(env["ts"]).timestamp() < floor:
+                self._reject("older than local state")
+                return False
         return True
+
+    def _check_msg(self, data: bytes | None, subject: str, *, fresh: bool) -> dict[str, Any] | None:
+        """Decode and verify one stored message; None (counted) if anything is wrong."""
+
+        def check() -> dict[str, Any] | None:
+            try:
+                env = envelope.decode(data or b"", subject)
+            except ValidationError:
+                self._reject("invalid envelope")
+                return None
+            return env if self._verify_msg(env, subject, fresh=fresh) else None
+
+        return self._guard(check)
 
     def _sign_doc(self, bucket: str, key: str, content: Any) -> bytes:
         signer = self._require_signer()
@@ -417,9 +469,14 @@ class Peer:
         self, bucket: str, key: str, raw: bytes | None, author: str | None
     ) -> dict[str, Any] | None:
         """Parse and verify a signed document. `author`, when given, must be the signer."""
+        return self._guard(self._open_doc_unsafe, bucket, key, raw, author)
+
+    def _open_doc_unsafe(
+        self, bucket: str, key: str, raw: bytes | None, author: str | None
+    ) -> dict[str, Any] | None:
         try:
-            doc = json.loads((raw or b"").decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            doc = envelope.loads_strict(raw or b"")
+        except ValidationError:
             self._reject("malformed document")
             return None
         if (
@@ -518,53 +575,45 @@ class Peer:
         return md.stream == STREAM and md.consumer == inbox_consumer_name(self.cfg.require_agent())
 
     async def _pull_once(self, sub: Any, timeout: float) -> tuple[int, int]:
-        """Fetch one batch, move verified messages for this agent into its unread set.
-        Returns (fetched, added)."""
-        me = self.cfg.require_agent()
+        """Fetch one batch and move verified messages for this agent into the local unread set.
+        Every delivery is acknowledged once looked at, accepted or not, so a poison message is never
+        redelivered. Returns (fetched, added)."""
         try:
-            msgs = await sub.fetch(batch=100, timeout=timeout)
+            msgs = await sub.fetch(batch=FETCH_BATCH, timeout=timeout)
         except nats.errors.TimeoutError:
             return 0, 0
         except nats.errors.Error as exc:
             raise CpeerError(f"inbox fetch failed: {type(exc).__name__}; retry") from None
-        unread = await self._kv(INBOX_BUCKET)
         added = 0
         for msg in msgs:
             if not self._from_my_inbox(msg):
                 self._reject("foreign delivery")
                 continue
+            if self._guard(self._ingest, msg.data, msg.subject):
+                added += 1
             try:
-                try:
-                    env = envelope.decode(msg.data, msg.subject)
-                except ValidationError:
-                    self._reject("invalid envelope")
-                    await msg.term()
-                    continue
-                if self._addressed_to_me(env) and self._verify_msg(env, msg.subject):
-                    if self._seen(env["id"]):
-                        self._reject("replayed id")
-                    else:
-                        record = signing.canonical({"subject": msg.subject, "envelope": env})
-                        await unread.put(f"{me}.{env['id']}", record)
-                        self._mark(env["id"], "unread")
-                        added += 1
                 await msg.ack_sync()
             except (TimeoutError, nats.errors.Error) as exc:
                 raise CpeerError(
-                    f"could not record or acknowledge an inbox message ({type(exc).__name__}); it will be "
+                    f"could not acknowledge an inbox message ({type(exc).__name__}); it will be "
                     "redelivered, retry 'inbox'"
                 ) from None
         return len(msgs), added
 
-    def _seen(self, msg_id: str) -> bool:
+    def _ingest(self, data: bytes | None, subject: str) -> bool:
+        try:
+            env = envelope.decode(data or b"", subject)
+        except ValidationError:
+            self._reject("invalid envelope")
+            return False
+        if not self._addressed_to_me(env) or not self._verify_msg(env, subject, fresh=True):
+            return False
         assert self.state is not None
-        with self.state.edit() as data:
-            return msg_id in data["ids"]
-
-    def _mark(self, msg_id: str, status: str) -> None:
-        assert self.state is not None
-        with self.state.edit() as data:
-            data["ids"][msg_id] = {"t": time.time(), "s": status}
+        ts = _parse_ts(env["ts"]).timestamp()
+        if not self.state.add_unread(env["id"], ts, subject, bytes(data or b"")):
+            self._reject("replayed id")
+            return False
+        return True
 
     def _addressed_to_me(self, env: dict[str, Any]) -> bool:
         """Direct messages always count. Broadcasts count only if sent after this inbox was created,
@@ -579,55 +628,34 @@ class Peer:
         return self._joined is None or _parse_ts(env["ts"]) >= self._joined
 
     async def unread(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Unread messages, re-verified on every read: the unread store lives on the hub and can be
-        written by others, so each entry must still carry a valid signature for its original subject
-        and must have been recorded by this client."""
-        me = self.cfg.require_agent()
-        kv = await self._kv(INBOX_BUCKET)
-        keys = await kv_keys(self.js, INBOX_BUCKET, f"{me}.>")
+        """Unread messages from the local store, verified again on every read. An entry that no
+        longer verifies (for example after a key rotation) is skipped and counted, never deleted."""
+        self.cfg.require_agent()
         assert self.state is not None
-        ids = self.state.snapshot()["ids"]
         out = []
-        for key in keys:
-            try:
-                entry = await kv.get(key)
-            except js_errors.NotFoundError:
-                continue
-            env = self._open_unread(key, entry.value, ids)
-            if env is None:
-                with contextlib.suppress(nats.errors.Error):
-                    await kv.delete(key)
+        for msg_id, subject, data in self.state.unread():
+            env = self._check_msg(data, subject, fresh=False)
+            if env is None or env["id"] != msg_id:
                 continue
             out.append(env)
-        out.sort(key=lambda e: e["ts"])
-        return out[:limit]
-
-    def _open_unread(self, key: str, raw: bytes | None, ids: dict[str, Any]) -> dict[str, Any] | None:
-        try:
-            record = json.loads((raw or b"").decode("utf-8"))
-            subject, env = record["subject"], record["envelope"]
-            env = envelope.decode(json.dumps(env).encode(), subject)
-        except (UnicodeDecodeError, ValueError, KeyError, TypeError, ValidationError):
-            self._reject("malformed unread entry")
-            return None
-        if key != f"{self.cfg.agent}.{env['id']}" or not self._addressed_to_me(env):
-            self._reject("misfiled unread entry")
-            return None
-        if not self._verify_msg(env, subject):
-            return None
-        if ids.get(env["id"], {}).get("s") != "unread":
-            self._reject("not recorded by this client")
-            return None
-        return env
+            if len(out) >= limit:
+                break
+        return out
 
     async def inbox(self, wait: float = 0, limit: int = 50) -> list[dict[str, Any]]:
         """Return verified unread messages addressed to this agent (or to '*'), oldest first.
 
-        With wait > 0, block up to that many seconds (max 300) for a new message.
+        With wait > 0, block up to that many seconds (max 300) for a new message. The whole call is
+        bounded: draining stops at the deadline or after INBOX_MAX_PER_CALL deliveries, and
+        ``self.more_pending`` then tells the caller to call again.
         """
         wait = max(0.0, min(float(wait), MAX_WAIT_SECONDS))
         self._require_signer()
         await self._load_inbox()
+        self.more_pending = False
+        start = time.monotonic()
+        deadline = start + wait
+        drain_deadline = start + max(wait, INBOX_DRAIN_MIN_SECONDS)
         try:
             sub = await self.js.pull_subscribe_bind(
                 durable=inbox_consumer_name(self.cfg.require_agent()), stream=STREAM
@@ -635,17 +663,24 @@ class Peer:
         except nats.errors.Error as exc:
             raise CpeerError(f"cannot open inbox: {type(exc).__name__}") from None
         try:
-            while True:  # drain everything already in the stream
+            processed = 0
+            while True:  # drain what is already in the stream, within the bounds
                 fetched, _ = await self._pull_once(sub, timeout=0.5)
-                if fetched < 100:
+                processed += fetched
+                if fetched < FETCH_BATCH:
+                    break
+                if processed >= INBOX_MAX_PER_CALL or time.monotonic() >= drain_deadline:
+                    self.more_pending = True
                     break
             messages = await self.unread(limit)
-            deadline = time.monotonic() + wait
-            while not messages and time.monotonic() < deadline:
+            while not messages and not self.more_pending and time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
-                _, added = await self._pull_once(sub, timeout=max(0.1, min(remaining, 30)))
+                fetched, added = await self._pull_once(sub, timeout=max(0.1, min(remaining, 30)))
+                processed += fetched
                 if added:
                     messages = await self.unread(limit)
+                elif processed >= INBOX_MAX_PER_CALL:
+                    self.more_pending = True
             return messages
         finally:
             with contextlib.suppress(nats.errors.Error):
@@ -653,18 +688,11 @@ class Peer:
 
     async def ack(self, msg_id: str) -> bool:
         """Mark a message as read. Returns False if it was not unread."""
-        me = self.cfg.require_agent()
+        self.cfg.require_agent()
         if not envelope.UUID_RE.fullmatch(msg_id or ""):
             raise ValidationError(f"invalid message id {msg_id!r}")
-        kv = await self._kv(INBOX_BUCKET)
-        key = f"{me}.{msg_id}"
-        try:
-            await kv.get(key)
-        except js_errors.NotFoundError:
-            return False
-        await kv.delete(key)
-        self._mark(msg_id, "read")
-        return True
+        assert self.state is not None
+        return self.state.mark_read(msg_id)
 
     async def thread(self, project: str, thread: str) -> list[dict[str, Any]]:
         """Verified messages of a thread, in stream order, each id once. Everything else is skipped
@@ -680,12 +708,9 @@ class Peer:
             except js_errors.NotFoundError:
                 break
             seq = int(raw.seq) + 1
-            try:
-                env = envelope.decode(raw.data or b"", raw.subject)
-            except ValidationError:
-                self._reject("invalid envelope")
-                continue
-            if not self._verify_msg(env, raw.subject):
+            # Thread history is not a delivery: no age window, duplicates are dropped below.
+            env = self._check_msg(raw.data, raw.subject, fresh=False)
+            if env is None:
                 continue
             if env["id"] in seen:
                 self._reject("replayed id")
@@ -716,27 +741,34 @@ class Peer:
         await self._kv(CTX_BUCKET)
         values, latest = await self._history(CTX_BUCKET, full)
         author = HUMAN if key == "context" else None
-        best: tuple[str, int, dict[str, Any]] | None = None
+        best: tuple[float, int, dict[str, Any]] | None = None
         for seq, data in values:
-            doc = self._open_doc(CTX_BUCKET, full, data, author)
-            if doc is None or not isinstance(doc["content"], str):
-                continue
-            if not self._fresh(doc["ts"], math.inf):  # a far-future ts would pin the key forever
-                self._reject("future timestamp")
-                continue
-            if best is None or (doc["ts"], seq) > (best[0], best[1]):
-                best = (doc["ts"], seq, doc)
+            item = self._guard(self._ctx_candidate, full, data, author)
+            if item is not None and (best is None or (item[0], seq) > (best[0], best[1])):
+                best = (item[0], seq, item[1])
         if best is None:
             return None, 0, latest
         assert self.state is not None
         hwm_key = f"{CTX_BUCKET}.{full}"
-        with self.state.edit() as data:
-            hwm = data["hwm"].get(hwm_key, "")
-            if best[0] < hwm:
-                self._reject("rolled back")
-                return None, 0, latest
-            data["hwm"][hwm_key] = best[0]
+        if best[0] < self.state.ctx_hwm(hwm_key):
+            self._reject("rolled back")
+            return None, 0, latest
+        self.state.raise_ctx_hwm(hwm_key, best[0])
         return best[2], best[1], latest
+
+    def _ctx_candidate(
+        self, full: str, data: bytes, author: str | None
+    ) -> tuple[float, dict[str, Any]] | None:
+        doc = self._open_doc(CTX_BUCKET, full, data, author)
+        if doc is None:
+            return None
+        if not isinstance(doc["content"], str):
+            self._reject("malformed document")
+            return None
+        if not self._fresh(doc["ts"], math.inf):  # a far-future ts would pin the key forever
+            self._reject("future timestamp")
+            return None
+        return _parse_ts(doc["ts"]).timestamp(), doc
 
     async def ctx_get(self, project: str, key: str) -> tuple[str, int]:
         doc, rev, _ = await self._ctx_state(project, key)
@@ -831,8 +863,12 @@ class Peer:
             except js_errors.NotFoundError:
                 continue
             doc = self._open_doc(LOG_BUCKET, key, entry.value, match.group(1))
-            if doc is not None and isinstance(doc["content"], str):
+            if doc is None:
+                continue
+            if isinstance(doc["content"], str):
                 out.append((int(entry.revision), key, doc))
+            else:
+                self._reject("malformed document")
         return sorted(out)
 
     async def handoff_latest(self, project: str) -> tuple[str, str]:
@@ -891,6 +927,15 @@ class Peer:
             return False
         return proj is None or (isinstance(proj, str) and bool(envelope.TOKEN_RE.fullmatch(proj)))
 
+    def _presence_entry(self, key: str, doc: dict[str, Any]) -> dict[str, Any] | None:
+        if not self._valid_presence(doc["content"]):
+            self._reject("malformed presence")
+            return None
+        if not self._fresh(doc["ts"], PRESENCE_TTL_SECONDS):
+            self._reject("stale presence")
+            return None
+        return {"agent": key, **doc["content"], "ts": doc["ts"]}
+
     async def presence_list(self) -> list[dict[str, Any]]:
         """Verified presence of every agent seen in the last PRESENCE_TTL_SECONDS. The signer must be
         the agent named by the key, and stale (replayed) entries are ignored."""
@@ -904,13 +949,9 @@ class Peer:
             doc = self._open_doc(PRESENCE_BUCKET, key, entry.value, key)
             if doc is None:
                 continue
-            if not self._valid_presence(doc["content"]):
-                self._reject("malformed presence")
-                continue
-            if not self._fresh(doc["ts"], PRESENCE_TTL_SECONDS):
-                self._reject("stale presence")
-                continue
-            out.append({"agent": key, **doc["content"], "ts": doc["ts"]})
+            entry_out = self._guard(self._presence_entry, key, doc)
+            if entry_out is not None:
+                out.append(entry_out)
         return sorted(out, key=lambda e: e["agent"])
 
 

@@ -36,7 +36,9 @@ def server_params(env: dict[str, str]) -> StdioServerParameters:
 def base_env(tmp_path, agent: str, project: str, keyring=None) -> dict[str, str]:
     env = {
         "CPEER_CONFIG": str(tmp_path / f"{agent}.toml"),
-        "CPEER_STATE_DIR": str(tmp_path / f"state-{agent}"),
+        # Same state directory as the test's own peers: the receiver's local state (and with it the
+        # floor below which messages are refused) is created when the test provisions it.
+        "CPEER_STATE_DIR": os.environ.get("CPEER_STATE_DIR", str(tmp_path / "state")),
         "CPEER_SERVER": NATS_URL or "nats://127.0.0.1:4222",
         "CPEER_AGENT": agent,
         "CPEER_PROJECT": project,

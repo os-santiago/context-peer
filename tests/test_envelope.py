@@ -101,7 +101,7 @@ def test_decode_rejects_sender_that_differs_from_subject():
 
 
 def test_decode_rejects_garbage_and_invalid_json_objects():
-    with pytest.raises(ValidationError, match="not valid JSON"):
+    with pytest.raises(ValidationError, match="not valid UTF-8 JSON"):
         envelope.decode(b"{not json")
     with pytest.raises(ValidationError):
         envelope.decode(json.dumps({"id": "x"}).encode())
@@ -143,3 +143,25 @@ def test_decoded_envelope_with_control_characters_is_rejected():
     env["refs"] = ["ok\nnot ok"]
     with pytest.raises(ValidationError):
         envelope.decode(json.dumps(env).encode())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"body": "\\ud800"}',  # lone high surrogate escape: valid JSON, not encodable text
+        b'{"body": "\\udfff tail"}',
+        b'{"\\ud83d": 1}',  # in a key
+        b'{"body": "\xed\xa0\x80"}',  # surrogate encoded as raw bytes: invalid UTF-8
+        b'{"body": "\xff"}',
+        b"[" * 100_000,  # nesting deep enough to hit the recursion limit
+    ],
+)
+def test_loads_strict_refuses_surrogates_invalid_utf8_and_deep_nesting(raw):
+    with pytest.raises(ValidationError, match="not valid UTF-8 JSON"):
+        envelope.loads_strict(raw)
+    with pytest.raises(ValidationError):
+        envelope.decode(raw)
+
+
+def test_loads_strict_accepts_valid_astral_characters():
+    assert envelope.loads_strict(b'{"body": "\\ud83d\\ude00 ok"}') == {"body": "\U0001f600 ok"}

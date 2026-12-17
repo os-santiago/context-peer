@@ -142,16 +142,24 @@ def encode(envelope: dict[str, Any]) -> bytes:
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def loads_strict(data: bytes) -> Any:
+    """JSON from strict UTF-8, refusing lone surrogates (``\\ud800`` escapes are valid JSON but not
+    encodable text: they would crash canonical re-encoding later)."""
+    try:
+        obj = json.loads(bytes(data).decode("utf-8"))
+        json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except (UnicodeError, ValueError, RecursionError, TypeError) as exc:
+        raise ValidationError(f"received data is not valid UTF-8 JSON ({type(exc).__name__})") from None
+    return obj
+
+
 def decode(data: bytes, subject_name: str | None = None) -> dict[str, Any]:
     """Parse and validate a received envelope.
 
     When the subject is given it must equal ``cpeer.msg.<project>.<thread>.<from>``. The hub only lets
     a user publish on subjects ending in its own id, so this check is what makes ``from`` trustworthy.
     """
-    try:
-        env = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(f"received message is not valid JSON: {exc}") from None
+    env = loads_strict(data)
     validate(env)
     if subject_name is not None:
         expected = f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}.{env['from']}"

@@ -13,7 +13,7 @@
 #   under a different Unix user or machine than any agent, so no agent can read its file.
 # * Every user may publish messages only as itself (cpeer.msg.*.*.<user>), receive replies
 #   only on _INBOX_<user>.>, read and ack only its own inbox consumer, and write only its
-#   own inbox, presence, handoff and decision keys, plus <project>.environment.
+#   own presence, handoff and decision keys, plus <project>.environment.
 # * Every identity also gets an Ed25519 signing key (`signing_key` in its credentials file).
 #   Messages and documents are signed with it and verified by every reader against
 #   trusted_keys.toml, the list of public keys. Distribute trusted_keys.toml to every client out
@@ -121,7 +121,7 @@ user_block() {
             "\$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-$u",
             "\$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-$u",
             "\$JS.ACK.CPEER_MSG.inbox-$u.>",
-            "\$KV.CPEER_INBOX.$u.>", "\$KV.CPEER_PRESENCE.$u",
+            "\$KV.CPEER_PRESENCE.$u",
             "\$KV.CPEER_CTX.*.environment",
             "\$KV.CPEER_LOG.*.handoff.*.$u", "\$KV.CPEER_LOG.*.decision.*.*.$u"$3
           ]
@@ -135,7 +135,7 @@ CONF
 HUMAN_EXTRA=',
             "$KV.CPEER_CTX.*.context",
             "$JS.API.STREAM.CREATE.CPEER_MSG", "$JS.API.STREAM.CREATE.KV_CPEER_CTX",
-            "$JS.API.STREAM.CREATE.KV_CPEER_LOG", "$JS.API.STREAM.CREATE.KV_CPEER_INBOX",
+            "$JS.API.STREAM.CREATE.KV_CPEER_LOG",
             "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",
             "$JS.API.CONSUMER.DELETE.CPEER_MSG.*"'

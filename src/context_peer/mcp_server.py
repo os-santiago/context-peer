@@ -61,6 +61,7 @@ def build_server(cfg: Config) -> MCPServer:
         return out
 
     async def run(op: Any) -> Any:
+        last_warning[0] = None  # per call: never report a previous call's rejections
         try:
             async with Peer(cfg) as peer:
                 # Peer content is neutralised before it reaches the model: control characters and
@@ -111,8 +112,11 @@ def build_server(cfg: Config) -> MCPServer:
     )
     async def msg_inbox(wait_seconds: float = 0, limit: int = 50) -> dict[str, Any]:
         wait = max(0.0, min(float(wait_seconds), MAX_WAIT_SECONDS))
-        messages = await run(lambda p: p.inbox(wait=wait, limit=limit))
-        return read_result({"messages": messages})
+
+        async def op(p: Peer) -> dict[str, Any]:
+            return {"messages": await p.inbox(wait=wait, limit=limit), "more_pending": p.more_pending}
+
+        return read_result(await run(op))
 
     @server.tool(description="Mark an inbox message as read by its id.")
     async def msg_ack(id: str) -> dict[str, Any]:  # noqa: A002

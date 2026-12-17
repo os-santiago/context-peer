@@ -30,6 +30,10 @@ def test_message_signature_binds_envelope_and_subject(tmp_path):
     assert store.verify("claude", signing.message_payload(subj, {**ENV, "sig": sig}), sig)
     assert not store.verify("claude", signing.message_payload("cpeer.msg.p.other.claude", ENV), sig)
     assert not store.verify("claude", signing.message_payload(subj, {**ENV, "body": "rejected"}), sig)
+    assert not store.verify("claude", signing.message_payload(subj, {**ENV, "to": "human"}), sig)
+    for field in ENV:  # every envelope field is covered, including "to"
+        changed = {**ENV, field: ENV[field] + "x"}
+        assert not store.verify("claude", signing.message_payload(subj, changed), sig), field
     assert not store.verify("codex", signing.message_payload(subj, ENV), sig)  # unknown signer
     for bad in (None, 7, "", "not base64!", sig[:-4] + "AAA="):
         assert not store.verify("claude", signing.message_payload(subj, ENV), bad)
@@ -88,3 +92,38 @@ def test_trust_store_reloads_when_the_file_changes(tmp_path):
     signing.write_trusted_keys(path, {"claude": claude.public_key_line(), "codex": codex.public_key_line()})
     os.utime(path, ns=(1, 1))  # make sure the mtime differs even on coarse clocks
     assert store.identities() == {"claude", "codex"}
+
+
+def test_trust_store_refuses_a_replaceable_directory(tmp_path):
+    claude, _ = signing.Signer.generate("claude")
+    d = tmp_path / "shared"
+    d.mkdir()
+    path, store = make_store(d, {"claude": claude.public_key_line()})
+    assert store.identities() == {"claude"}
+    os.chmod(d, 0o777)  # noqa: S103 - the test checks that a writable directory is refused
+    try:
+        with pytest.raises(ConfigError, match="directory"):
+            signing.TrustStore(str(path)).identities()
+    finally:
+        os.chmod(d, 0o700)
+
+
+def test_trust_store_refuses_a_file_owned_by_someone_else(tmp_path, monkeypatch):
+    claude, _ = signing.Signer.generate("claude")
+    path, store = make_store(tmp_path, {"claude": claude.public_key_line()})
+    real = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: real + 12345)
+    if real == 0:  # root-owned files are always accepted; simulate a file owned by another user
+        monkeypatch.setattr(signing.Path, "stat", _fake_owner(signing.Path.stat, path, real + 54321))
+    with pytest.raises(ConfigError, match="owned by you or by root"):
+        store.identities()
+
+
+def _fake_owner(real_stat, target, uid):
+    def fake(self, *a, **kw):
+        st = real_stat(self, *a, **kw)
+        if self == target:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, *tuple(st)[5:]))
+        return st
+
+    return fake

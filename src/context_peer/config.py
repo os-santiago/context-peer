@@ -32,7 +32,7 @@ ENV_VARS = {
     "trusted_keys": "CPEER_TRUSTED_KEYS",
     "max_message_age_days": "CPEER_MAX_MESSAGE_AGE_DAYS",
 }
-DEFAULT_MAX_MESSAGE_AGE_DAYS = 30
+DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
 
 
 def default_config_path() -> Path:
