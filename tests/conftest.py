@@ -29,7 +29,8 @@ def make_peer(run_id):
             **over,
         )
         peer = await Peer(cfg).connect()
-        await peer.ensure()
+        await peer.provision([cfg.agent])  # the dev hub has no permissions; anyone may provision
+        await peer.check()
         return peer
 
     return factory

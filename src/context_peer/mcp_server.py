@@ -11,6 +11,7 @@ from . import __version__
 from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer
 from .config import Config
 from .errors import CpeerError
+from .textsafe import neutralize_obj
 
 MessageType = Literal[
     "claim",
@@ -52,7 +53,9 @@ def build_server(cfg: Config) -> MCPServer:
     async def run(op: Any) -> Any:
         try:
             async with Peer(cfg) as peer:
-                return await op(peer)
+                # Peer content is neutralised before it reaches the model: control characters and
+                # ANSI/bidi sequences are replaced by visible escapes.
+                return neutralize_obj(await op(peer))
         except CpeerError as exc:  # expected refusals: report the reason to the model
             raise ToolError(str(exc)) from None
 
@@ -118,9 +121,9 @@ def build_server(cfg: Config) -> MCPServer:
 
     @server.tool(
         description=(
-            "Write shared project context. 'context' is stable: overwriting it requires expected_revision "
-            "from ctx_get (0 means it must not exist yet). 'environment' may be overwritten. Never include "
-            "secrets."
+            "Write shared project context. Overwriting an existing key requires expected_revision from "
+            "ctx_get (0 or omitted means it must not exist yet). Only the human identity may write "
+            "'context'; agents may write 'environment'. Never include secrets."
         )
     )
     async def ctx_put(

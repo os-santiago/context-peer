@@ -68,7 +68,7 @@ async def test_mcp_send_and_inbox_round_trip(tmp_path, run_id):
 
     for agent in (sender, receiver):
         async with Peer(Config(server=NATS_URL, agent=agent, project=project)) as p:
-            await p.ensure()
+            await p.provision([agent])
 
     async with Client(server_params(base_env(tmp_path, sender, project))) as client:
         sent = structured(

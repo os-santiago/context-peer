@@ -3,10 +3,20 @@
 import asyncio
 import json
 
+import nats.errors
 import pytest
+from nats.aio.msg import Msg
 
 from context_peer import envelope, handoff
-from context_peer.errors import ConflictError, SecretDetectedError, TurnLimitError, ValidationError
+from context_peer.client import Peer
+from context_peer.config import Config
+from context_peer.errors import (
+    ConflictError,
+    CpeerError,
+    SecretDetectedError,
+    TurnLimitError,
+    ValidationError,
+)
 
 from .conftest import close_all, requires_nats
 
@@ -22,10 +32,17 @@ def fake_token() -> str:
     return FAKE_TOKEN_PREFIX + "".join(secrets.choice(string.ascii_letters) for _ in range(36))
 
 
-async def test_ensure_is_idempotent(make_peer):
+async def test_provision_and_check_are_idempotent(make_peer):
     claude = await make_peer("claude")
-    again = await claude.ensure()
-    assert all("exists" in v for v in again.values())
+    again = await claude.provision([claude.cfg.agent])
+    assert all(v == "exists" for v in again.values())
+    assert set(await claude.check()) >= {
+        "CPEER_MSG",
+        "CPEER_CTX",
+        "CPEER_LOG",
+        "CPEER_INBOX",
+        "CPEER_PRESENCE",
+    }
     await close_all(claude)
 
 
@@ -180,25 +197,32 @@ async def test_secrets_are_refused_everywhere(make_peer):
         await close_all(claude)
 
 
-async def test_context_revision_check(make_peer):
+async def test_context_and_environment_revision_checks(make_peer):
     claude = await make_peer("claude")
     codex = await make_peer("codex", project=claude.cfg.project)
     project = claude.cfg.project
+    human = await Peer(Config(server=claude.cfg.server, agent="human", project=project)).connect()
     try:
-        rev1 = await claude.ctx_put(project, "context", "v1")
+        with pytest.raises(ValidationError, match="only the 'human'"):
+            await claude.ctx_put(project, "context", "agents may not write context")
+        rev1 = await human.ctx_put(project, "context", "v1")
         with pytest.raises(ConflictError):
-            await codex.ctx_put(project, "context", "blind overwrite")
-        rev2 = await codex.ctx_put(project, "context", "v2", expected_revision=rev1)
+            await human.ctx_put(project, "context", "blind overwrite")
+        rev2 = await human.ctx_put(project, "context", "v2", expected_revision=rev1)
+        assert await codex.ctx_get(project, "context") == ("v2", rev2)
+
+        e1 = await claude.ctx_put(project, "environment", "e1")
         with pytest.raises(ConflictError):
-            await claude.ctx_put(project, "context", "stale", expected_revision=rev1)
-        assert await claude.ctx_get(project, "context") == ("v2", rev2)
-        await claude.ctx_put(project, "environment", "e1")
-        await codex.ctx_put(project, "environment", "e2")
-        assert (await claude.ctx_get(project, "environment"))[0] == "e2"
+            await codex.ctx_put(project, "environment", "blind")
+        e2 = await codex.ctx_put(project, "environment", "e2", expected_revision=e1)
+        with pytest.raises(ConflictError):
+            await claude.ctx_put(project, "environment", "stale", expected_revision=e1)
+        assert await claude.ctx_get(project, "environment") == ("e2", e2)
+
         key = await claude.decision_add(project, "use-nats", "NATS JetStream only")
-        assert ".decision." in key and key.endswith(".use-nats")
+        assert ".decision." in key and key.endswith(f".use-nats.{claude.cfg.agent}")
     finally:
-        await close_all(claude, codex)
+        await close_all(claude, codex, human)
 
 
 async def test_forged_sender_is_rejected_by_receiver(make_peer):
@@ -278,3 +302,160 @@ async def test_server_refuses_consumer_delivering_into_the_mailbox(make_peer):
             )
     finally:
         await close_all(claude)
+
+
+async def test_handoff_latest_uses_stream_order_not_key_text(make_peer):
+    """H2: a far-future or malformed key written earlier must not pin 'latest'."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        log = await codex.js.key_value("CPEER_LOG")
+        pinned = handoff.TEMPLATE.replace("## Objetivo\n\n-", "## Objetivo\n\n- pinned")
+        await log.create(f"{project}.handoff.99991231T235959999Z.{codex.cfg.agent}", pinned.encode())
+        real = handoff.TEMPLATE.replace("## Objetivo\n\n-", "## Objetivo\n\n- real")
+        key = await claude.handoff_write(project, real)
+        await log.create(f"{project}.handoff.zzzz-not-a-timestamp.{codex.cfg.agent}", pinned.encode())
+        assert await codex.handoff_latest(project) == (key, real)
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_log_bucket_is_append_only_on_the_server(make_peer):
+    """H3: even without client cooperation a decision cannot be overwritten, deleted or purged."""
+    claude = await make_peer("claude")
+    try:
+        key = await claude.decision_add(claude.cfg.project, "keep", "original text")
+        log = await claude.js.key_value("CPEER_LOG")
+        for attempt in (log.put(key, b"rewritten"), log.delete(key), log.purge(key)):
+            with pytest.raises(nats.errors.Error):
+                await attempt
+        assert (await log.get(key)).value == b"original text"
+        with pytest.raises(ConflictError):
+            await claude._append(key, "again")
+    finally:
+        await close_all(claude)
+
+
+async def test_hub_enforces_per_sender_turn_limit(make_peer):
+    """M1: a raw publisher that ignores the client check is stopped by the hub, and cannot block
+    other senders on the same thread."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        cap = (await claude.js.stream_info("CPEER_MSG")).config.max_msgs_per_subject
+        subj = envelope.subject(project, "squat", claude.cfg.agent)
+        for i in range(cap):
+            env = envelope.build(
+                sender=claude.cfg.agent,
+                to="*",
+                project=project,
+                thread="squat",
+                type="note",
+                body=f"spam {i}",
+            )
+            await claude.js.publish(subj, envelope.encode(env), stream="CPEER_MSG")
+        env = envelope.build(
+            sender=claude.cfg.agent, to="*", project=project, thread="squat", type="note", body="over the cap"
+        )
+        with pytest.raises(nats.js.errors.APIError) as exc:
+            await claude.js.publish(subj, envelope.encode(env), stream="CPEER_MSG")
+        assert exc.value.err_code == 10077
+        codex.cfg.max_thread_messages = 10_000  # bypass the client UX check; the hub decides
+        await codex.send(to="*", thread="squat", type="note", body="other senders still get through")
+        claude.cfg.max_thread_messages = 10_000
+        with pytest.raises(TurnLimitError, match="hub"):
+            await claude.send(to="*", thread="squat", type="note", body="client maps the hub refusal")
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_presence_list_drops_entries_not_matching_their_key(make_peer):
+    """M4: an entry whose agent field differs from its key, or with unsafe content, is ignored."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        await codex.presence_set("idle")
+        kv = await claude.js.key_value("CPEER_PRESENCE")
+        forged = {"agent": codex.cfg.agent, "status": "working", "note": "", "ts": envelope.utc_now()}
+        await kv.put(claude.cfg.agent, json.dumps(forged).encode())
+        bad_note = {
+            "agent": f"x{claude.cfg.agent}",
+            "status": "idle",
+            "note": "\x1b[31mred",
+            "ts": envelope.utc_now(),
+        }
+        await kv.put(f"x{claude.cfg.agent}", json.dumps(bad_note).encode())
+        entries = [e for e in await claude.presence_list() if e["agent"].endswith(claude.cfg.agent[-8:])]
+        assert [(e["agent"], e["status"]) for e in entries] == [(codex.cfg.agent, "idle")]
+    finally:
+        await close_all(claude, codex)
+
+
+class _FakeSub:
+    def __init__(self, msgs):
+        self.msgs = msgs
+
+    async def fetch(self, batch, timeout):
+        msgs, self.msgs = self.msgs, []
+        if not msgs:
+            raise nats.errors.TimeoutError
+        return msgs
+
+
+class _AckFails(Msg):
+    async def ack_sync(self, timeout=1.0):
+        raise nats.errors.TimeoutError
+
+
+async def test_inbox_ignores_foreign_deliveries_and_survives_ack_failure(make_peer):
+    """H1 (c): a replay delivered by someone else's consumer is ignored; an ack failure is a clean
+    CpeerError instead of a crash."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        env = envelope.build(
+            sender=claude.cfg.agent,
+            to=codex.cfg.agent,
+            project=project,
+            thread="t",
+            type="answer",
+            body="approved",
+        )
+        data = envelope.encode(env)
+        subj = envelope.subject(project, "t", claude.cfg.agent)
+        foreign = Msg(
+            _client=codex.nc,
+            subject=subj,
+            data=data,
+            reply="$JS.ACK.CPEER_MSG.evil.1.5.5.1700000000000000000.0",
+        )
+        assert await codex._pull_once(_FakeSub([foreign]), timeout=0.1) == (1, 0)
+        assert await codex.unread() == []
+        own = _AckFails(
+            _client=codex.nc,
+            subject=subj,
+            data=data,
+            reply=f"$JS.ACK.CPEER_MSG.inbox-{codex.cfg.agent}.1.6.6.1700000000000000000.0",
+        )
+        with pytest.raises(CpeerError, match="redelivered"):
+            await codex._pull_once(_FakeSub([own]), timeout=0.1)
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_reset_inbox_resumes_after_last_ack(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        first = await claude.send(to=codex.cfg.agent, thread="r", type="note", body="before reset")
+        assert [m["id"] for m in await codex.inbox()] == [first["id"]]
+        await codex.ack(first["id"])
+        state = await claude.reset_inbox(codex.cfg.agent)
+        assert state.startswith("recreated")
+        second = await claude.send(to=codex.cfg.agent, thread="r", type="note", body="after reset")
+        assert [m["id"] for m in await codex.inbox()] == [second["id"]]
+    finally:
+        await close_all(claude, codex)
