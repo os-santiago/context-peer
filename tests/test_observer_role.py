@@ -7,7 +7,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
 from context_peer import cli, config
-from context_peer.errors import ConfigError
+from context_peer.errors import ConfigError, CpeerError
 
 from .test_mcp_smoke import EXPECTED_TOOLS, base_env
 
@@ -146,3 +146,47 @@ def test_observer_check_refuses_a_signing_key_or_a_pinned_key(tmp_path):
     )
     with pytest.raises(ConfigError, match="pins a key for observer"):
         Peer(cfg)._check_observer()
+
+
+def _commands():
+    """Every (command, subcommand) the CLI parser knows, so a new one is covered automatically."""
+    import argparse
+
+    def subparsers(parser):
+        return next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+
+    out = []
+    for name, parser in subparsers(cli.build_parser()).choices.items():
+        inner = subparsers(parser)
+        out.extend([(name, sub) for sub in inner.choices] if inner else [(name, None)])
+    return out
+
+
+def test_the_gate_is_deny_by_default():
+    """Each known command is either explicitly allowed for an observer or refused: nothing falls
+    through because it is new."""
+    import argparse
+
+    cfg = config.Config(agent="tiamos", role="observer")
+    allowed, refused = [], []
+    for command, sub in _commands():
+        if command == "init" or (command, sub) == ("admin", "bundle"):
+            continue  # local, before any config is loaded
+        args = argparse.Namespace(command=command, **({f"{command}_cmd": sub} if sub else {}))
+        try:
+            cli.refuse_observer(args, cfg)
+            allowed.append((command, sub))
+        except CpeerError:
+            refused.append((command, sub))
+    reads = {
+        ("ctx", "get"),
+        ("handoff", "latest"),
+        ("handoff", "get"),
+        ("handoff", "template"),
+        ("decision", "list"),
+        ("presence", "list"),
+        ("issue", "thread"),
+        ("issue", "pin"),
+    }
+    assert set(allowed) == reads | {("config", None), ("thread", None), ("mcp", None)}
+    assert ("send", None) in refused and ("issue", "claim") in refused

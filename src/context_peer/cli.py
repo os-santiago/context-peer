@@ -624,31 +624,32 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-# Commands an observer may not run: everything that publishes, writes the KV, or uses an inbox
-# consumer. None means the whole command; otherwise the subcommands listed.
-OBSERVER_REFUSED: dict[str, set[str] | None] = {
-    "send": None,
-    "inbox": None,
-    "ack": None,
-    "ctx": {"put"},
-    "handoff": {"write"},
-    "decision": {"add"},
-    "presence": {"set"},
-    "admin": {"provision", "reset-inbox"},
-    "issue": {"claim", "review", "release"},
+# What an observer may run: reads only. Deny by default, so a new command or subcommand is refused
+# until it is listed here. None means every subcommand; otherwise only those listed. (admin bundle
+# is local and runs before the config is loaded.)
+OBSERVER_ALLOWED: dict[str, set[str] | None] = {
+    "config": None,
+    "thread": None,
+    "mcp": None,  # the server leaves out its write tools for an observer
+    "ctx": {"get"},
+    "handoff": {"latest", "get", "template"},
+    "decision": {"list"},
+    "presence": {"list"},
+    "issue": {"thread", "pin"},  # pin writes only the local config
 }
 
 
 def refuse_observer(args: argparse.Namespace, cfg: Config) -> None:
     """Fail before connecting when a read-only identity asks for a write (the hub would refuse it
     anyway; this gives a clear message instead of a permissions violation or a timeout)."""
-    if not cfg.observer or args.command not in OBSERVER_REFUSED:
+    if not cfg.observer:
         return
-    refused = OBSERVER_REFUSED[args.command]
     subcommand = getattr(args, f"{args.command}_cmd", None)
-    if refused is None or subcommand in refused:
-        name = f"{args.command} {subcommand}" if refused is not None else args.command
-        raise CpeerError(f"'{cfg.agent}' is an observer (read-only): '{name}' is not allowed")
+    allowed = OBSERVER_ALLOWED.get(args.command, set())
+    if allowed is None or subcommand in allowed:
+        return
+    name = f"{args.command} {subcommand}" if subcommand else args.command
+    raise CpeerError(f"'{cfg.agent}' is an observer (read-only): '{name}' is not allowed")
 
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
