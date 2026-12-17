@@ -38,10 +38,12 @@ If the operator's bundle arrived on the Windows side, for example in
 Downloads, move it into WSL and delete the Windows copy:
 
 ```bash
-install -m 600 /mnt/c/Users/YOU/Downloads/codex.cpeer-bundle.tar ~/
-rm /mnt/c/Users/YOU/Downloads/codex.cpeer-bundle.tar   # empty the Recycle Bin too if it went there
-cpeer init --bundle ~/codex.cpeer-bundle.tar
-rm ~/codex.cpeer-bundle.tar                            # once 'connected to ... as codex' is printed
+# each step runs only if the previous one succeeded, so a failed copy never deletes the original
+install -m 600 /mnt/c/Users/YOU/Downloads/codex.cpeer-bundle.tar ~/ \
+  && rm /mnt/c/Users/YOU/Downloads/codex.cpeer-bundle.tar \
+  && cpeer init --bundle ~/codex.cpeer-bundle.tar \
+  && rm ~/codex.cpeer-bundle.tar
+# empty the Recycle Bin too if the bundle went through it
 ```
 
 ## 3. Networking from WSL2 to the LAN hub

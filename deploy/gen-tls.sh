@@ -73,11 +73,17 @@ trap 'rm -rf "$work"' EXIT
 new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
 
 # --- CA -------------------------------------------------------------------------------
-if [ -s pki/ca-key.pem ] && [ "$force" -ne 1 ]; then
+# An existing CA (its certificate or its key) is never replaced without --force, even when the key
+# is kept offline: clients trust that certificate, and a new CA would lock them all out.
+if [ "$force" -ne 1 ] && { [ -s tls/ca.pem ] || [ -s pki/ca-key.pem ]; }; then
   [ -s tls/ca.pem ] || { echo "pki/ca-key.pem exists but tls/ca.pem is missing; restore it or use --force" >&2; exit 1; }
-  echo "keeping the existing CA (tls/ca.pem); use --force to replace it" >&2
-else
   if [ -s pki/ca-key.pem ]; then
+    echo "keeping the existing CA (tls/ca.pem); use --force to replace it" >&2
+  else
+    echo "keeping the existing CA (tls/ca.pem); its key pki/ca-key.pem is not here, so certificates are only checked" >&2
+  fi
+else
+  if [ -s tls/ca.pem ] || [ -s pki/ca-key.pem ]; then
     echo "replacing the CA (--force): reissue every certificate and redistribute tls/ca.pem" >&2
     renew=1
   fi
@@ -96,6 +102,10 @@ fi
 
 # Issue a leaf: $1 = CN, $2 = cert path, $3 = key path, $4 = extensions file
 issue() {
+  [ -s pki/ca-key.pem ] || {
+    echo "cannot issue $2: the CA key pki/ca-key.pem is missing. Restore it, or replace the CA with --force" >&2
+    exit 1
+  }
   new_key "$work/leaf-key.pem"
   openssl req -new -key "$work/leaf-key.pem" -subj "/O=context-peer/CN=$1" -out "$work/leaf.csr" 2>/dev/null
   openssl x509 -req -in "$work/leaf.csr" -CA tls/ca.pem -CAkey pki/ca-key.pem -CAcreateserial \
@@ -105,11 +115,13 @@ issue() {
   mv "$work/leaf.pem" "$2"
 }
 
-# A certificate is reusable if it verifies against the current CA and does not expire within a day.
+# A certificate is reusable if it verifies against the current CA, does not expire within a day, and
+# matches its key (an interrupted run could leave a new key next to the old certificate).
 reusable() {
   [ -s "$1" ] && [ -s "$2" ] \
     && openssl verify -CAfile tls/ca.pem "$1" >/dev/null 2>&1 \
-    && openssl x509 -in "$1" -noout -checkend 86400 >/dev/null 2>&1
+    && openssl x509 -in "$1" -noout -checkend 86400 >/dev/null 2>&1 \
+    && [ "$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$2" -pubout 2>/dev/null)" ]
 }
 
 # --- hub certificate --------------------------------------------------------------------
@@ -164,6 +176,7 @@ EXT
     echo "keeping $cert" >&2
   fi
 done
-chmod 600 pki/ca-key.pem tls/server-key.pem
+[ -e pki/ca-key.pem ] && chmod 600 pki/ca-key.pem
+chmod 600 tls/server-key.pem
 for k in pki/clients/*-key.pem; do [ -e "$k" ] && chmod 600 "$k"; done
 echo "done. Hand each agent its files with: cpeer admin bundle AGENT (see the README)" >&2

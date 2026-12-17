@@ -36,6 +36,7 @@ FORMAT = "context-peer-bundle"
 VERSION = 1
 MAX_MEMBER_BYTES = 256 * 1024
 MAX_MEMBERS = 16
+MAX_BUNDLE_BYTES = 1024 * 1024
 CREDENTIALS = "credentials.toml"
 TRUSTED = "trusted_keys.toml"
 CA, CERT, KEY = "ca.pem", "client-cert.pem", "client-key.pem"
@@ -203,16 +204,26 @@ class Bundle:
 def read(path: Path) -> tuple[Bundle, list[str]]:
     """Parse and verify a bundle. Returns (bundle, warnings)."""
     warnings = []
+    # Read the whole (small) file into memory first and parse it from there: tarfile sizes its reads
+    # by the lengths declared in headers (a PAX header can claim gigabytes), and reads from a
+    # BytesIO never allocate more than the bytes that are really there.
     try:
-        mode = path.stat().st_mode
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            mode = st.st_mode
+            # Size first, then read exactly that (plus one byte to notice growth), so the buffer
+            # matches the file rather than the cap.
+            raw = fh.read(st.st_size + 1) if st.st_size <= MAX_BUNDLE_BYTES else None
     except OSError as exc:
         raise ConfigError(f"bundle {path} cannot be read ({exc.strerror})") from None
+    if raw is None or len(raw) > MAX_BUNDLE_BYTES:
+        raise ConfigError(f"bundle {path} is larger than {MAX_BUNDLE_BYTES} bytes; not a bundle")
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
         warnings.append(f"bundle {path} is readable by group/others; delete it after installing")
     allowed = {MANIFEST, README, CREDENTIALS, TRUSTED, *TLS_FILES}
     members: dict[str, bytes] = {}
     try:
-        with tarfile.open(path, mode="r:") as tar:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
             for count, info in enumerate(tar, start=1):
                 if count > MAX_MEMBERS:
                     raise ConfigError(f"bundle {path} has too many entries")
@@ -259,18 +270,50 @@ def read(path: Path) -> tuple[Bundle, list[str]]:
     return Bundle(agent, server, project, files), warnings
 
 
-def install(bundle: Bundle, directory: Path, force: bool = False) -> dict[str, str]:
-    """Write the bundle's files into ``directory`` (created mode 700). Returns config settings that
-    point at them. Refuses to replace a different existing file unless ``force``."""
+CONNECTION_SETTINGS = ("server", "agent", "credentials", "trusted_keys", "tls_ca", "tls_cert", "tls_key")
+
+
+def _targets(bundle: Bundle) -> dict[str, tuple[str, int]]:
     a = bundle.agent
     targets = {CREDENTIALS: (f"{a}-credentials.toml", 0o600), TRUSTED: ("trusted_keys.toml", 0o644)}
     if bundle.tls:
         targets.update({CA: ("ca.pem", 0o644), CERT: (f"{a}-cert.pem", 0o644), KEY: (f"{a}-key.pem", 0o600)})
+    return targets
+
+
+def settings_for(bundle: Bundle, directory: Path) -> dict[str, str]:
+    """Config settings pointing at where install() puts the files, as absolute paths. A bundle
+    defines the whole connection: every key in CONNECTION_SETTINGS comes from it, so settings of
+    an earlier config (for example TLS paths when the new bundle has none) must not be kept."""
+    directory = directory.expanduser().absolute()
+    targets = _targets(bundle)
+    settings = {
+        "agent": bundle.agent,
+        "server": bundle.server,
+        "credentials": str(directory / targets[CREDENTIALS][0]),
+        "trusted_keys": str(directory / targets[TRUSTED][0]),
+    }
+    if bundle.project:
+        settings["project"] = bundle.project
+    if bundle.tls:
+        settings.update(
+            {
+                k: str(directory / targets[n][0])
+                for k, n in (("tls_ca", CA), ("tls_cert", CERT), ("tls_key", KEY))
+            }
+        )
+    return settings
+
+
+def install(bundle: Bundle, directory: Path, force: bool = False) -> dict[str, str]:
+    """Write the bundle's files into ``directory`` (created mode 700). Returns settings_for().
+    Refuses to replace a different existing file unless ``force``; nothing is written then."""
+    directory = directory.expanduser().absolute()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if directory.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError(f"{directory} is writable by group/others; run: chmod 700 {directory}")
     plan = []
-    for name, (filename, mode) in targets.items():
+    for name, (filename, mode) in _targets(bundle).items():
         dest = directory / filename
         data = bundle.files[name]
         if dest.exists() and not force and dest.read_bytes() != data:
@@ -283,18 +326,4 @@ def install(bundle: Bundle, directory: Path, force: bool = False) -> dict[str, s
             fh.write(data)
         os.chmod(tmp, mode)
         os.replace(tmp, dest)
-    settings = {
-        "agent": a,
-        "server": bundle.server,
-        "credentials": str(directory / targets[CREDENTIALS][0]),
-        "trusted_keys": str(directory / targets[TRUSTED][0]),
-    }
-    if bundle.project:
-        settings["project"] = bundle.project
-    if bundle.tls:
-        settings.update(
-            tls_ca=str(directory / "ca.pem"),
-            tls_cert=str(directory / f"{a}-cert.pem"),
-            tls_key=str(directory / f"{a}-key.pem"),
-        )
-    return settings
+    return settings_for(bundle, directory)

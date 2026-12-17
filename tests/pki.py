@@ -23,7 +23,7 @@ def _key_pem(key) -> bytes:
 
 
 class CA:
-    def __init__(self, cn: str = "test CA"):
+    def __init__(self, cn: str = "test CA", valid_from: float = -300, valid_for: float = 30 * 86400):
         self.key = ec.generate_private_key(ec.SECP256R1())
         now = dt.datetime.now(dt.UTC)
         self.cert = (
@@ -32,8 +32,8 @@ class CA:
             .issuer_name(_name(cn))
             .public_key(self.key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now - dt.timedelta(minutes=5))
-            .not_valid_after(now + dt.timedelta(days=30))
+            .not_valid_before(now + dt.timedelta(seconds=valid_from))
+            .not_valid_after(now + dt.timedelta(seconds=valid_from + valid_for))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(
                 x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True

@@ -115,14 +115,19 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
     return out
 
 
-def load(path: Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
+def load(
+    path: Path | None = None, overrides: dict[str, Any] | None = None, drop_from_file: tuple[str, ...] = ()
+) -> Config:
+    """``drop_from_file`` ignores those settings of the config file (used when an onboarding bundle
+    replaces the whole connection, so stale TLS paths of an earlier setup cannot linger)."""
     path = path or default_config_path()
     values: dict[str, Any] = {}
     sources = []
     if path.is_file():
         try:
             with path.open("rb") as fh:
-                values.update(_coerce(tomllib.load(fh), str(path)))
+                from_file = _coerce(tomllib.load(fh), str(path))
+                values.update({k: v for k, v in from_file.items() if k not in drop_from_file})
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"{path}: invalid TOML: {exc}") from None
         sources.append(str(path))

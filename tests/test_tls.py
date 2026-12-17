@@ -77,10 +77,13 @@ def test_an_unprotected_client_key_is_refused(material):
 
 def test_unreadable_or_invalid_tls_files_are_config_errors(tmp_path, material):
     with pytest.raises(ConfigError, match="cannot be read"):
-        tlsinfo.check_client_material(str(tmp_path / "missing.pem"), None, None)
+        tlsinfo.check_client_material(None, str(tmp_path / "missing.pem"), None)
     (tmp_path / "junk.pem").write_text("not a certificate")
     with pytest.raises(ConfigError, match="not a PEM certificate"):
-        tlsinfo.check_client_material(str(tmp_path / "junk.pem"), None, None)
+        tlsinfo.check_client_material(None, str(tmp_path / "junk.pem"), None)
+    for ca in (tmp_path / "missing.pem", tmp_path / "junk.pem"):
+        with pytest.raises(ConfigError, match="cannot load the TLS files"):
+            client._build_tls(config.Config(server="tls://h:1", tls_ca=str(ca)))
     other_cert, _ = CA().issue("codex")
     write(tmp_path / "mismatch.pem", other_cert)  # a key that does not belong to the certificate
     cfg = config.Config(
@@ -168,3 +171,25 @@ def test_init_accepts_a_client_certificate(tmp_path, material, capsys):
     assert cli.main([*bad, "--tls-ca", material["tls_ca"], "--no-connect"]) == 1
     assert "must use tls://" in capsys.readouterr().err
     assert not (tmp_path / "b.toml").exists()
+
+
+def test_a_ca_file_with_several_cas_is_left_to_tls_verification(tmp_path, material, capsys):
+    """An expired first CA must not reject a store whose second CA signed the hub."""
+    expired = CA("old CA", valid_from=-10 * 86400, valid_for=86400)
+    bundle_path = tmp_path / "cas.pem"
+    write(bundle_path, expired.pem + material["ca"].pem)
+    infos = tlsinfo.read_certs(str(bundle_path), "CA")
+    assert [i.subject_cn for i in infos] == ["old CA", "test CA"]
+    assert infos[0].problem() is not None
+    cfg = config.Config(
+        server="tls://h:1",
+        tls_ca=str(bundle_path),
+        tls_cert=material["tls_cert"],
+        tls_key=material["tls_key"],
+    )
+    assert isinstance(client._build_tls(cfg), ssl.SSLContext)  # not refused before the handshake
+    path = tmp_path / "config.toml"
+    path.write_text(f'server = "tls://h:1"\nagent = "codex"\ntls_ca = "{bundle_path}"\n')
+    assert cli.main(["--config", str(path), "config"]) == 0
+    out = capsys.readouterr().out
+    assert "CN=old CA, EXPIRED" in out and "CN=test CA, expires" in out

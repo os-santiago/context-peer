@@ -115,12 +115,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         found, warnings = bundle.read(Path(args.bundle).expanduser())
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
-        installed = bundle.install(found, path.parent, force=args.force)
-        overrides.update({k: v for k, v in installed.items() if overrides.get(k) is None})
-        print(f"installed the bundle for '{found.agent}' in {path.parent}")
+        settings = bundle.settings_for(found, path.parent)
+        overrides.update({k: v for k, v in settings.items() if overrides.get(k) is None})
+        cfg = load(path, overrides, drop_from_file=bundle.CONNECTION_SETTINGS)  # validate before writing
+        bundle.install(found, path.parent, force=args.force)
+        print(f"installed the bundle for '{found.agent}' in {path.parent.expanduser().absolute()}")
     elif args.force:
         raise CpeerError("--force only applies to --bundle")
-    cfg = load(path, overrides)
+    else:
+        cfg = load(path, overrides)
     if any(v is not None for v in overrides.values()) or not path.exists():
         cfg.require_agent()
         write(cfg, path)
@@ -183,9 +186,12 @@ def cmd_config(args: argparse.Namespace, cfg: Config) -> int:
     for key, what in (("tls_ca", "CA"), ("tls_cert", "client certificate")):
         if path := getattr(cfg, key):
             try:
-                print(f"# {key}: {what} {tlsinfo.read_cert(path, what).describe()}")
+                certs = tlsinfo.read_certs(path, what)
             except CpeerError as exc:
                 print(f"# {key}: {exc}")
+                continue
+            for info in certs if key == "tls_ca" else certs[:1]:
+                print(f"# {key}: {what} {info.describe()}")
     return 0
 
 

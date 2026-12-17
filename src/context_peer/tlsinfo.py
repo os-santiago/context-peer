@@ -45,19 +45,28 @@ def _fmt(when: datetime) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_cert(path: str, what: str) -> CertInfo:
+def read_certs(path: str, what: str) -> list[CertInfo]:
+    """Every certificate in a PEM file (a CA file may hold several)."""
     p = Path(path)
     try:
         data = p.read_bytes()
     except OSError as exc:
         raise ConfigError(f"{what} {p} cannot be read ({exc.strerror})") from None
     try:
-        cert = x509.load_pem_x509_certificate(data)
+        certs = x509.load_pem_x509_certificates(data)
     except ValueError:
         raise ConfigError(f"{what} {p} is not a PEM certificate") from None
-    names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-    cn = str(names[0].value) if names else "-"
-    return CertInfo(str(p), cn, cert.not_valid_before_utc, cert.not_valid_after_utc)
+    out = []
+    for cert in certs:
+        names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        cn = str(names[0].value) if names else "-"
+        out.append(CertInfo(str(p), cn, cert.not_valid_before_utc, cert.not_valid_after_utc))
+    return out
+
+
+def read_cert(path: str, what: str) -> CertInfo:
+    """The first certificate of a PEM file (the leaf, for a client certificate)."""
+    return read_certs(path, what)[0]
 
 
 def check_private_key(path: str) -> None:
@@ -71,11 +80,8 @@ def check_private_key(path: str) -> None:
 
 
 def check_client_material(tls_ca: str | None, tls_cert: str | None, tls_key: str | None) -> None:
-    """Fail before connecting if the configured certificates cannot work."""
-    if tls_ca:
-        ca = read_cert(tls_ca, "CA file (tls_ca)")
-        if problem := ca.problem():
-            raise ConfigError(f"the CA certificate {tls_ca} {problem}; ask the operator for a new bundle")
+    """Fail before connecting if this client's own certificate cannot work. The CA file is left to
+    TLS verification: it may hold several CAs, and only the one that signed the hub matters."""
     if tls_cert:
         cert = read_cert(tls_cert, "client certificate (tls_cert)")
         if problem := cert.problem():

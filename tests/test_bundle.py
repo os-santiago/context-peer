@@ -245,3 +245,61 @@ def test_cli_admin_bundle_and_init_bundle(tmp_path, hub, capsys, monkeypatch):
         ["--config", str(cfg_path), "init", "--bundle", "codex.cpeer-bundle.tar", "--agent", "claude"]
     )
     assert rc == 1 and "do not pass them" in capsys.readouterr().err
+
+
+def test_a_huge_declared_pax_header_does_not_allocate_memory(tmp_path):
+    """A 2 KB file whose PAX header claims 64 MiB must fail cheaply (bounded read, then BytesIO)."""
+    import tracemalloc
+
+    header = tarfile.TarInfo("././@PaxHeader")
+    header.type = tarfile.XHDTYPE
+    header.size = 64 * 1024 * 1024
+    raw = header.tobuf(format=tarfile.USTAR_FORMAT) + b"\0" * 1024
+    path = tmp_path / "evil.tar"
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ConfigError):
+            bundle.read(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 512 * 1024  # header-sized reads from a real file cost over 1 MiB even on 3.14
+    big = tmp_path / "big.tar"
+    big.write_bytes(b"\0" * (bundle.MAX_BUNDLE_BYTES + 1))
+    with pytest.raises(ConfigError, match="larger than"):
+        bundle.read(big)
+
+
+def test_init_with_a_relative_config_path_stores_absolute_paths(tmp_path, hub, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bundle.create("codex", SERVER, hub, output=tmp_path / "codex.tar")
+    assert cli.main(["--config", "peer/config.toml", "init", "--bundle", "codex.tar", "--no-connect"]) == 0
+    monkeypatch.chdir(hub)  # from elsewhere, the paths must still work
+    cfg = config.load(tmp_path / "peer" / "config.toml")
+    for value in (cfg.credentials, cfg.trusted_keys, cfg.tls_ca, cfg.tls_cert, cfg.tls_key):
+        assert value.startswith("/") and os.path.exists(value)
+
+
+def test_a_plain_bundle_replaces_an_earlier_tls_setup(tmp_path, hub, capsys):
+    """The bundle defines the whole connection: stale TLS paths from the old config must go."""
+    cfg_path = tmp_path / "peer" / "config.toml"
+    tls_bundle = bundle.create("codex", SERVER, hub, output=tmp_path / "tls.tar")
+    assert cli.main(["--config", str(cfg_path), "init", "--bundle", str(tls_bundle), "--no-connect"]) == 0
+    plain = bundle.create("codex", "nats://192.0.2.10:4222", hub, output=tmp_path / "plain.tar", tls=False)
+    assert cli.main(["--config", str(cfg_path), "init", "--bundle", str(plain), "--no-connect"]) == 0
+    cfg = config.load(cfg_path)
+    assert cfg.server == "nats://192.0.2.10:4222"
+    assert (cfg.tls_ca, cfg.tls_cert, cfg.tls_key) == (None, None, None)
+
+
+def test_an_invalid_effective_config_writes_no_files(tmp_path, hub, capsys):
+    """Validation runs before any file is replaced."""
+    cfg_path = tmp_path / "peer" / "config.toml"
+    out = bundle.create("codex", SERVER, hub, output=tmp_path / "a.tar")
+    rc = cli.main(
+        ["--config", str(cfg_path), "init", "--bundle", str(out), "--server", "nats://192.0.2.10:4222"]
+    )
+    assert rc == 1 and "must use tls://" in capsys.readouterr().err
+    assert not (tmp_path / "peer").exists()

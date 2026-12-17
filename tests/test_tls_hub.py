@@ -6,6 +6,7 @@ gen-auth.sh claude codex and gen-tls.sh --ip 127.0.0.1 human claude codex ran. E
 throwaway material generated for the test run.
 """
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -113,6 +114,7 @@ def test_a_plain_nats_url_is_refused_with_tls_material(tmp_path):
 
 def test_bundle_onboarding_end_to_end(tmp_path, monkeypatch, capsys):
     """The operator writes one file; the agent installs it and is connected."""
+    asyncio.run(provision())  # on a fresh hub this test must not depend on another test
     monkeypatch.chdir(tmp_path)
     args = ["admin", "bundle", "codex", "--server", TLS_URL, "--hub-dir", TLS_DIR, "--project", "tls-bundle"]
     assert cli.main(args) == 0

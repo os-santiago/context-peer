@@ -174,3 +174,39 @@ def test_lifetimes_are_configurable_and_input_is_validated(tmp_path):
     result = run(fresh, "codex")
     assert result.returncode == 2 and "--ip or --dns" in result.stderr
     assert not (fresh / "tls").exists()  # nothing created
+
+
+def test_an_offline_ca_key_never_leads_to_a_new_ca(pki, tmp_path):
+    """The README suggests keeping pki/ca-key.pem offline: a re-run then must not create another CA."""
+    offline = tmp_path / "offline-ca-key.pem"
+    shutil.move(pki / "pki" / "ca-key.pem", offline)
+    files = sorted(pki.rglob("*.pem"))
+    before = {p: digest(p) for p in files}
+    result = run(pki, "codex")  # nothing to issue: only checks
+    assert result.returncode == 0 and "only checked" in result.stderr
+    result = run(pki, "newagent")  # needs the key
+    assert result.returncode == 1 and "CA key pki/ca-key.pem is missing" in result.stderr
+    assert {p: digest(p) for p in files} == before
+    assert not (pki / "pki" / "clients" / "newagent-cert.pem").exists()
+    shutil.move(offline, pki / "pki" / "ca-key.pem")
+    assert run(pki, "newagent").returncode == 0
+
+
+def test_a_certificate_that_does_not_match_its_key_is_reissued(pki):
+    """An interrupted run can leave a new key next to the old certificate."""
+    cert, key = pki / "pki" / "clients" / "codex-cert.pem", pki / "pki" / "clients" / "codex-key.pem"
+    shutil.copy(pki / "pki" / "clients" / "claude-key.pem", key)
+    result = run(pki, "codex")
+    assert result.returncode == 0 and "issued pki/clients/codex-cert.pem" in result.stderr
+    pub = subprocess.run(
+        [shutil.which("openssl"), "x509", "-in", str(cert), "-noout", "-pubkey"],
+        capture_output=True,
+        text=True,
+    )
+    priv = subprocess.run(
+        [shutil.which("openssl"), "pkey", "-in", str(key), "-pubout"], capture_output=True, text=True
+    )
+    assert pub.stdout == priv.stdout
+    unchanged = digest(pki / "pki" / "clients" / "claude-cert.pem")
+    assert run(pki).returncode == 0
+    assert digest(pki / "pki" / "clients" / "claude-cert.pem") == unchanged  # matching pairs are kept
