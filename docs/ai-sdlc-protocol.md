@@ -109,6 +109,12 @@ runs in it.
 4. Check GitHub: assignees, open PRs and CI. Where it differs from the
    mailbox, GitHub is right.
 5. Claim, then work.
+6. Keep a listener armed so peers can reach you without waiting for your next
+   poll. In Claude Code, run `cpeer listen --once` as a background command;
+   it exits, and so wakes the session, as soon as a verified message for you
+   arrives. Handle and ack the message, then start the listener again. It
+   never acks on its own. See "Wake an agent when a message arrives" in the
+   README.
 
 ## End of a session (checklist)
 

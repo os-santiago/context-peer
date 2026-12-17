@@ -137,7 +137,7 @@ async def test_invalid_message_is_rejected_on_receive(make_peer):
     codex = await make_peer("codex")
     try:
         bad = {"id": "nope", "to": codex.cfg.agent, "type": "approve", "body": "rm -rf /"}
-        subj = envelope.subject(codex.cfg.project, "raw", claude.cfg.agent)
+        subj = envelope.subject(codex.cfg.project, "raw", claude.cfg.agent, codex.cfg.agent)
         await claude.js.publish(subj, json.dumps(bad).encode(), stream="CPEER_MSG")
         assert await codex.inbox() == []
         assert await codex.thread(codex.cfg.project, "raw") == []
@@ -244,7 +244,9 @@ async def test_forged_sender_is_rejected_by_receiver(make_peer):
         )
         # claude publishes on its own subject but claims to be codex.
         await claude.js.publish(
-            envelope.subject(project, "forge", claude.cfg.agent), envelope.encode(forged), stream="CPEER_MSG"
+            envelope.subject(project, "forge", claude.cfg.agent, claude.cfg.agent),
+            envelope.encode(forged),
+            stream="CPEER_MSG",
         )
         legit = await codex.send(to=claude.cfg.agent, thread="forge", type="note", body="real message")
         assert [m["id"] for m in await claude.inbox()] == [legit["id"]]
@@ -301,7 +303,7 @@ async def test_server_refuses_consumer_delivering_into_the_mailbox(make_peer):
                 "CPEER_MSG",
                 api.ConsumerConfig(
                     durable_name=f"evil-{claude.cfg.agent}",
-                    deliver_subject=envelope.subject(claude.cfg.project, "t", "someone"),
+                    deliver_subject=envelope.subject(claude.cfg.project, "t", "someone", claude.cfg.agent),
                     ack_policy=api.AckPolicy.NONE,
                 ),
             )
@@ -355,7 +357,7 @@ async def test_unverified_messages_neither_count_nor_show(make_peer):
     codex = await make_peer("codex", project=claude.cfg.project, max_thread_messages=2)
     project = claude.cfg.project
     try:
-        subj = envelope.subject(project, "flood", codex.cfg.agent)
+        subj = envelope.subject(project, "flood", codex.cfg.agent, "*")
         for i in range(20):
             env = envelope.build(
                 sender=codex.cfg.agent,
@@ -433,7 +435,7 @@ async def test_inbox_ignores_foreign_deliveries_and_survives_ack_failure(make_pe
             type="answer",
             body="approved",
         )
-        subj = envelope.subject(project, "t", claude.cfg.agent)
+        subj = envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent)
         env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
         data = envelope.encode(env)
         foreign = Msg(
@@ -442,7 +444,7 @@ async def test_inbox_ignores_foreign_deliveries_and_survives_ack_failure(make_pe
             data=data,
             reply="$JS.ACK.CPEER_MSG.evil.1.5.5.1700000000000000000.0",
         )
-        assert await codex._pull_once(_FakeSub([foreign]), timeout=0.1) == (1, 0)
+        assert await codex._pull_once(_FakeSub([foreign]), timeout=0.1) == (1, [])
         assert await codex.unread() == []
         own = _AckFails(
             _client=codex.nc,
@@ -490,14 +492,18 @@ async def test_replays_are_rejected(make_peer):
     project = claude.cfg.project
     try:
         sent = await claude.send(to=codex.cfg.agent, thread="t", type="answer", body="approved for t")
-        raw = await claude.js.get_last_msg("CPEER_MSG", envelope.subject(project, "t", claude.cfg.agent))
+        raw = await claude.js.get_last_msg(
+            "CPEER_MSG", envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent)
+        )
         await claude.js.publish(
-            envelope.subject(project, "other", claude.cfg.agent), raw.data, stream="CPEER_MSG"
+            envelope.subject(project, "other", claude.cfg.agent, codex.cfg.agent),
+            raw.data,
+            stream="CPEER_MSG",
         )
         assert [m["id"] for m in await codex.inbox()] == [sent["id"]]
         await codex.ack(sent["id"])
         await claude.js.publish(
-            envelope.subject(project, "t", claude.cfg.agent), raw.data, stream="CPEER_MSG"
+            envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent), raw.data, stream="CPEER_MSG"
         )
         assert await codex.inbox() == []
         assert codex.rejected["replayed id"] == 1
@@ -516,7 +522,7 @@ async def test_old_messages_are_rejected(make_peer):
             sender=claude.cfg.agent, to=codex.cfg.agent, project=project, thread="t", type="note", body="old"
         )
         env["ts"] = "2020-01-01T00:00:00Z"
-        subj = envelope.subject(project, "t", claude.cfg.agent)
+        subj = envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent)
         env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
         await claude.js.publish(subj, envelope.encode(env), stream="CPEER_MSG")
         assert await codex.inbox() == []
@@ -549,10 +555,10 @@ async def test_verify_msg_binds_the_subject(make_peer):
     claude = await make_peer("claude")
     try:
         env = envelope.build(sender=claude.cfg.agent, to="*", project="p", thread="t", type="note", body="x")
-        subj = envelope.subject("p", "t", claude.cfg.agent)
+        subj = envelope.subject("p", "t", claude.cfg.agent, "*")
         env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
         assert claude._verify_msg(env, subj)
-        assert not claude._verify_msg(env, envelope.subject("p", "t2", claude.cfg.agent))
+        assert not claude._verify_msg(env, envelope.subject("p", "t2", claude.cfg.agent, "*"))
         env["body"] = "y"
         assert not claude._verify_msg(env, subj)
     finally:
@@ -599,7 +605,7 @@ async def test_surrogate_message_does_not_break_inbox_thread_or_send(make_peer):
         env["body"] = SURROGATE
         env["sig"] = "A" * 86 + "=="
         await claude.js.publish(
-            envelope.subject(project, "t", claude.cfg.agent), poison(env), stream="CPEER_MSG"
+            envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent), poison(env), stream="CPEER_MSG"
         )
         assert await codex.inbox() == []
         assert codex.rejected["invalid envelope"] == 1
@@ -669,7 +675,7 @@ async def test_inbox_is_bounded_under_a_flood(make_peer):
     codex = await make_peer("codex", project=claude.cfg.project)
     project = claude.cfg.project
     try:
-        subj = envelope.subject(project, "flood", claude.cfg.agent)
+        subj = envelope.subject(project, "flood", claude.cfg.agent, codex.cfg.agent)
         for i in range(client_mod.INBOX_MAX_PER_CALL + 300):
             await claude.nc.publish(subj, f"junk {i}".encode())
         await claude.nc.flush()
@@ -701,7 +707,7 @@ async def test_fresh_state_refuses_messages_signed_before_it(make_peer):
             body="old",
         )
         env["ts"] = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        subj = envelope.subject(project, "t", claude.cfg.agent)
+        subj = envelope.subject(project, "t", claude.cfg.agent, codex.cfg.agent)
         env["sig"] = claude.signer.sign(signing.message_payload(subj, env))
         await claude.js.publish(subj, envelope.encode(env), stream="CPEER_MSG")
         assert await codex.inbox() == []  # inside max age, but before this client's state existed
@@ -770,7 +776,7 @@ async def test_impossible_date_is_a_counted_rejection_not_a_crash(make_peer):
         env = envelope.build(
             sender=claude.cfg.agent, to="*", project=project, thread="t", type="note", body="x"
         )
-        subj = envelope.subject(project, "t", claude.cfg.agent)
+        subj = envelope.subject(project, "t", claude.cfg.agent, "*")
         data = envelope.encode(env).replace(env["ts"].encode(), b"2026-02-30T00:00:00Z")
         await claude.js.publish(subj, data, stream="CPEER_MSG")
         real = await claude.send(to=codex.cfg.agent, thread="t", type="note", body="real")
@@ -839,7 +845,7 @@ async def test_rollup_headers_are_refused_on_every_bucket(make_peer):
                 f"$KV.CPEER_LOG.{claude.cfg.project}.handoff.20261217T000000000Z.{claude.cfg.agent}",
                 "KV_CPEER_LOG",
             ),
-            (envelope.subject(claude.cfg.project, "t", claude.cfg.agent), "CPEER_MSG"),
+            (envelope.subject(claude.cfg.project, "t", claude.cfg.agent, "*"), "CPEER_MSG"),
         ):
             with pytest.raises(nats.js.errors.APIError):
                 await claude.js.publish(subject, b"x", stream=stream, headers={"Nats-Rollup": "all"})

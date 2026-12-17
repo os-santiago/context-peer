@@ -270,3 +270,21 @@ def test_every_generated_secret_is_git_ignored(tmp_path):
     )
     not_ignored = [ln.split("\t", 1)[1] for ln in check.stdout.splitlines() if ln.startswith("::")]
     assert not_ignored == []
+
+
+def test_message_subjects_bind_the_sender_with_and_without_the_legacy_format(tmp_path):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    assert run(hub, "claude").returncode == 0
+    publish, _, _ = user_permissions((hub / "auth.conf").read_text(), "claude")
+    assert [p for p in publish if p.startswith("cpeer.msg.")] == [
+        "cpeer.msg.*.*.claude.*",
+        "cpeer.msg.*.*.claude",
+    ]
+    human, _, _ = user_permissions((hub / "auth.conf").read_text(), "human")
+    assert {"$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"} <= set(human)
+    assert run(hub, "claude", "--no-legacy-subjects").returncode == 0
+    for user in ("claude", "human"):
+        publish, _, _ = user_permissions((hub / "auth.conf").read_text(), user)
+        assert [p for p in publish if p.startswith("cpeer.msg.")] == [f"cpeer.msg.*.*.{user}.*"]

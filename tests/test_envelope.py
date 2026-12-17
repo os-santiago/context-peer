@@ -107,13 +107,41 @@ def test_decode_rejects_garbage_and_invalid_json_objects():
         envelope.decode(json.dumps({"id": "x"}).encode())
 
 
-def test_subject_rejects_wildcards_and_carries_sender():
+def test_subject_rejects_wildcards_and_carries_sender_and_recipient():
+    for bad in (("proj", ">", "claude", "codex"), ("proj", "t", "*", "codex"), ("proj", "t", "claude", ">")):
+        with pytest.raises(ValidationError):
+            envelope.subject(*bad)
     with pytest.raises(ValidationError):
-        envelope.subject("proj", ">", "claude")
+        envelope.subject("proj", "t", "claude", envelope.BROADCAST_TOKEN)  # '_all' is not an agent id
+    assert envelope.subject("proj", "t-1", "claude", "codex") == "cpeer.msg.proj.t-1.claude.codex"
+    assert envelope.subject("proj", "t-1", "claude", "*") == "cpeer.msg.proj.t-1.claude._all"
+    assert envelope.legacy_subject("proj", "t-1", "claude") == "cpeer.msg.proj.t-1.claude"
+    assert envelope.thread_filter("proj", "t-1") == "cpeer.msg.proj.t-1.>"  # both formats
+
+
+def test_inbox_filters_select_own_and_broadcast_subjects_only():
+    assert envelope.inbox_filters("codex") == ["cpeer.msg.*.*.*.codex", "cpeer.msg.*.*.*._all"]
+    assert envelope.legacy_filter() == "cpeer.msg.*.*.*"
+
+
+def test_decode_checks_the_recipient_token():
+    env = make()  # claude -> codex
+    data = envelope.encode(env)
+    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude.codex") == env
+    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude") == env  # format 1 still read
+    for subject in (
+        "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude.antigravity",  # addressed to codex, filed for another
+        "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude._all",
+        "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude.codex.extra",
+        "cpeer.msg.ai-sdlc.ai-sdlc-1405.codex.claude",
+    ):
+        with pytest.raises(ValidationError, match="does not match its subject"):
+            envelope.decode(data, subject)
+    broadcast = make(to="*")
+    data = envelope.encode(broadcast)
+    assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude._all") == broadcast
     with pytest.raises(ValidationError):
-        envelope.subject("proj", "t", "*")
-    assert envelope.subject("proj", "t-1", "claude") == "cpeer.msg.proj.t-1.claude"
-    assert envelope.thread_filter("proj", "t-1") == "cpeer.msg.proj.t-1.*"
+        envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude.codex")
 
 
 @pytest.mark.parametrize(

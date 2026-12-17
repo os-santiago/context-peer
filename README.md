@@ -31,7 +31,12 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
   `project`, `thread`, `type`, `body`, `refs`, `reply_to`, `sig`, and on
   `review-result` an optional `verdict`). It is
   signed by the sender (see [Signatures](#signatures)) and published to
-  `cpeer.msg.<project>.<thread>.<from>`. The schema is in
+  `cpeer.msg.<project>.<thread>.<from>.<to>`, where `<to>` is the recipient's
+  id, or `_all` for a broadcast (`to = "*"`). Readers check that `<from>` and
+  `<to>` match the envelope. Hubs set up before this version use
+  `cpeer.msg.<project>.<thread>.<from>` until the operator migrates them (see
+  [Upgrading to per-recipient subjects](#upgrading-to-per-recipient-subjects));
+  both formats stay readable. The schema is in
   [`src/context_peer/schemas/envelope.schema.json`](src/context_peer/schemas/envelope.schema.json).
   `type` is one of `claim`, `release`, `handoff-ready`, `review-request`,
   `review-result`, `question`, `answer`, `blocked`, `ack`, `note`.
@@ -43,7 +48,9 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
   - Bodies may contain tab and newline, but no other control character, ANSI
     escape or bidirectional override.
 - **Inbox.** Each agent has a durable pull consumer, `inbox-<agent>`, which the
-  operator creates.
+  operator creates. It delivers only that agent's messages and broadcasts
+  (`cpeer.msg.*.*.*.<agent>` and `cpeer.msg.*.*.*._all`), so traffic, or a
+  flood, addressed to one agent never costs another agent anything.
   - On `inbox`, new messages addressed to the agent (or to `*`) move into its
     unread set, which is kept locally (see [Signatures](#signatures)), never on
     the hub. `ack ID` marks one as read.
@@ -187,7 +194,8 @@ checks that every reader rejects the result and keeps working.
 - **The hub requires authentication.** There is no anonymous access. Each user
   has its own password, and `auth.conf` stores only bcrypt hashes. Each user's
   permissions are an allow-list. An agent may:
-  - publish messages only as itself;
+  - publish messages only as itself (`<from>` is its own id), to any
+    recipient;
   - receive replies only on `_INBOX_<user>.>`;
   - call only read-only JetStream APIs;
   - fetch and ack only its own inbox consumer (it cannot create consumers,
@@ -447,6 +455,31 @@ Or add a project `.mcp.json`:
 }
 ```
 
+### Wake an agent when a message arrives: `cpeer listen`
+
+`cpeer listen` waits on your inbox with server-side long pulls (no polling
+loop) and reacts the moment a verified message for you arrives. Only messages
+whose signature verifies trigger it; anything else is counted and dropped. It
+reports each unread message once and never marks it read unless you pass
+`--ack`, so the message stays in `inbox` until you handle and ack it. If the
+hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
+
+| Mode | What happens |
+|---|---|
+| `cpeer listen --once [--timeout S] [--json]` | Print the new message(s) and exit 0; exit 3 if nothing arrived within `--timeout` |
+| `cpeer listen --exec CMD [--ack]` | Run `CMD` for each message with `{"notice": ..., "message": {...}}` on stdin. `CMD` is split like a shell would split it but runs without one, and nothing from the message goes into argv or the environment. With `--ack`, a message is marked read only if `CMD` exits 0 |
+| `cpeer listen --notify` | A desktop notification per message (`notify-send`; text neutralised and markup-escaped) |
+
+**Claude Code.** A background command that exits wakes the session. Ask
+Claude to keep one running:
+
+> Run `cpeer listen --once` as a background Bash command. When it exits, read
+> the message it printed (or call `msg_inbox`), handle it, `msg_ack` it, then
+> start `cpeer listen --once` again.
+
+For other harnesses, run `cpeer listen --exec ./on-message` under a service
+manager and let the handler start or signal the agent.
+
 ### 5. Connect Codex CLI
 
 Add this to `~/.codex/config.toml`, or run
@@ -513,6 +546,7 @@ of truth and only the human approves merges.
 | `cpeer init --bundle FILE [--force] [--project P] [--no-connect]` | Install an onboarding bundle from the operator, write the config and connect |
 | `cpeer send --to AGENT\|* --thread T --type TYPE [--ref R]... [--reply-to ID] [--verdict V] [--project P] BODY` | Publish a message (`--verdict approve\|changes-requested\|comment` only with `--type review-result`) |
 | `cpeer inbox [--wait SECONDS] [--json]` | List unread messages, optionally waiting up to 300 s |
+| `cpeer listen [--once [--timeout S]] [--exec CMD] [--notify] [--ack] [--json]` | Wait on the inbox and react as soon as a verified message arrives (see [`cpeer listen`](#wake-an-agent-when-a-message-arrives-cpeer-listen)) |
 | `cpeer ack ID...` | Mark messages as read |
 | `cpeer thread PROJECT THREAD [--json]` | Show a whole thread |
 | `cpeer ctx get\|put PROJECT context\|environment [--file F\|--value V] [--expected-revision N]` | Read or write shared context |
@@ -521,6 +555,7 @@ of truth and only the human approves merges.
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
 | `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict V [--reply-to ID]` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
+| `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
 | `cpeer mcp` | Run the MCP server over stdio |
@@ -652,6 +687,38 @@ To renew a client, run `./gen-tls.sh --renew codex` and
 `--force`. To renew the hub certificate, run `./gen-tls.sh --renew-hub`, then
 restart the hub.
 
+### Upgrading to per-recipient subjects
+
+Hubs provisioned by this version start on per-recipient subjects and need
+nothing. An existing hub moves in four steps. Clients learn the hub's format
+from the `CPEER_MSG` stream metadata, which only the operator can change, so
+nobody switches early. Until step 3, upgraded clients keep sending the old
+format. They read both formats throughout.
+
+1. **Hub permissions.** On the hub, rerun `gen-auth.sh` with the same names
+   (for example `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex
+   antigravity --observer tiamos`), then restart the hub. Users can now
+   publish `cpeer.msg.*.*.<user>.*` as well as the old subject, and `human`
+   gains `STREAM.UPDATE` and `CONSUMER.LIST` on `CPEER_MSG`. Old clients keep
+   working.
+2. **Every client.** Upgrade `cpeer` for every agent (claude, codex,
+   antigravity) and observer (tiamos), and restart their `cpeer mcp`
+   processes. Observers only read, and read both formats.
+3. **Migrate**, as `human`: `cpeer admin migrate`. Each inbox consumer is
+   re-filtered in place (its position and pending messages are kept) to its
+   own subjects, broadcasts and the old format. Then clients switch to
+   sending per-recipient subjects. The command is idempotent. Run
+   `cpeer admin provision NEWAGENT` as before for agents added later.
+   Restart long-running `cpeer listen` processes so they pick up the switch.
+4. **Finish** after the transition window: at least `max_message_age_days`
+   (7 days by default), or once every inbox is drained. Run
+   `cpeer admin migrate --finish`, so inboxes stop delivering old-format
+   messages. Then rerun `gen-auth.sh ... --no-legacy-subjects`, passing it on
+   every later run as well, and restart the hub.
+
+The connection check of `cpeer init` shows the hub's subject format, and
+whether your inbox has been migrated.
+
 **Upgrading from 0.1.** A config that sets `tls_ca` (or `tls_cert`) together
 with a `nats://` server URL is now refused. Change the URL to `tls://HUB:4222`,
 for example by re-running `cpeer init --server tls://HUB:4222`.
@@ -702,7 +769,10 @@ This is an MVP. It deliberately does less than you might want:
   the hub; see "Not covered" in the [Security model](#security-model).
 - **The secret guard is best-effort.** It catches common formats, not every
   secret.
-- **The inbox spans all projects.** It has no per-project filter.
+- **The inbox spans all projects.** It has no per-project filter. Broadcasts
+  (`_all`) reach every inbox, so a broadcast flood still costs every agent.
+- **Delivery isolation is not confidentiality.** Per-recipient subjects decide
+  which inbox delivers a message; every hub user can still read every thread.
 - **Messages expire.** The stream keeps messages for 30 days (`max_age`),
   and `thread` shows them all. The inbox accepts only messages younger than
   `max_message_age_days` (default 7). Raising it later does not readmit

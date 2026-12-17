@@ -11,7 +11,8 @@
 #   meaning, the only one that may write <project>.context, and the only one that may
 #   create the stream, buckets and inbox consumers (`cpeer admin provision`). Run it
 #   under a different Unix user or machine than any agent, so no agent can read its file.
-# * Every user may publish messages only as itself (cpeer.msg.*.*.<user>), receive replies
+# * Every user may publish messages only as itself (cpeer.msg.*.*.<user>.<to>; also the
+#   format-1 cpeer.msg.*.*.<user> until --no-legacy-subjects), receive replies
 #   only on _INBOX_<user>.>, read and ack only its own inbox consumer, and write only its
 #   own presence, handoff and decision keys, plus <project>.environment.
 # * Every identity also gets an Ed25519 signing key (`signing_key` in its credentials file).
@@ -31,7 +32,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-usage() { echo "usage: $0 AGENT... [--observer NAME]..." >&2; exit 2; }
+usage() { echo "usage: $0 AGENT... [--observer NAME]... [--no-legacy-subjects]" >&2; exit 2; }
 [ "$#" -ge 1 ] || usage
 
 HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34"
@@ -62,6 +63,10 @@ add_agent() {
   [ "$1" != "human" ] || { echo "'human' is reserved for the operator; it is always generated" >&2; exit 2; }
   case " $agents " in *" $1 "*) ;; *) agents="$agents $1" ;; esac
 }
+# Format-1 message subjects (cpeer.msg.<p>.<t>.<from>) stay publishable until the operator ends the
+# migration to per-recipient subjects (cpeer admin migrate --finish) and reruns with
+# --no-legacy-subjects. Pass that flag on every later run.
+legacy_subjects=1
 observers=""
 add_observer() {
   valid_id "$1" || { echo "invalid id: '$1' (lowercase letters, digits, - or _; max 64)" >&2; exit 2; }
@@ -79,6 +84,7 @@ done
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --observer) [ "$#" -ge 2 ] || usage; add_observer "$2"; shift 2 ;;
+    --no-legacy-subjects) legacy_subjects=""; shift ;;
     -*) echo "unknown option: $1" >&2; usage ;;
     *) add_agent "$1"; shift ;;
   esac
@@ -140,6 +146,8 @@ user_block() {
     '$2'*) ;;
     *) echo "bcrypt hashing failed for $u" >&2; exit 1 ;;
   esac
+  legacy_allow=""
+  [ -z "$legacy_subjects" ] || legacy_allow=" \"cpeer.msg.*.*.$u\","
   cat <<CONF
     {
       user: "$u"
@@ -149,7 +157,7 @@ user_block() {
           # Allow-list only. No consumer creation (a consumer's delivery subject is not checked
           # against publish permissions), no deletes or purges, nothing of other users.
           allow: [
-            "cpeer.msg.*.*.$u",
+            "cpeer.msg.*.*.$u.*",$legacy_allow
             "\$JS.API.INFO", "\$JS.API.STREAM.INFO.*", "\$JS.API.STREAM.MSG.GET.*", "\$JS.API.DIRECT.GET.>",
             "\$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-$u",
             "\$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-$u",
@@ -240,7 +248,8 @@ HUMAN_EXTRA=',
             "$JS.API.STREAM.CREATE.KV_CPEER_LOG",
             "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",
-            "$JS.API.CONSUMER.DELETE.CPEER_MSG.*"'
+            "$JS.API.CONSUMER.DELETE.CPEER_MSG.*",
+            "$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"'
 
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp" "$trusted"' EXIT

@@ -36,6 +36,9 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 SIG_RE = re.compile(r"[A-Za-z0-9+/]{86}==")
 TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
 SUBJECT_PREFIX = "cpeer.msg"
+# Recipient token of a broadcast (to = '*'). Not a valid agent id (ids start with [a-z0-9]), so it
+# can never collide with an agent's own subjects.
+BROADCAST_TOKEN = "_all"  # noqa: S105 - a subject token, not a secret
 
 
 @lru_cache(maxsize=1)
@@ -112,13 +115,40 @@ def utc_now() -> str:
 
 
 def thread_filter(project: str, thread: str) -> str:
-    """Wildcard subject matching every message of a thread, whoever sent it."""
-    return f"{SUBJECT_PREFIX}.{check_token(project, 'project')}.{check_token(thread, 'thread')}.*"
+    """Wildcard subject matching every message of a thread, whoever sent it, in either subject
+    format (``...<thread>.<from>`` and ``...<thread>.<from>.<to>``)."""
+    return f"{SUBJECT_PREFIX}.{check_token(project, 'project')}.{check_token(thread, 'thread')}.>"
 
 
-def subject(project: str, thread: str, sender: str) -> str:
-    """Publish subject. The sender is the last token so that hub permissions can bind it to the user."""
-    return thread_filter(project, thread)[:-1] + check_agent(sender, "sender")
+def recipient_token(to: str) -> str:
+    """Last subject token for a recipient: its agent id, or BROADCAST_TOKEN for '*'."""
+    return BROADCAST_TOKEN if to == "*" else check_agent(to, "recipient")
+
+
+def subject(project: str, thread: str, sender: str, to: str) -> str:
+    """Publish subject ``cpeer.msg.<project>.<thread>.<from>.<to>``. Hub permissions bind <from> to
+    the publishing user; inbox consumers filter on <to>, so a message reaches only its recipient's
+    inbox (or every inbox for a broadcast)."""
+    return f"{legacy_subject(project, thread, sender)}.{recipient_token(to)}"
+
+
+def legacy_subject(project: str, thread: str, sender: str) -> str:
+    """Subject format 1 (``cpeer.msg.<project>.<thread>.<from>``), sent by clients before the hub
+    moved to per-recipient subjects, and still read."""
+    return (
+        f"{SUBJECT_PREFIX}.{check_token(project, 'project')}.{check_token(thread, 'thread')}."
+        f"{check_agent(sender, 'sender')}"
+    )
+
+
+def inbox_filters(agent: str) -> list[str]:
+    """Subjects an agent's inbox consumer delivers in subject format 2: its own and broadcasts."""
+    return [f"{SUBJECT_PREFIX}.*.*.*.{check_agent(agent)}", f"{SUBJECT_PREFIX}.*.*.*.{BROADCAST_TOKEN}"]
+
+
+def legacy_filter() -> str:
+    """Every format-1 message (5 tokens) and none of format 2 (6 tokens): the filters may coexist."""
+    return f"{SUBJECT_PREFIX}.*.*.*"
 
 
 def build(
@@ -174,16 +204,18 @@ def loads_strict(data: bytes) -> Any:
 def decode(data: bytes, subject_name: str | None = None) -> dict[str, Any]:
     """Parse and validate a received envelope.
 
-    When the subject is given it must equal ``cpeer.msg.<project>.<thread>.<from>``. The hub only lets
-    a user publish on subjects ending in its own id, so this check is what makes ``from`` trustworthy.
+    When the subject is given it must equal ``cpeer.msg.<project>.<thread>.<from>.<to>`` (or the
+    format-1 ``cpeer.msg.<project>.<thread>.<from>``). The hub only lets a user publish on subjects
+    whose <from> token is its own id, so this check is what makes ``from`` trustworthy; <to> must
+    name the envelope's recipient, so a message cannot sit in one inbox while addressed to another.
     """
     env = loads_strict(data)
     validate(env)
     if subject_name is not None:
-        expected = f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}.{env['from']}"
-        if subject_name != expected:
+        base = f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}.{env['from']}"
+        if subject_name not in (base, f"{base}.{recipient_token(env['to'])}"):
             raise ValidationError(
-                "envelope does not match its subject (sender, project or thread differ; "
+                "envelope does not match its subject (sender, recipient, project or thread differ; "
                 "possible impersonation)"
             )
     return env

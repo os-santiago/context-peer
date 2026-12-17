@@ -329,7 +329,7 @@ async def test_a_verdict_is_signed_and_old_readers_reject_it_safely(make_peer, r
         # Tampering: the same signature over a different verdict does not verify.
         forged = {k: v for k, v in sent.items() if not k.startswith("_")}
         forged["verdict"] = "changes-requested"
-        subject = envelope.subject(project, "t1", codex.cfg.agent)
+        subject = envelope.subject(project, "t1", codex.cfg.agent, claude.cfg.agent)
         assert not claude._verify_msg(forged, subject, fresh=False)
         # An old reader: same schema without the field (additionalProperties stays false).
         old = json.loads(json.dumps(envelope.schema()))
