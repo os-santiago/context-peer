@@ -168,16 +168,41 @@ CONF
 # Read-only: the JetStream API requests that read the context-peer streams, and replies.
 # Same subjects the client uses: STREAM.INFO (KV key lists, bucket binding), DIRECT.GET.<stream>.>
 # (KV gets), STREAM.MSG.GET (messages and history by sequence). Nothing else.
+# An observer's file may hold only user and password. With python3 (3.11+) the file is parsed as
+# TOML, so every spelling of a key counts (bare, quoted, escaped like "signing\u005fkey"). Without
+# it, every line must be exactly as this script writes it.
+observer_keys_ok() {
+  if python3 -c 'import tomllib' 2>/dev/null; then
+    status=0
+    python3 - "$1" <<'PY' || status=$?
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as fh:
+        keys = set(tomllib.load(fh))
+except (OSError, tomllib.TOMLDecodeError):
+    sys.exit(3)
+sys.exit(2 if "signing_key" in keys else (0 if keys <= {"user", "password"} else 4))
+PY
+  elif grep -Evq '^(user|password) = "[^"\\]*"$' "$1"; then
+    status=4
+  else
+    status=0
+  fi
+  case "$status" in
+    0) ;;
+    2) echo "$1 has a signing_key; observers never sign. Remove that line and rerun" >&2; exit 1 ;;
+    3) echo "$1 is not valid TOML" >&2; exit 1 ;;
+    *) echo "$1 may hold only user and password; remove anything else and rerun" >&2; exit 1 ;;
+  esac
+}
+
 observer_block() {
   o="$1"; creds="observers/$o.toml"
   if [ ! -s "$creds" ]; then
     printf 'user = "%s"\npassword = "%s"\n' "$o" "$(gen_password)" > "$creds"
     echo "created $creds" >&2
   fi
-  # Any TOML spelling of the key: bare or quoted, with or without spaces.
-  if grep -Eq "^[[:space:]]*[\"']?signing_key[\"']?[[:space:]]*=" "$creds"; then
-    echo "$creds has a signing_key; observers never sign. Remove that line and rerun" >&2; exit 1
-  fi
+  observer_keys_ok "$creds"
   pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
   [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
   hash=$(bcrypt "$pass")

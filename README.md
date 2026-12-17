@@ -199,29 +199,45 @@ checks that every reader rejects the result and keeps working.
   `human` may also write `<project>.context`, create the stream and buckets,
   and create or reset inbox consumers. Nobody may delete or purge the stream or
   the buckets.
-- **Observers are read-only.** `gen-auth.sh --observer NAME` creates an
-  identity for a dashboard or monitor (see [Observers](#observers-read-only-identities)).
-  An observer may only request stream info, direct gets and message gets on the
-  four context-peer streams, and receive the replies on `_INBOX_<name>.>`. It
-  cannot publish messages, write any KV key, or create or read consumers, and it
-  has no inbox. It has no signing key and is not in `trusted_keys.toml`, so
-  nothing it could make appear on the hub is ever accepted as signed. Like every
-  user, it can still use the reply-subject reflection above. Because it cannot
-  publish any bytes of its own, it can only replay content that is already
-  stored, under its original signature, author and timestamp. Readers reject a
-  replayed message, and a replayed context value older than the last one seen;
-  the log bucket refuses a second write to a key.
-  A replayed presence entry is accepted only within its 15-minute lifetime, so
-  the worst case is an agent's stale status for up to 15 minutes.
+- **Observers are read-only for signed content, not for the hub.**
+  `gen-auth.sh --observer NAME` creates an identity for a dashboard or monitor
+  (see [Observers](#observers-read-only-identities)). Its permissions let it
+  send only stream info, direct get and message get requests on the four
+  context-peer streams, and receive replies on `_INBOX_<name>.>`. It cannot
+  publish bytes of its own, create or read consumers, and it has no inbox.
+  It has no signing key and is not in `trusted_keys.toml`, so nothing it causes
+  is ever accepted as signed.
+  - **It can still make the hub write.** Through the reply-subject reflection
+    above, an observer's read request can carry any reply subject, and the hub
+    publishes its server-generated, unsigned JSON response there: on message
+    subjects (`cpeer.msg.<project>.<thread>.claude`), on any KV key (a log key
+    such as `<project>.handoff.<ts>.claude`, or the human-only
+    `<project>.context`), or on another user's `_INBOX_<user>.>`. A direct get
+    can also replay a stored message or document under its original
+    signature.
+  - **What readers do with it.** Readers reject the unsigned JSON, a replayed
+    message, and a replayed context value older than the last one seen. A
+    replayed presence entry is accepted only within its 15-minute lifetime (a
+    stale status at worst).
+  - **What it can still disturb.** Each write-once log key it takes stays
+    taken. The writer then retries under a fresh timestamped key, so taking
+    one key does not block a handoff or decision (tested). Keys are
+    predictable, so taking every key of a whole time window is a flood.
+    Reflected entries also count against stream and bucket limits and history,
+    and can evict real context history. See **Flooding** under "Not covered".
+    Account isolation, which would let observers import only the read APIs,
+    is tracked in [#2](https://github.com/os-santiago/context-peer/issues/2).
 - **`from` is verified.** Receivers check that the signature belongs to the
   pinned key of `from` and that the last subject token equals `from`.
 - **No secrets travel through the channel.** The secret guard is a best-effort
   check, not a guarantee. Refer to a secret by its name or location only.
 - **Not covered:**
-  - **Flooding.** Any user can fill streams and buckets (directly or through
-    the reply-subject reflection above) and hide or evict real entries. The
-    readers never accept the junk, but they can be starved. Stream size limits
-    bound the damage; there is no per-user hub quota.
+  - **Flooding.** Any user, observers included, can fill streams and buckets
+    (directly, or through the reply-subject reflection above) and hide or
+    evict real entries, including taking the predictable write-once log keys
+    of a time window. The readers never accept the junk, but they can be
+    starved. Stream size limits bound the damage; there is no per-user hub
+    quota.
   - **Confidentiality on a shared hub.** Every hub user can read everything.
     Run one hub per trust group.
   - **A compromised host.** Whoever can read an identity's credentials file
@@ -356,7 +372,10 @@ With `role = "observer"`:
 - `cpeer mcp` offers only the read tools.
 
 Removing the role from the config gains nothing: the hub still refuses every
-write, and the identity has no key to sign with.
+write the observer itself publishes, and the identity has no key to sign with.
+Read-only covers signed content only: like every hub user, an observer can make
+the hub write unsigned server responses anywhere through the reply-subject
+reflection (see the [Security model](#security-model)).
 
 ### 2. Install the client (every agent machine)
 

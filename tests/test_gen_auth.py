@@ -163,6 +163,7 @@ def test_an_observer_file_with_a_signing_key_is_refused(tmp_path):
         '  signing_key = "x"',
         '"signing_key" = "x"',
         "'signing_key'='x'",
+        '"signing\\u005fkey" = "x"',
     ],
 )
 def test_every_toml_spelling_of_a_signing_key_is_refused(tmp_path, line):
@@ -186,3 +187,86 @@ def test_an_observer_only_hub_is_generated(tmp_path):
     assert (hub / "observers" / "tiamos.toml").stat().st_mode & 0o777 == 0o600
     assert (hub / "auth.conf").stat().st_mode & 0o777 == 0o600
     assert sorted(tomllib.loads((hub / "trusted_keys.toml").read_text())) == ["human"]
+
+
+def _run_without_python(hub, tmp_path, *args):
+    fake = tmp_path / "bin"
+    fake.mkdir(exist_ok=True)
+    (fake / "python3").write_text("#!/bin/sh\nexit 1\n")  # no usable python3 / tomllib
+    (fake / "python3").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "CPEER_HUMAN_DIR"}
+    env["PATH"] = f"{fake}:{env['PATH']}"
+    return subprocess.run(
+        [str(hub / "gen-auth.sh"), *args], env=env, capture_output=True, text=True, timeout=300
+    )
+
+
+@pytest.mark.parametrize("parser", ["tomllib", "line format"])
+@pytest.mark.parametrize(
+    "line, error",
+    [
+        ('signing_key = "x"', "observers never sign|only user and password"),
+        ('"signing\\u005fkey" = "x"', "observers never sign|only user and password"),
+        ('role = "agent"', "only user and password"),
+    ],
+)
+def test_an_observer_file_may_hold_only_user_and_password(tmp_path, parser, line, error):
+    """Without python3 3.11+ every line must be exactly as the script writes it."""
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    assert run(hub, "claude", "--observer", "tiamos").returncode == 0
+    cred = hub / "observers" / "tiamos.toml"
+    clean = cred.read_text()
+    cred.write_text(clean + line + "\n")
+
+    def again():
+        return run(hub, "claude") if parser == "tomllib" else _run_without_python(hub, tmp_path, "claude")
+
+    result = again()
+    assert result.returncode == 1 and re.search(error, result.stderr)
+    cred.write_text(clean)
+    ok = again()
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_every_generated_secret_is_git_ignored(tmp_path):
+    """Everything gen-auth.sh and gen-tls.sh write into deploy/ (credentials, observers, operator,
+    auth.conf, trusted keys, PKI) is ignored by the repository's .gitignore."""
+    repo = SCRIPT.parent.parent
+    git = shutil.which("git")
+    if git is None or not (repo / ".git").exists():
+        pytest.skip("needs git and the repository checkout")
+    tracked = set(
+        subprocess.run(
+            [git, "-C", str(repo), "ls-files", "deploy"], capture_output=True, text=True
+        ).stdout.split()
+    )
+    hub = tmp_path / "deploy"
+    hub.mkdir()
+    for rel in tracked:
+        dest = tmp_path / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / rel, dest)
+    assert run(hub, "claude", "--observer", "tiamos").returncode == 0
+    tls = subprocess.run(
+        [str(hub / "gen-tls.sh"), "--ip", "127.0.0.1", "human", "claude", "tiamos"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert tls.returncode == 0, tls.stderr
+    generated = sorted(
+        str(p.relative_to(tmp_path))
+        for p in hub.rglob("*")
+        if p.is_file() and str(p.relative_to(tmp_path)) not in tracked
+    )
+    assert any(p.startswith("deploy/observers/") for p in generated)
+    assert any(p.startswith("deploy/secrets/") for p in generated)
+    check = subprocess.run(
+        [git, "-C", str(repo), "check-ignore", "--no-index", "--verbose", "--non-matching", *generated],
+        capture_output=True,
+        text=True,
+    )
+    not_ignored = [ln.split("\t", 1)[1] for ln in check.stdout.splitlines() if ln.startswith("::")]
+    assert not_ignored == []

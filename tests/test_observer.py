@@ -268,3 +268,39 @@ async def test_raw_connection_with_observer_credentials_gets_only_its_inbox(proj
             await js.stream_info(STREAM)
     finally:
         await nc.close()
+
+
+async def test_reflection_writes_unsigned_json_but_a_squatted_log_key_does_not_block_writes(
+    seeded, project, monkeypatch
+):
+    """Read-only holds for signed content only. NATS does not check a request's reply subject
+    against publish permissions, so an observer can make the hub publish server-generated JSON
+    (here a stream-info response) on any subject, including a log key the next handoff of claude
+    would use. Readers reject it (unsigned), and the writer moves on to a fresh key."""
+    import context_peer.client as client_mod
+
+    obs, _ = seeded
+    squatted_ts = "20991231T235959000Z"
+    squatted = f"{project}.handoff.{squatted_ts}.claude"
+    for target in (f"$KV.{LOG_BUCKET}.{squatted}", f"$KV.{CTX_BUCKET}.{project}.context"):
+        await obs.nc.publish(f"$JS.API.STREAM.INFO.{STREAM}", b"", reply=target)
+    await obs.nc.flush()
+    await asyncio.sleep(0.5)
+    raw = await obs.js_short.get_msg(f"KV_{LOG_BUCKET}", subject=f"$KV.{LOG_BUCKET}.{squatted}", direct=True)
+    assert b'"type":"io.nats.jetstream.api.v1.stream_info_response"' in raw.data  # the key is taken
+
+    stamps = iter([squatted_ts])
+    real = client_mod._key_timestamp
+    monkeypatch.setattr(client_mod, "_key_timestamp", lambda: next(stamps, None) or real())
+    claude = await connect("claude", project)
+    try:
+        key = await claude.handoff_write(project, HANDOFF.replace("observer test", "after the squat"))
+    finally:
+        await claude.close()
+    assert key != squatted and key.endswith(".claude")
+    obs.rejected.clear()
+    latest_key, text = await obs.handoff_latest(project)
+    assert latest_key == key and "after the squat" in text
+    value, _ = await obs.ctx_get(project, "context")
+    assert value == "observer context"  # the human's signed value, not the reflected JSON
+    assert obs.rejected  # the reflected documents were seen and refused
