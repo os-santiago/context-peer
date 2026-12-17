@@ -280,11 +280,24 @@ CPEER_CONFIG=~/.config/context-peer/human.toml cpeer init --server nats://HUB:42
 CPEER_CONFIG=~/.config/context-peer/human.toml cpeer admin provision claude codex
 ```
 
-Then remove `human/human.toml` from the hub directory, or keep it in a
-directory only the operator can read.
+`gen-auth.sh` needs the operator's credential again whenever it runs, under
+the name `human.toml`. Keep a backup with that name in a directory only the
+operator can read, then remove `human/human.toml` from the hub directory:
 
-To add an agent later, run `CPEER_HUMAN_DIR=DIR ./gen-auth.sh newagent`, with
-`DIR` the protected directory that holds the operator's existing `human.toml`.
+```bash
+mkdir -p -m 700 ~/cpeer-operator
+install -m 600 human/human.toml ~/cpeer-operator/human.toml
+rm human/human.toml
+```
+
+Do not use `~/.config/context-peer` for this: its `human.toml` is the client
+configuration, which holds no password, so `gen-auth.sh` would stop with
+`cannot read password`.
+
+To add an agent later, run `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh newagent`
+from the operator's account. The directory must hold the operator's existing
+credential as `human.toml` (a copy of
+`~/.config/context-peer/human-credentials.toml` with that name works too).
 Without it, `gen-auth.sh` stops rather than generating a new operator identity
 that would lock the operator out. Then restart the hub, redistribute
 `trusted_keys.toml`, and run `cpeer admin provision newagent`. If an agent's inbox consumer breaks, run
@@ -478,7 +491,8 @@ This is an MVP. It deliberately does less than you might want:
 - **The inbox spans all projects.** It has no per-project filter.
 - **Messages expire.** The stream keeps messages for 30 days (`max_age`),
   and `thread` shows them all. The inbox accepts only messages younger than
-  `max_message_age_days` (default 7).
+  `max_message_age_days` (default 7). Raising it later does not readmit
+  messages older than the window the client last pruned with.
 - **Unread state is per machine.** It lives in the local state directory.
   Losing it loses the unread markers, not the messages: use `thread`.
 - **No tombstones for `CPEER_LOG`.** A junk entry stays in the append-only

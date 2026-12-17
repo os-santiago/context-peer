@@ -146,3 +146,72 @@ def test_limitation_shared_clock_glitch_reopens_replay(tmp_path):
     st.mark_read("during-glitch")
     st.prune(glitch)
     assert st.seen("approved-once")  # fails today: the id was forgotten while still acceptable
+
+
+def test_raising_the_retention_does_not_reopen_replay_of_pruned_ids(tmp_path):
+    """M-B (CWE-294): ids forgotten under a 7-day window stay refused after the window is raised
+    to 14 days; the floor never drops below a bound that was already pruned."""
+    day = 86400
+    now = time.time()
+    st = state.LocalState("codex", tmp_path, retention_seconds=7 * day, skew_seconds=600)
+    st.db.execute("UPDATE meta SET v = ? WHERE k = 'floor'", (now - 30 * day,))  # state created long ago
+    st.add_unread("approval", "human", now - 9 * day, "s", MSG)
+    st.mark_read("approval")
+    st.add_unread("recent", "claude", now, "s", MSG)
+    st.prune(now)
+    assert not st.seen("approval")  # forgotten under the 7-day window
+    st.close()
+    wider = state.LocalState("codex", tmp_path, retention_seconds=14 * day, skew_seconds=600)
+    assert wider.floor(now + 60) > now - 9 * day  # the reflected copy is still older than the floor
+    wider._last_prune = 0
+    wider.prune(now + 120)  # pruning under the wider window keeps the stricter bound
+    assert wider.floor(now + 180) > now - 9 * day
+
+
+def test_a_pruning_mark_never_refuses_fresh_messages(tmp_path):
+    """The pruning clamp still bounds a mark written with the clock ahead (L1)."""
+    day = 86400
+    now = time.time()
+    st = state.LocalState("codex", tmp_path, retention_seconds=7 * day)
+    st.db.execute("UPDATE meta SET v = ? WHERE k = 'floor'", (now - 30 * day,))
+    st.db.execute("INSERT INTO meta (k, v) VALUES ('pruned_before', ?)", (now + 365 * day,))
+    st.db.execute("INSERT INTO meta (k, v) VALUES ('prune_retention', ?)", (7 * day,))
+    assert st.floor(now) <= now - 7 * day + 1
+
+
+class _FailingConnection:
+    """Wraps a connection; fails one statement and, like SQLite on SQLITE_FULL, may roll back itself."""
+
+    def __init__(self, real, fail_on, auto_rollback):
+        self.real, self.fail_on, self.auto_rollback = real, fail_on, auto_rollback
+
+    def execute(self, sql, *args):
+        if sql.startswith(self.fail_on):
+            if self.auto_rollback:
+                self.real.execute("ROLLBACK")
+            raise state.sqlite3.OperationalError("database or disk is full")
+        return self.real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+@pytest.mark.parametrize("auto_rollback", [True, False])
+@pytest.mark.parametrize("operation", ["add_unread", "prune"])
+def test_a_failed_write_reports_the_original_error(tmp_path, operation, auto_rollback):
+    st = state.LocalState("codex", tmp_path, retention_seconds=60, skew_seconds=0)
+    now = time.time()
+    st.add_unread("old", "claude", now - 3600, "s", MSG)
+    st.mark_read("old")
+    real = st.db
+    st.db = _FailingConnection(
+        real, "INSERT OR IGNORE" if operation == "add_unread" else "DELETE", auto_rollback
+    )
+    with pytest.raises(StateError, match="disk is full"):
+        if operation == "add_unread":
+            st.add_unread("new", "claude", now, "s", MSG)
+        else:
+            st.prune(now)
+    assert not real.in_transaction
+    st.db = real
+    assert st.seen("old") and not st.seen("new")

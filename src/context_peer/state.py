@@ -17,6 +17,7 @@ copy of its message could still be accepted. Two floors cover what the table can
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import sqlite3
@@ -104,15 +105,29 @@ class LocalState:
         row = self.db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
         return row[0] if row else 0.0
 
+    def _rollback(self) -> None:
+        """Undo an open transaction without hiding the error that caused the undo. SQLite may already
+        have rolled back on its own (for example on SQLITE_FULL), and a failing ROLLBACK must not
+        replace the original cause in the report."""
+        if not self.db.in_transaction:
+            return
+        with contextlib.suppress(sqlite3.Error):
+            self.db.execute("ROLLBACK")
+
     @_db_errors
     def floor(self, now: float | None = None) -> float:
         """Messages signed before this time are refused. Both stored marks are clamped when read, so
         one run with a clock far ahead cannot make the client refuse every new message until the
-        clock catches up: the creation mark never exceeds now, the pruning mark never exceeds
-        now minus the retention window."""
+        clock catches up: the creation mark never exceeds now, the pruning mark never exceeds now
+        minus the shortest retention window ever used to prune.
+
+        The pruning clamp uses that stored window, not the current setting: raising
+        max_message_age_days must not lower the floor below ids already forgotten, or their
+        reflected copies would be accepted again. A pruning mark written before that window was
+        stored is clamped at now only."""
         now = time.time() if now is None else now
         created = min(self._meta("floor"), now)
-        pruned = min(self._meta("pruned_before"), now - self.retention)
+        pruned = min(self._meta("pruned_before"), now - self._meta("prune_retention"))
         return max(created, pruned)
 
     @_db_errors
@@ -147,9 +162,14 @@ class LocalState:
                 "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
                 (cutoff,),
             )
+            self.db.execute(
+                "INSERT INTO meta (k, v) VALUES ('prune_retention', ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = min(v, excluded.v)",
+                (self.retention,),
+            )
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            self._rollback()
             raise
         self._last_prune = now
 
@@ -181,7 +201,7 @@ class LocalState:
                 )
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            self._rollback()
             raise
         return added
 

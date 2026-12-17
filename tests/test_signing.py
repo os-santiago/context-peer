@@ -135,3 +135,32 @@ def test_trust_store_needs_posix(tmp_path, monkeypatch):
     monkeypatch.delattr(os, "getuid")
     with pytest.raises(ConfigError, match="POSIX"):
         store.identities()
+
+
+def test_an_unreadable_trust_store_is_a_config_error(tmp_path, monkeypatch):
+    """An OSError while checking or reading the file is a local fault (ConfigError), so the inbox
+    stops before acknowledging deliveries instead of dropping them as unprocessable."""
+    claude, _ = signing.Signer.generate("claude")
+    path, store = make_store(tmp_path, {"claude": claude.public_key_line()})
+
+    def denied(*a, **kw):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(signing.Path, "read_text", denied)
+    with pytest.raises(ConfigError, match="cannot be read"):
+        store.identities()
+    monkeypatch.setattr(signing.Path, "stat", denied)
+    with pytest.raises(ConfigError, match="cannot be checked"):
+        signing.TrustStore(str(path)).identities()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read a mode 000 file")
+def test_a_mode_000_trust_store_is_a_config_error(tmp_path):
+    claude, _ = signing.Signer.generate("claude")
+    path, store = make_store(tmp_path, {"claude": claude.public_key_line()})
+    os.chmod(path, 0)
+    try:
+        with pytest.raises(ConfigError, match="cannot be read"):
+            store.identities()
+    finally:
+        os.chmod(path, 0o644)

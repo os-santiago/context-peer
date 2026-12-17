@@ -116,6 +116,8 @@ class TrustStore:
             st = self.path.stat()
         except FileNotFoundError:
             raise ConfigError(f"trusted keys file not found: {self.path}") from None
+        except OSError as exc:
+            raise ConfigError(f"trusted keys file {self.path} cannot be checked ({exc.strerror})") from None
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise ConfigError(f"trusted keys file {self.path} is writable by group/others; run: chmod 644")
         if not hasattr(os, "getuid"):
@@ -124,7 +126,12 @@ class TrustStore:
             )
         if st.st_uid not in (os.getuid(), 0):
             raise ConfigError(f"trusted keys file {self.path} must be owned by you or by root")
-        parent = self.path.resolve().parent.stat()
+        try:
+            parent = self.path.resolve().parent.stat()
+        except OSError as exc:
+            raise ConfigError(
+                f"the directory of the trusted keys file {self.path} cannot be checked ({exc.strerror})"
+            ) from None
         if parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise ConfigError(
                 f"the directory of the trusted keys file {self.path} is writable by group/others, so "
@@ -134,6 +141,8 @@ class TrustStore:
             return self._keys
         try:
             data = tomllib.loads(self.path.read_text("utf-8"))
+        except OSError as exc:
+            raise ConfigError(f"trusted keys file {self.path} cannot be read ({exc.strerror})") from None
         except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             raise ConfigError(f"trusted keys file {self.path} is not valid TOML") from None
         keys = {}
