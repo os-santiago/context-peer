@@ -1,14 +1,17 @@
 import time
 
+import pytest
+
 from context_peer import state
+from context_peer.errors import StateError
 
 MSG = b'{"x":1}'
 
 
 def test_state_is_private_and_persists(tmp_path):
     st = state.LocalState("codex", tmp_path / "s")
-    assert st.add_unread("a", time.time(), "cpeer.msg.p.t.human", MSG)
-    assert not st.add_unread("a", time.time(), "cpeer.msg.p.t.human", MSG)  # replay of the same id
+    assert st.add_unread("a", "claude", time.time(), "cpeer.msg.p.t.human", MSG)
+    assert not st.add_unread("a", "claude", time.time(), "cpeer.msg.p.t.human", MSG)  # replay of the same id
     st.raise_ctx_hwm("CPEER_CTX.p.context", 100.0)
     st.raise_ctx_hwm("CPEER_CTX.p.context", 50.0)  # never lowered
     st.close()
@@ -21,7 +24,7 @@ def test_state_is_private_and_persists(tmp_path):
 
 def test_mark_read_drops_the_payload_but_keeps_the_id(tmp_path):
     st = state.LocalState("codex", tmp_path)
-    st.add_unread("a", time.time(), "s", MSG)
+    st.add_unread("a", "claude", time.time(), "s", MSG)
     assert st.mark_read("a")
     assert not st.mark_read("a")
     assert st.unread() == []
@@ -33,11 +36,11 @@ def test_replay_protection_is_bounded_by_age_never_by_count(tmp_path):
     """M1: no flood of valid messages can evict an id while it could still be accepted."""
     st = state.LocalState("codex", tmp_path, retention_seconds=60)
     now = time.time()
-    st.add_unread("approval", now, "s", MSG)
+    st.add_unread("approval", "claude", now, "s", MSG)
     st.mark_read("approval")
     with st.db:
         st.db.executemany(
-            "INSERT INTO messages (id, ts, status) VALUES (?, ?, 'read')",
+            "INSERT INTO messages (id, sender, ts, status) VALUES (?, 'claude', ?, 'read')",
             ((f"flood-{i}", now) for i in range(30_000)),
         )
     st.prune(now)
@@ -45,12 +48,12 @@ def test_replay_protection_is_bounded_by_age_never_by_count(tmp_path):
     st._last_prune = 0
     st.prune(now + 120)  # once older than the window, ids go and the floor rises past them
     assert not st.seen("approval")
-    assert st.floor() >= now + 60
+    assert st.floor(now + 120) >= now + 60
 
 
 def test_unread_messages_survive_pruning(tmp_path):
     st = state.LocalState("codex", tmp_path, retention_seconds=60)
-    st.add_unread("pending", time.time() - 3600, "s", MSG)
+    st.add_unread("pending", "claude", time.time() - 3600, "s", MSG)
     st.prune(time.time())
     assert [r[0] for r in st.unread()] == ["pending"]
 
@@ -62,3 +65,31 @@ def test_floor_is_set_when_state_is_created(tmp_path):
     created = st.floor()
     st.close()
     assert state.LocalState("codex", tmp_path).floor() == created  # not moved by reopening
+
+
+def test_a_clock_glitch_cannot_poison_the_floor(tmp_path):
+    """L1: one run with the clock a year ahead must not refuse every new message for a year."""
+    year = 365 * 86400
+    st = state.LocalState("codex", tmp_path, retention_seconds=60)
+    st.db.execute("UPDATE meta SET v = ? WHERE k = 'floor'", (time.time() + year,))
+    st._last_prune = 0
+    st.prune(time.time() + year)  # pruned_before = a year ahead minus retention
+    now = time.time()
+    assert st.floor(now) <= now
+    assert st.floor(now + year) <= now + year  # still bounded by now when the clock moves
+
+
+def test_human_messages_come_first_in_arrival_order(tmp_path):
+    st = state.LocalState("codex", tmp_path)
+    now = time.time()
+    st.add_unread("a1", "claude", now - 100, "s", MSG)
+    st.add_unread("h1", "human", now, "s", MSG)
+    st.add_unread("a2", "claude", now - 500, "s", MSG)  # back-dated: still after a1
+    st.add_unread("h2", "human", now - 900, "s", MSG)  # back-dated human: still after h1
+    assert [r[0] for r in st.unread()] == ["h1", "h2", "a1", "a2"]
+
+
+def test_corrupt_or_unusable_state_is_a_clear_error(tmp_path):
+    (tmp_path / "codex.sqlite3").write_bytes(b"this is not a database" * 100)
+    with pytest.raises(StateError, match="move it aside"):
+        state.LocalState("codex", tmp_path)

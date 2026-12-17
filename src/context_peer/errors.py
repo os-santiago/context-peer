@@ -27,3 +27,7 @@ class NotFoundError(CpeerError):
 
 class ConfigError(CpeerError):
     """The configuration is missing or invalid."""
+
+
+class StateError(CpeerError):
+    """The local state database is locked, unreadable or corrupt."""

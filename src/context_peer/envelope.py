@@ -54,7 +54,11 @@ def validate(envelope: Any) -> dict[str, Any]:
     errors = sorted(_validator().iter_errors(envelope), key=lambda e: list(e.absolute_path))
     if errors:
         problems = "; ".join(
-            f"{'/'.join(map(str, e.absolute_path)) or '<root>'}: {e.message}" for e in errors
+            # The rule name only: jsonschema messages embed repr(value), which could carry a secret.
+            # 'required' names a missing property of the schema, never a value.
+            f"{'/'.join(map(str, e.absolute_path)) or '<root>'}: "
+            + (e.message if e.validator == "required" else f"violates '{e.validator}'")
+            for e in errors
         )
         raise ValidationError(f"invalid message envelope: {problems}")
     _strict(envelope)
@@ -79,7 +83,11 @@ def _strict(env: dict[str, Any]) -> None:
         checks.append(("sig", SIG_RE, env["sig"]))
     for name, regex, value in checks:
         if not regex.fullmatch(value):
-            raise ValidationError(f"invalid message envelope: {name}: {value!r} is not valid")
+            raise ValidationError(f"invalid message envelope: {name} is not valid")
+    try:  # the pattern checks the shape only; 2026-02-30 must fail here, not later in a reader
+        datetime.fromisoformat(env["ts"][:19] + "+00:00")
+    except ValueError:
+        raise ValidationError("invalid message envelope: ts is not a valid calendar time") from None
     textsafe.check(env["body"], "body", multiline=True)
     for ref in env["refs"]:
         textsafe.check(ref, "ref", multiline=False)
@@ -87,13 +95,13 @@ def _strict(env: dict[str, Any]) -> None:
 
 def check_agent(agent: str, what: str = "agent id") -> str:
     if not isinstance(agent, str) or not AGENT_RE.fullmatch(agent):
-        raise ValidationError(f"invalid {what} {agent!r}: use lowercase letters, digits, '-' or '_'")
+        raise ValidationError(f"invalid {what}: use lowercase letters, digits, '-' or '_' (max 64)")
     return agent
 
 
 def check_token(value: str, what: str) -> str:
     if not isinstance(value, str) or not TOKEN_RE.fullmatch(value):
-        raise ValidationError(f"invalid {what} {value!r}: use letters, digits, '-' or '_' (no dots)")
+        raise ValidationError(f"invalid {what}: use letters, digits, '-' or '_' (no dots, max 128)")
     return value
 
 
@@ -165,7 +173,7 @@ def decode(data: bytes, subject_name: str | None = None) -> dict[str, Any]:
         expected = f"{SUBJECT_PREFIX}.{env['project']}.{env['thread']}.{env['from']}"
         if subject_name != expected:
             raise ValidationError(
-                f"envelope does not match subject {subject_name!r} (sender, project or thread differ; "
+                "envelope does not match its subject (sender, project or thread differ; "
                 "possible impersonation)"
             )
     return env

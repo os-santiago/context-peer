@@ -161,6 +161,16 @@ def build_server(cfg: Config) -> MCPServer:
         proj = project_or_default(project)
         return {"stored": await run(lambda p: p.handoff_write(proj, markdown))}
 
+    @server.tool(
+        description=(
+            "Return the handoff stored under a key, such as the key in a handoff-ready message's refs. "
+            "Prefer this over handoff_latest when you were handed a key." + UNTRUSTED
+        )
+    )
+    async def handoff_get(key: str) -> dict[str, Any]:
+        value = await run(lambda p: p.handoff_get(key))
+        return read_result({"key": key, "markdown": value})
+
     @server.tool(description="Return the most recent handoff for a project." + UNTRUSTED)
     async def handoff_latest(project: str | None = None) -> dict[str, Any]:
         proj = project_or_default(project)

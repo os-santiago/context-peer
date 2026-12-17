@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 import nats.errors
+import nats.js.errors
 import pytest
 from nats.js import api
 
@@ -192,6 +193,15 @@ async def test_kv_writes_are_scoped_to_the_writer(project):
         with pytest.raises(DENIED):
             await presence.put("codex", json.dumps({"agent": "codex", "status": "idle"}).encode())
         await claude.presence_set("working", "identity test")
+        # A subject permission does not look at headers, so the streams must refuse rollups:
+        # a Nats-Rollup header on a subject the agent may write cannot purge the bucket.
+        for subject, stream in (
+            ("$KV.CPEER_PRESENCE.claude", "KV_CPEER_PRESENCE"),
+            (f"$KV.CPEER_CTX.{project}.environment", "KV_CPEER_CTX"),
+            (f"$KV.CPEER_LOG.{project}.decision.20261217T000000000Z.roll.claude", "KV_CPEER_LOG"),
+        ):
+            with pytest.raises(nats.js.errors.APIError):
+                await claude.js_short.publish(subject, b"x", stream=stream, headers={"Nats-Rollup": "all"})
     finally:
         await close_all(claude)
 

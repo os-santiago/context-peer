@@ -17,16 +17,24 @@ copy of its message could still be accepted. Two floors cover what the table can
 
 from __future__ import annotations
 
+import functools
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+from .errors import StateError
+
+HUMAN = "human"
+T = TypeVar("T")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
     ts REAL NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('unread', 'read')),
     subject TEXT,
@@ -45,11 +53,32 @@ def default_state_dir() -> Path:
     return Path(base) / "context-peer"
 
 
+def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
+    """Report database faults (locked, unreadable, corrupt) as a StateError with a repair hint,
+    so the CLI prints one line and MCP returns a clear error instead of a traceback."""
+
+    @functools.wraps(fn)
+    def wrapper(self: LocalState, *args: Any, **kwargs: Any) -> T:
+        try:
+            return fn(self, *args, **kwargs)
+        except (sqlite3.Error, OSError) as exc:
+            raise StateError(
+                f"local state {self.path} failed ({type(exc).__name__}: {exc}). If another cpeer process "
+                "holds it, retry; if it is corrupt, move it aside (for example to .bak) and run again: "
+                "unread markers are lost, messages stay readable with 'thread', and the new state refuses "
+                "messages signed before it was created"
+            ) from None
+
+    return wrapper
+
+
 class LocalState:
+    @_db_errors
     def __init__(self, identity: str, directory: Path | None = None, retention_seconds: float = 7 * 86400):
         self.dir = directory or default_state_dir()
         self.path = self.dir / f"{identity}.sqlite3"
         self.retention = retention_seconds
+        self.db: sqlite3.Connection | None = None
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         os.close(fd)
@@ -60,16 +89,26 @@ class LocalState:
         self._last_prune = 0.0
 
     def close(self) -> None:
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
+            self.db = None
 
     def _meta(self, key: str) -> float:
         row = self.db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
         return row[0] if row else 0.0
 
-    def floor(self) -> float:
-        """Messages signed before this time are refused."""
-        return max(self._meta("floor"), self._meta("pruned_before"))
+    @_db_errors
+    def floor(self, now: float | None = None) -> float:
+        """Messages signed before this time are refused. Both stored marks are clamped when read, so
+        one run with a clock far ahead cannot make the client refuse every new message until the
+        clock catches up: the creation mark never exceeds now, the pruning mark never exceeds
+        now minus the retention window."""
+        now = time.time() if now is None else now
+        created = min(self._meta("floor"), now)
+        pruned = min(self._meta("pruned_before"), now - self.retention)
+        return max(created, pruned)
 
+    @_db_errors
     def prune(self, now: float | None = None) -> None:
         """Forget read messages older than the retention window. Unread ones are kept until read."""
         now = time.time() if now is None else now
@@ -85,22 +124,31 @@ class LocalState:
                 (cutoff,),
             )
 
+    @_db_errors
     def seen(self, msg_id: str) -> bool:
         return self.db.execute("SELECT 1 FROM messages WHERE id = ?", (msg_id,)).fetchone() is not None
 
-    def add_unread(self, msg_id: str, ts: float, subject: str, data: bytes) -> bool:
-        """Record a newly accepted message. False if the id was already known (a replay)."""
+    @_db_errors
+    def add_unread(self, msg_id: str, sender: str, ts: float, subject: str, data: bytes) -> bool:
+        """Record a newly accepted message. False if the id was already known (a replay, or a
+        redelivery of a message already read: its read mark is never overwritten)."""
         cur = self.db.execute(
-            "INSERT OR IGNORE INTO messages (id, ts, status, subject, data) VALUES (?, ?, 'unread', ?, ?)",
-            (msg_id, ts, subject, data),
+            "INSERT OR IGNORE INTO messages (id, sender, ts, status, subject, data) "
+            "VALUES (?, ?, ?, 'unread', ?, ?)",
+            (msg_id, sender, ts, subject, data),
         )
         return cur.rowcount == 1
 
+    @_db_errors
     def unread(self) -> list[tuple[str, str, bytes]]:
+        """Unread messages: the human operator's first, then everyone else's, each in arrival order.
+        Arrival, not the signed timestamp, so a back-dated flood cannot bury a human STOP."""
         return self.db.execute(
-            "SELECT id, subject, data FROM messages WHERE status = 'unread' ORDER BY ts, id"
+            "SELECT id, subject, data FROM messages WHERE status = 'unread' ORDER BY sender = ? DESC, rowid",
+            (HUMAN,),
         ).fetchall()
 
+    @_db_errors
     def mark_read(self, msg_id: str) -> bool:
         cur = self.db.execute(
             "UPDATE messages SET status = 'read', subject = NULL, data = NULL "
@@ -109,10 +157,12 @@ class LocalState:
         )
         return cur.rowcount == 1
 
+    @_db_errors
     def ctx_hwm(self, key: str) -> float:
         row = self.db.execute("SELECT ts FROM ctx_hwm WHERE key = ?", (key,)).fetchone()
         return row[0] if row else 0.0
 
+    @_db_errors
     def raise_ctx_hwm(self, key: str, ts: float) -> None:
         self.db.execute(
             "INSERT INTO ctx_hwm (key, ts) VALUES (?, ?) "
@@ -120,6 +170,7 @@ class LocalState:
             (key, ts),
         )
 
+    @_db_errors
     def snapshot(self) -> dict[str, Any]:
         rows = self.db.execute("SELECT id, status FROM messages").fetchall()
         return {"messages": dict(rows), "floor": self.floor()}

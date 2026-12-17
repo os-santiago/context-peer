@@ -75,7 +75,7 @@ def test_reply_to_accepts_uuid():
 def test_additional_properties_rejected():
     env = make()
     env["extra"] = 1
-    with pytest.raises(ValidationError, match="Additional properties"):
+    with pytest.raises(ValidationError, match="additionalProperties"):
         envelope.validate(env)
 
 
@@ -90,7 +90,7 @@ def test_decode_round_trip_and_subject_check():
     env = make()
     data = envelope.encode(env)
     assert envelope.decode(data, "cpeer.msg.ai-sdlc.ai-sdlc-1405.claude") == env
-    with pytest.raises(ValidationError, match="does not match subject"):
+    with pytest.raises(ValidationError, match="does not match its subject"):
         envelope.decode(data, "cpeer.msg.ai-sdlc.other.claude")
 
 
@@ -165,3 +165,23 @@ def test_loads_strict_refuses_surrogates_invalid_utf8_and_deep_nesting(raw):
 
 def test_loads_strict_accepts_valid_astral_characters():
     assert envelope.loads_strict(b'{"body": "\\ud83d\\ude00 ok"}') == {"body": "\U0001f600 ok"}
+
+
+def test_impossible_calendar_dates_are_invalid():
+    env = envelope.build(sender="claude", to="codex", project="p", thread="t", type="note", body="x")
+    for ts in ("2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z"):
+        with pytest.raises(ValidationError, match="calendar"):
+            envelope.validate(dict(env, ts=ts))
+
+
+def test_validation_errors_never_echo_values():
+    """CWE-209: a long body holding a (fake) secret is refused without repeating it."""
+    secret = "pass" + "word=" + "Zq9" * 20
+    for body in ("x" * 4001 + secret, secret + "\x1b[31m"):
+        with pytest.raises(ValidationError) as exc:
+            envelope.build(sender="claude", to="codex", project="p", thread="t", type="note", body=body)
+        assert secret not in str(exc.value) and "Zq9" not in str(exc.value)
+    for bad in ("tok-" + "Zq9" * 5 + ".x", "Zq9Zq9Zq9\n"):
+        with pytest.raises(ValidationError) as exc:
+            envelope.check_token(bad, "project")
+        assert "Zq9" not in str(exc.value)

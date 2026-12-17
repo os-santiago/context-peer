@@ -22,7 +22,9 @@ crafted value can never take a reader down.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import ipaddress
 import json
 import math
 import re
@@ -32,6 +34,7 @@ import time
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import nats
 import nats.errors
@@ -40,7 +43,15 @@ from nats.js import api
 
 from . import envelope, handoff, secret_guard, signing, textsafe
 from .config import Config, load_credentials
-from .errors import ConfigError, ConflictError, CpeerError, NotFoundError, TurnLimitError, ValidationError
+from .errors import (
+    ConfigError,
+    ConflictError,
+    CpeerError,
+    NotFoundError,
+    StateError,
+    TurnLimitError,
+    ValidationError,
+)
 from .state import LocalState
 
 STREAM = "CPEER_MSG"
@@ -58,6 +69,7 @@ MESSAGE_MAX_BYTES = 256 * 1024 * 1024
 MAX_CTX_VALUE_BYTES = 96 * 1024
 MAX_DOC_BYTES = 224 * 1024
 CLOCK_SKEW_SECONDS = 600
+CONNECT_DEADLINE_SECONDS = 15
 FETCH_BATCH = 100
 INBOX_MAX_PER_CALL = 500  # deliveries processed per inbox call; the rest is reported as pending
 INBOX_DRAIN_MIN_SECONDS = 3.0
@@ -121,6 +133,16 @@ def check_turn_limit(count: int, limit: int, thread: str) -> None:
         )
 
 
+def _is_loopback(server: str) -> bool:
+    host = (urlsplit(server).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _build_tls(cfg: Config) -> ssl.SSLContext | None:
     if not (cfg.tls_ca or cfg.tls_cert or cfg.server.startswith("tls://")):
         return None
@@ -168,7 +190,8 @@ class Peer:
             "name": f"cpeer-{self.cfg.agent or 'anonymous'}",
             "connect_timeout": 5,
             "allow_reconnect": False,
-            "max_reconnect_attempts": 0,
+            # Positive: with 0, nats-py never discards a refusing server and keeps retrying it.
+            "max_reconnect_attempts": 1,
             "error_cb": self._on_error,
         }
         if self.cfg.agent:
@@ -184,10 +207,22 @@ class Peer:
             options["nkeys_seed"] = creds.path
         tls = _build_tls(self.cfg)
         if tls is not None:
+            # nats-py refuses to continue (before sending CONNECT and any credentials) when TLS is
+            # configured and the server does not offer it.
             options["tls"] = tls
+        elif creds.kind == "userpass" and not _is_loopback(self.cfg.server):
+            self.warnings.append(
+                f"the hub password is sent to {self.cfg.server} without TLS; this is acceptable only on a "
+                "trusted LAN or VPN. Use tls:// (see 'Remote agents' in the README) anywhere else"
+            )
         try:
-            self.nc = await nats.connect(**options)
-        except (nats.errors.NoServersError, OSError, nats.errors.Error) as exc:
+            # One attempt, bounded as a whole (connect_timeout bounds each step only).
+            self.nc = await asyncio.wait_for(nats.connect(**options), timeout=CONNECT_DEADLINE_SECONDS)
+        except nats.errors.SecureConnWantedError:
+            raise CpeerError(
+                f"{self.cfg.server} does not offer TLS but TLS is configured; refusing to send credentials"
+            ) from None
+        except (nats.errors.NoServersError, OSError, nats.errors.Error, TimeoutError) as exc:
             cause = self._last_error or exc
             raise CpeerError(
                 f"cannot connect to {self.cfg.server}: {type(cause).__name__}: {cause}".rstrip(": ")
@@ -417,7 +452,7 @@ class Peer:
         counted rejection. Local database errors are real faults and still propagate."""
         try:
             return fn(*args)
-        except sqlite3.Error:
+        except (sqlite3.Error, StateError):
             raise
         except Exception:  # noqa: BLE001
             self._reject("unprocessable item")
@@ -610,7 +645,7 @@ class Peer:
             return False
         assert self.state is not None
         ts = _parse_ts(env["ts"]).timestamp()
-        if not self.state.add_unread(env["id"], ts, subject, bytes(data or b"")):
+        if not self.state.add_unread(env["id"], env["from"], ts, subject, bytes(data or b"")):
             self._reject("replayed id")
             return False
         return True
@@ -649,11 +684,11 @@ class Peer:
         bounded: draining stops at the deadline or after INBOX_MAX_PER_CALL deliveries, and
         ``self.more_pending`` then tells the caller to call again.
         """
+        start = time.monotonic()  # every bound below counts from the start of the call
         wait = max(0.0, min(float(wait), MAX_WAIT_SECONDS))
         self._require_signer()
         await self._load_inbox()
         self.more_pending = False
-        start = time.monotonic()
         deadline = start + wait
         drain_deadline = start + max(wait, INBOX_DRAIN_MIN_SECONDS)
         try:
@@ -690,7 +725,7 @@ class Peer:
         """Mark a message as read. Returns False if it was not unread."""
         self.cfg.require_agent()
         if not envelope.UUID_RE.fullmatch(msg_id or ""):
-            raise ValidationError(f"invalid message id {msg_id!r}")
+            raise ValidationError("invalid message id: expected a UUID")
         assert self.state is not None
         return self.state.mark_read(msg_id)
 
@@ -726,7 +761,7 @@ class Peer:
     def _ctx_key(project: str, key: str) -> str:
         if key not in CTX_KEYS:
             raise ValidationError(
-                f"unknown context key {key!r}; use one of {', '.join(CTX_KEYS)} "
+                f"unknown context key; use one of {', '.join(CTX_KEYS)} "
                 "(handoffs and decisions have their own commands)"
             )
         return f"{envelope.check_token(project, 'project')}.{key}"
@@ -834,11 +869,21 @@ class Peer:
             raise CpeerError(f"write to {key} was not acknowledged (denied by the hub?)") from None
         return key
 
+    async def _append_new(self, make_key: Any, value: str) -> str:
+        """Append under a fresh timestamped key; two writes in the same millisecond would collide on
+        the write-once key, so retry with a new timestamp a few times."""
+        for _ in range(4):
+            try:
+                return await self._append(make_key(), value)
+            except ConflictError:
+                await asyncio.sleep(0.002)
+        raise ConflictError("could not find a free log key; retry")
+
     async def handoff_write(self, project: str, markdown: str) -> str:
         markdown = handoff.validate(markdown)
         project = envelope.check_token(project, "project")
-        key = f"{project}.handoff.{_key_timestamp()}.{self.cfg.require_agent()}"
-        return await self._append(key, markdown)
+        me = self.cfg.require_agent()
+        return await self._append_new(lambda: f"{project}.handoff.{_key_timestamp()}.{me}", markdown)
 
     async def _log_entries(self, project: str, kind: str) -> list[tuple[int, str, dict[str, Any]]]:
         """Verified (revision, key, doc) of a project's handoffs or decisions, oldest first. The
@@ -871,6 +916,29 @@ class Peer:
                 self._reject("malformed document")
         return sorted(out)
 
+    async def handoff_get(self, key: str) -> str:
+        """The handoff stored under exactly this key (for example from a handoff-ready message's
+        refs), verified: the key must be well formed and the signer must be its agent."""
+        project = key.split(".", 1)[0] if isinstance(key, str) else ""
+        envelope.check_token(project, "project")
+        match = re.fullmatch(
+            rf"{re.escape(project)}\.handoff\.{KEY_TS_RE}\.({envelope.AGENT_RE.pattern})", key
+        )
+        if not match:
+            raise ValidationError("invalid handoff key: expected <project>.handoff.<UTC>.<agent>")
+        kv = await self._kv(LOG_BUCKET)
+        try:
+            entry = await kv.get(key)
+        except js_errors.NotFoundError:
+            raise NotFoundError("no handoff under that key") from None
+        doc = self._open_doc(LOG_BUCKET, key, entry.value, match.group(1))
+        if doc is None:
+            raise NotFoundError("the handoff under that key failed verification")
+        if not isinstance(doc["content"], str):
+            self._reject("malformed document")
+            raise NotFoundError("the handoff under that key failed verification")
+        return doc["content"]
+
     async def handoff_latest(self, project: str) -> tuple[str, str]:
         """The verified handoff with the highest stream revision (never chosen by key text)."""
         entries = await self._log_entries(project, "handoff")
@@ -882,9 +950,9 @@ class Peer:
     async def decision_add(self, project: str, slug: str, text: str) -> str:
         project = envelope.check_token(project, "project")
         if not SLUG_RE.fullmatch(slug or ""):
-            raise ValidationError(f"invalid decision slug {slug!r}: use lowercase letters, digits and '-'")
-        key = f"{project}.decision.{_key_timestamp()}.{slug}.{self.cfg.require_agent()}"
-        return await self._append(key, text)
+            raise ValidationError("invalid decision slug: use lowercase letters, digits and '-' (max 64)")
+        me = self.cfg.require_agent()
+        return await self._append_new(lambda: f"{project}.decision.{_key_timestamp()}.{slug}.{me}", text)
 
     async def decision_list(self, project: str) -> list[dict[str, Any]]:
         return [
@@ -898,7 +966,7 @@ class Peer:
         """Publish this agent's signed presence. Entries expire after PRESENCE_TTL_SECONDS."""
         me = self.cfg.require_agent()
         if status not in PRESENCE_STATUSES:
-            raise ValidationError(f"invalid status {status!r}; use one of {', '.join(PRESENCE_STATUSES)}")
+            raise ValidationError(f"invalid status; use one of {', '.join(PRESENCE_STATUSES)}")
         note = (note or "").strip()
         if len(note) > PRESENCE_NOTE_MAX:
             raise ValidationError(f"presence note is longer than {PRESENCE_NOTE_MAX} characters")

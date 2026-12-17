@@ -18,7 +18,7 @@ classifiers = [
   "Topic :: Software Development",
 ]
 dependencies = [
-  "nats-py>=2.9,<3",
+  "nats-py>=2.17,<3",
   "mcp>=2.3,<3",
   "jsonschema>=4.20,<5",
   "cryptography>=42,<60",

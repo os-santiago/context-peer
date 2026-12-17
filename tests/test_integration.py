@@ -5,10 +5,13 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import nats.errors
+import nats.js.errors
 import pytest
 from nats.aio.msg import Msg
 
 from context_peer import envelope, handoff, signing
+from context_peer.client import Peer
+from context_peer.config import Config
 from context_peer.errors import (
     ConflictError,
     CpeerError,
@@ -18,7 +21,7 @@ from context_peer.errors import (
     ValidationError,
 )
 
-from .conftest import close_all, requires_nats
+from .conftest import NATS_URL, close_all, requires_nats
 
 pytestmark = [pytest.mark.integration, requires_nats]
 
@@ -754,3 +757,91 @@ async def test_documents_are_bound_to_their_key_and_bucket(make_peer):
         assert codex.rejected["bad or missing signature"] == 3  # the moved doc, twice, then the log doc
     finally:
         await close_all(claude, codex)
+
+
+# -- review follow-ups ----------------------------------------------------------------------
+
+
+async def test_impossible_date_is_a_counted_rejection_not_a_crash(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        env = envelope.build(
+            sender=claude.cfg.agent, to="*", project=project, thread="t", type="note", body="x"
+        )
+        subj = envelope.subject(project, "t", claude.cfg.agent)
+        data = envelope.encode(env).replace(env["ts"].encode(), b"2026-02-30T00:00:00Z")
+        await claude.js.publish(subj, data, stream="CPEER_MSG")
+        real = await claude.send(to=codex.cfg.agent, thread="t", type="note", body="real")
+        assert [m["id"] for m in await codex.inbox()] == [real["id"]]
+        assert codex.rejected["invalid envelope"] == 1
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_handoff_get_reads_exactly_the_given_key(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    project = claude.cfg.project
+    try:
+        first = handoff.TEMPLATE.replace("## Objetivo\n\n-", "## Objetivo\n\n- first")
+        second = handoff.TEMPLATE.replace("## Objetivo\n\n-", "## Objetivo\n\n- second")
+        key1 = await claude.handoff_write(project, first)
+        await claude.handoff_write(project, second)
+        assert await codex.handoff_get(key1) == first
+        assert (await codex.handoff_latest(project))[1] == second
+        forged = f"{project}.handoff.20261217T000000000Z.{codex.cfg.agent}"
+        await (await claude.js.key_value("CPEER_LOG")).create(
+            forged, claude._sign_doc("CPEER_LOG", forged, first)
+        )
+        with pytest.raises(NotFoundError, match="failed verification"):
+            await codex.handoff_get(forged)
+        with pytest.raises(NotFoundError):
+            await codex.handoff_get(f"{project}.handoff.20261217T000000001Z.{codex.cfg.agent}")
+        with pytest.raises(ValidationError):
+            await codex.handoff_get(f"{project}.decision.20261217T000000000Z.x.{codex.cfg.agent}")
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_human_messages_are_listed_first(make_peer):
+    """A flood of agent messages cannot push a human STOP out of the inbox page."""
+    claude = await make_peer("claude", max_thread_messages=100)
+    codex = await make_peer("codex", project=claude.cfg.project)
+    human = await make_peer("human", claude.cfg.project, exact=True)
+    try:
+        for i in range(12):
+            await claude.send(to=codex.cfg.agent, thread=f"f{i % 3}", type="note", body=f"noise {i}")
+        stop = await human.send(to=codex.cfg.agent, thread="stop", type="note", body="STOP")
+        got = await codex.inbox(limit=5)
+        assert got[0]["id"] == stop["id"]
+        assert [m["body"] for m in got[1:]] == [f"noise {i}" for i in range(4)]
+    finally:
+        await close_all(claude, codex, human)
+
+
+async def test_tls_configured_against_a_plain_hub_is_refused(make_peer, keyring):
+    plain = NATS_URL.replace("nats://", "tls://")
+    peer = Peer(Config(server=plain, agent="claude", project="p", trusted_keys=str(keyring.trusted)))
+    with pytest.raises(CpeerError, match="does not offer TLS"):
+        await peer.connect()
+
+
+async def test_rollup_headers_are_refused_on_every_bucket(make_peer):
+    """No user can purge a bucket with a Nats-Rollup header: rollups are disabled on every stream."""
+    claude = await make_peer("claude")
+    try:
+        for subject, stream in (
+            (f"$KV.CPEER_PRESENCE.{claude.cfg.agent}", "KV_CPEER_PRESENCE"),
+            (f"$KV.CPEER_CTX.{claude.cfg.project}.environment", "KV_CPEER_CTX"),
+            (
+                f"$KV.CPEER_LOG.{claude.cfg.project}.handoff.20261217T000000000Z.{claude.cfg.agent}",
+                "KV_CPEER_LOG",
+            ),
+            (envelope.subject(claude.cfg.project, "t", claude.cfg.agent), "CPEER_MSG"),
+        ):
+            with pytest.raises(nats.js.errors.APIError):
+                await claude.js.publish(subject, b"x", stream=stream, headers={"Nats-Rollup": "all"})
+    finally:
+        await close_all(claude)

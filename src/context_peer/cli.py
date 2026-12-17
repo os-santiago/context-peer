@@ -232,7 +232,10 @@ def cmd_handoff(args: argparse.Namespace, cfg: Config) -> int:
             key = await peer.handoff_write(args.project, text)
             print(f"stored {key}")
         else:
-            key, value = await peer.handoff_latest(args.project)
+            if args.handoff_cmd == "get":
+                key, value = args.key, await peer.handoff_get(args.key)
+            else:
+                key, value = await peer.handoff_latest(args.project)
             print(f"# {key}", file=sys.stderr)
             print(f"# {UNTRUSTED_NOTICE}", file=sys.stderr)
             _print_doc(value)
@@ -367,8 +370,10 @@ def build_parser() -> argparse.ArgumentParser:
     g = hsub.add_parser("write")
     g.add_argument("project")
     g.add_argument("--file", required=True, help="Markdown file following the template ('-' for stdin)")
-    g = hsub.add_parser("latest")
+    g = hsub.add_parser("latest", help="the most recent verified handoff of a project")
     g.add_argument("project")
+    g = hsub.add_parser("get", help="the handoff under a key, e.g. from a handoff-ready message's refs")
+    g.add_argument("key")
     hsub.add_parser("template", help="print the handoff template")
 
     s = sub.add_parser("decision", help="record decisions (append-only)")
