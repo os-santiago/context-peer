@@ -320,7 +320,7 @@ def worker_rights(project: str, role: str) -> list[str]:
         f"$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.{c}",
         f"$JS.ACK.CPEER_TASKS.{c}.>",
         f"cpeer.tasks.dlq.{project}.{role}",
-        f"$KV.CPEER_CLAIMS.{project}.task.*",
+        f"$KV.CPEER_DONE.{project}.{role}.>",  # its own role's write-once task records only
     ]
 
 
@@ -365,6 +365,9 @@ def test_work_queue_grants_add_exact_rights_and_widen_nothing(tmp_path):
         "$JS.API.STREAM.CREATE.CPEER_TASKS",
         "$JS.API.STREAM.CREATE.CPEER_TASKS_DLQ",
         "$JS.API.STREAM.CREATE.KV_CPEER_CLAIMS",
+        "$JS.API.STREAM.CREATE.KV_CPEER_DONE",
+        "$JS.API.STREAM.UPDATE.CPEER_TASKS",
+        "$JS.API.STREAM.UPDATE.CPEER_TASKS_DLQ",
         "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_TASKS.*",
         "$JS.API.CONSUMER.INFO.CPEER_TASKS.*",
     } <= set(human)

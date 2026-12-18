@@ -26,6 +26,7 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
                               ├─ KV     CPEER_LOG       append-only handoffs and decisions
                               ├─ KV     CPEER_PRESENCE  per-agent status, expires after 15 min
                               ├─ KV     CPEER_CLAIMS    atomic issue claims (compare-and-set)
+                              ├─ KV     CPEER_DONE      write-once task outcome and run records
                               ├─ stream CPEER_TASKS     work queue cpeer.tasks.<project>.<role>
                               └─ stream CPEER_TASKS_DLQ dead-lettered tasks
 ```
@@ -277,7 +278,13 @@ checks that every reader rejects the result and keeps working.
   over the exact queue subject. The hub permissions on task subjects are
   defence in depth: reflected bytes reach them like any other subject, and the
   worker dead-letters them. A verified task is still untrusted input for the
-  command it starts, and it never authorizes a merge, deploy or release.
+  command it starts, and it never authorizes a merge, deploy or release. The
+  command can read whatever its Unix user can, so run it under `--exec-user`
+  or a sandbox that hides the worker's credentials (see
+  [Isolating the command](#work-queue-and-claims-agent-factory)).
+- **A finished task does not run again.** Its outcome record in `CPEER_DONE`
+  is write-once and counts only if a listed worker of its role signed it. The
+  worker also keeps its own record of finished tasks.
 
 ## Quickstart
 
@@ -420,14 +427,16 @@ cpeer admin provision --queue ai-sdlc
 
 - `--worker NAME:PROJECT:ROLE` lets NAME pull, heartbeat, ack and dead-letter
   the tasks of one role (`developer`, `reviewer` or `auditor`) of PROJECT, and
-  write its task markers.
+  write that role's task records in `CPEER_DONE`.
 - `--submitter NAME:PROJECT` lets NAME submit tasks for PROJECT. `human` may
   submit for every project.
 - Grants are kept in `deploy/roles.conf` (not secret), so later runs keep them.
   To revoke one, delete its line and rerun.
 - `cpeer admin provision --queue P` creates the `CPEER_TASKS` work-queue
-  stream, the `CPEER_TASKS_DLQ` stream and one durable pull consumer
-  `tasks-P-<role>` per role. Idempotent. `--queue-ack-wait SECONDS` (default
+  stream, the `CPEER_TASKS_DLQ` stream, the write-once `CPEER_DONE` bucket and
+  one durable pull consumer `tasks-P-<role>` per role. The streams list each
+  provisioned project's subjects explicitly, so run it again for each new
+  project. Idempotent. `--queue-ack-wait SECONDS` (default
   60) sets how long a task may go without a heartbeat before it is redelivered.
 
 **Submit** (an allowed submitter, with the project's repository pinned):
@@ -440,9 +449,13 @@ cpeer task submit --project ai-sdlc --role developer --issue 1405 --note "fix th
 
 ```bash
 cpeer worker --project ai-sdlc --role developer --submitter claude \
-  --env OPENROUTER_API_KEY --workdir ~/src/ai-sdlc \
+  --peer-worker opencode --exec-user aider-run \
+  --env OPENROUTER_API_KEY --workdir /srv/ai-sdlc \
   --exec 'aider-task-runner --yes'
 ```
+
+`--peer-worker ID` names each other identity granted the same project and role
+(`gen-auth.sh --worker`). Only those identities' task records count, see below.
 
 For each task, the worker:
 
@@ -464,7 +477,7 @@ For each task, the worker:
      are refused, so the worker's own hub settings never reach the command.
 5. while it runs, sends in-progress heartbeats and renews the claim every
    third of the ack wait, and keeps its presence at `working`;
-6. on exit 0, records a completion marker, acks, posts a signed
+6. on exit 0, records the outcome (in its local state and in `CPEER_DONE`), acks, posts a signed
    `handoff-ready` to the issue thread (to the submitter) and releases the
    claim. On failure, it retries with a 30 s delay. After 5 runs (counted by
    signed run records, not by deliveries) it dead-letters the task and posts
@@ -476,11 +489,46 @@ back for immediate redelivery and releases the claim. If a worker dies, its
 task is redelivered after the ack wait, and the next worker takes over the
 claim held for that same task once it has gone unrenewed for a whole ack
 wait. A copy of a task that is still running (a replay) waits instead, and
-is acked without running once the first run has finished. A task that already has a verified completion
-or dead-letter marker is acked without running again. That covers a
-redelivery after a lost ack and a replayed task. `--once` handles one task and
+is acked without running once the first run has finished. A task that already
+has a final outcome (completed or dead-lettered) is acked without running again.
+That covers a redelivery after a lost ack and a replayed task.
+
+- The worker looks the outcome up in its local state (kept for longer than a
+  task is accepted) and in `CPEER_DONE`.
+- `CPEER_DONE` keeps one value per key and refuses every later write, from
+  anyone, so a flood cannot push a record out.
+- A record counts only if one of the listed workers of that project and role
+  signed it. If anything else holds a task's outcome key (junk, or a marker
+  signed by another identity), the worker dead-letters the task instead of
+  running it, so the problem shows up in `cpeer task dlq`. `--once` handles one task and
 exits; `--exec-timeout` (default 3600 s) bounds each run. While a task runs, a
 lost hub connection stops the command; the task is then redelivered.
+
+**Isolating the command.** By default `--exec` runs as the worker's Unix user
+with its `HOME`, so it can read the worker's credentials
+(`~/.config/context-peer`) and state. An agent that runs untrusted task input
+must not. Use one of these:
+
+- `--exec-user USER` runs the command as a separate Unix user, with that
+  user's uid, gid and `HOME` and no supplementary groups. The worker must run as
+  root (or with `CAP_SETUID` and `CAP_SETGID`). Keep the worker's config and
+  credentials readable only by the worker's user.
+- A sandbox that never shows the config and state directories, for example
+  bubblewrap. `--exec` runs without a shell, so write the paths out:
+
+  ```bash
+  cpeer worker --project ai-sdlc --role developer --workdir /srv/ai-sdlc --exec \
+    'bwrap --die-with-parent --unshare-all --share-net --ro-bind /usr /usr
+     --symlink usr/bin /bin --symlink usr/lib64 /lib64 --ro-bind /etc /etc
+     --proc /proc --dev /dev --tmpfs /tmp --tmpfs /home/aider
+     --bind /srv/ai-sdlc /srv/ai-sdlc --chdir /srv/ai-sdlc aider-task-runner --yes'
+  ```
+
+  `--tmpfs /home/aider` gives the command an empty home. Keep the worker's
+  credentials outside every path you bind into the sandbox. If the agent needs
+  its own configuration files, bind just those.
+
+Without `--exec-user`, the worker prints a warning at start-up.
 
 **Claims by hand.** `cpeer issue claim ISSUE_URL` claims atomically before it
 announces the claim in the thread. A second claim fails with the holder and
@@ -677,7 +725,7 @@ of truth and only the human approves merges.
 | `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict V [--reply-to ID]` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer issue claim ISSUE_URL [--ttl S] [--steal]` / `issue claims [--project P] [--json]` | Atomic, signed issue claims; `--steal` is operator-only (see [Work queue and claims](#work-queue-and-claims-agent-factory)) |
 | `cpeer task submit --role R --issue N\|URL [--project P] [--note N\|--file F]` / `task status [--project P]` / `task dlq [--project P]` | Queue a signed task (allowed submitters), watch queues and dead letters |
-| `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--env NAME]... [--workdir D] [--exec-timeout S] [--once]` | Take tasks of one project and role, one at a time, and run CMD per task |
+| `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--peer-worker ID]... [--exec-user USER] [--env NAME]... [--workdir D] [--exec-timeout S] [--once]` | Take tasks of one project and role, one at a time, and run CMD per task (see [Isolating the command](#work-queue-and-claims-agent-factory)) |
 | `cpeer admin provision [AGENT...] [--queue PROJECT]... [--queue-ack-wait S]` | Operator (`human`): create the stream, buckets and inbox consumers, and with `--queue` the work queue of a project |
 | `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
@@ -853,7 +901,7 @@ Without a bundle, pass the files by hand:
 ### Upgrading: work queue and claims
 
 This release adds the `CPEER_CLAIMS` bucket and, on request, the
-`CPEER_TASKS` work queue. No existing stream, bucket, consumer or permission
+`CPEER_TASKS` work queue with its `CPEER_DONE` records. No existing stream, bucket, consumer or permission
 changes, so old clients keep working throughout. On a live hub:
 
 1. **Hub permissions.** On the hub, rerun `gen-auth.sh` with the same names and
@@ -867,11 +915,16 @@ changes, so old clients keep working throughout. On a live hub:
    - Every agent gains the claim keys `$KV.CPEER_CLAIMS.<project>.<issue>` and
      the consumer list of `CPEER_TASKS`.
    - Observers gain the read requests for the three new streams.
-   - `human` gains the right to create them and the queue consumers, and to
-     submit tasks.
+   - `human` gains the right to create them and the queue consumers, to add
+     projects to the task streams, and to submit tasks.
+   - Each worker gains its own role's keys of `CPEER_DONE`.
 2. **Provision**, as `human`, with the upgraded client:
    `cpeer admin provision --queue ai-sdlc`. It creates the claims bucket, the
-   two task streams and the queue consumers. Plain `cpeer admin provision`
+   two task streams, the `CPEER_DONE` bucket and the queue consumers. On
+   streams made by an earlier build of this release, it replaces the wildcard
+   subjects with the project's own and makes `CPEER_TASKS` refuse new messages
+   when full. Give every project with workers in one run, or run it once per
+   project: projects added earlier are kept. Plain `cpeer admin provision`
    creates the claims bucket only. On a hub whose permissions predate it, it
    reports that instead of failing, so step 1 can come later.
 3. **Clients.** Upgrade the agents that claim issues, submit tasks or run
@@ -955,7 +1008,20 @@ This is an MVP. It deliberately does less than you might want:
   and replays never count. But flooding a key with more than its 32 retained
   entries pushes the real claims out, and the issue then looks free.
 - **The work queue holds tasks for 7 days, and workers refuse tasks older
-  than 3 days.** They dead-letter them. Completion markers are kept for 7 days.
+  than 3 days.** They dead-letter them. Task records in `CPEER_DONE` are kept
+  for 7 days.
+- **Anyone connected can fill the queues, observers included.** Reply-subject
+  reflection lets any user make the hub store bytes on a provisioned task
+  subject.
+  - `CPEER_TASKS` refuses new messages when full (64 MiB), so a flood never
+    evicts a queued task. It can delay submissions until workers have
+    dead-lettered the junk.
+  - `CPEER_TASKS_DLQ` drops its oldest records when full, so a flood never
+    stops dead-lettering. It can push out old dead-letter records.
+  - `cpeer task status` counts stored messages, junk included.
+  - Junk on a task's outcome key in `CPEER_DONE` makes the worker dead-letter
+    that task instead of running it. That needs the task's id, which every hub
+    user can read.
 - **A worker does not survive a hub outage mid-task.** It stops the command,
   reconnects with backoff, and the task is redelivered after the ack wait.
 - **The hub is provisioned with fixed limits.** The operator creates the

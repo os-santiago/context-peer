@@ -45,6 +45,7 @@ CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (status) WHERE status = 'unread';
 CREATE TABLE IF NOT EXISTS ctx_hwm (key TEXT PRIMARY KEY, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS tasks_done (id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts REAL NOT NULL);
 """
 
 
@@ -249,6 +250,26 @@ class LocalState:
             "INSERT INTO ctx_hwm (key, ts) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET ts = max(ts, excluded.ts)",
             (key, ts),
+        )
+
+    # Work-queue tasks this identity's workers finished (completed or dead-lettered). Kept for longer
+    # than a task is accepted, so a replayed copy is refused here even if the hub-side record is
+    # unreadable. Pruned by local time of recording: every accepted task was signed at most the
+    # acceptance window before it was recorded.
+
+    @_db_errors
+    def task_done(self, task_id: str) -> str | None:
+        row = self.db.execute("SELECT outcome FROM tasks_done WHERE id = ?", (task_id,)).fetchone()
+        return row[0] if row else None
+
+    @_db_errors
+    def record_task_done(
+        self, task_id: str, outcome: str, keep_seconds: float, now: float | None = None
+    ) -> None:
+        now = time.time() if now is None else now
+        self.db.execute("DELETE FROM tasks_done WHERE ts < ?", (now - keep_seconds,))
+        self.db.execute(
+            "INSERT OR IGNORE INTO tasks_done (id, outcome, ts) VALUES (?, ?, ?)", (task_id, outcome, now)
         )
 
     @_db_errors

@@ -2,15 +2,24 @@
 
 Hub layout (created by the operator with ``cpeer admin provision --queue PROJECT``):
 
-* stream ``CPEER_TASKS`` (retention ``workqueue``) on ``cpeer.tasks.<project>.<role>``; a task is
-  removed once a worker acks it;
+* stream ``CPEER_TASKS`` (retention ``workqueue``) on ``cpeer.tasks.<project>.<role>``, listed
+  explicitly for the provisioned projects (no wildcard, so nothing can be stored on other task
+  subjects); a task is removed once a worker acks it;
 * one durable pull consumer ``tasks-<project>-<role>`` per project and role, shared by every worker
   of that role, so each task is delivered to one worker at a time; explicit ack, ``ack_wait`` kept
   alive by in-progress heartbeats, ``max_deliver`` = TASK_MAX_DELIVERIES + 1 (the extra delivery
   only dead-letters);
 * stream ``CPEER_TASKS_DLQ`` (limits) on ``cpeer.tasks.dlq.<project>.<role>`` for signed
-  dead-letter records written by workers, plus the server's max-deliveries advisories for
-  ``CPEER_TASKS`` as a backstop when no worker could write one.
+  dead-letter records written by workers, plus the server's max-deliveries advisories of the
+  provisioned consumers as a backstop when no worker could write one;
+* bucket ``CPEER_DONE`` (records.py): write-once per-task outcome and run records.
+
+Storage limits. Reply-subject reflection lets any connected user, observers included, make the hub
+store bytes on a provisioned task subject. ``CPEER_TASKS`` therefore discards *new* messages when
+full: a flood can delay submissions until workers drain it (each junk message is dead-lettered),
+but it can never evict a queued task. ``CPEER_TASKS_DLQ`` discards the *oldest* records instead, so
+a flood there cannot stop workers from dead-lettering; dead-letter records are a supervision aid
+only (final outcomes live in ``CPEER_DONE``), and losing old ones under a flood is the accepted cost.
 
 A task is a signed document (``signing.doc_payload`` with the stream as bucket and the subject as
 key), so a task moved to another project or role, an unsigned one, or one from a signer that is not
@@ -52,6 +61,7 @@ TASK_MAX_AGE_SECONDS = 3 * 24 * 3600  # workers dead-letter older tasks (the str
 TASKS_STREAM_MAX_AGE = 7 * 24 * 3600
 DLQ_MAX_AGE = 30 * 24 * 3600
 STREAM_MAX_BYTES = 64 * 1024 * 1024
+DLQ_SCAN_MAX = 5000  # newest dead-letter stream entries read by ``task dlq`` (bounds a flood)
 TASK_NOTE_MAX = 2000
 PREVIEW_MAX = 300
 MAX_ACK_PENDING = 256
@@ -108,7 +118,21 @@ def _parse_ts(ts: str) -> datetime:
 # -- provisioning (operator) ------------------------------------------------------------------
 
 
-def _stream_configs() -> list[api.StreamConfig]:
+def advisory_subject(project: str, role: str) -> str:
+    return f"{ADVISORY_PREFIX}.{TASKS_STREAM}.{consumer_name(project, role)}"
+
+
+def _subjects(projects: list[str]) -> tuple[list[str], list[str]]:
+    """(task subjects, dead-letter subjects) of the given projects, every role."""
+    pairs = [(p, r) for p in projects for r in ROLES]
+    return (
+        [task_subject(p, r) for p, r in pairs],
+        [dlq_subject(p, r) for p, r in pairs] + [advisory_subject(p, r) for p, r in pairs],
+    )
+
+
+def _stream_configs(projects: list[str]) -> list[api.StreamConfig]:
+    task_subjects, dlq_subjects = _subjects(projects)
     common = {
         "storage": api.StorageType.FILE,
         "max_msg_size": 64 * 1024,
@@ -118,43 +142,62 @@ def _stream_configs() -> list[api.StreamConfig]:
         "deny_delete": True,
         "deny_purge": True,
         "max_bytes": STREAM_MAX_BYTES,
-        # Anyone can make the hub store bytes on a task subject; dropping the oldest keeps a flood
-        # from blocking new submissions (dropped tasks were never verified anyway).
-        "discard": api.DiscardPolicy.OLD,
     }
     return [
         api.StreamConfig(
             name=TASKS_STREAM,
             description="context-peer work queue: signed tasks per project and role",
-            subjects=[f"{TASK_PREFIX}.*.*"],
+            subjects=task_subjects,
             retention=api.RetentionPolicy.WORK_QUEUE,
             max_age=TASKS_STREAM_MAX_AGE,
+            discard=api.DiscardPolicy.NEW,  # a flood never evicts a queued task (module docstring)
             **common,
         ),
         api.StreamConfig(
             name=DLQ_STREAM,
             description="context-peer dead-lettered tasks (signed records and max-delivery advisories)",
-            subjects=[f"{DLQ_PREFIX}.*.*", f"{ADVISORY_PREFIX}.{TASKS_STREAM}.*"],
+            subjects=dlq_subjects,
             retention=api.RetentionPolicy.LIMITS,
             max_age=DLQ_MAX_AGE,
+            discard=api.DiscardPolicy.OLD,  # a flood never blocks dead-lettering (module docstring)
             **common,
         ),
     ]
 
 
 async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK_ACK_WAIT) -> dict[str, str]:
-    """Create the task streams and one consumer per (project, role). Idempotent; existing streams
-    and consumers are never changed."""
+    """Create the task streams, the done bucket and one consumer per (project, role). Idempotent.
+    An existing stream gets the projects' subjects added (subjects of other projects are kept, the
+    wildcard of earlier versions is replaced) and the current discard policy; consumers are never
+    changed."""
+    from .records import DONE_BUCKET, DONE_MAX_AGE_SECONDS
+
     result: dict[str, str] = {}
     for project in projects:
         check_project(project)
-    for config in _stream_configs():
+    for config in _stream_configs(projects):
         try:
-            await peer.js.stream_info(config.name)
-            result[config.name] = "exists"
+            info = await peer.js.stream_info(config.name)
         except js_errors.NotFoundError:
             await peer._admin(peer.js.add_stream(config), config.name)
             result[config.name] = "created"
+            continue
+        current = info.config
+        keep = [s for s in current.subjects or [] if "*" not in s and ">" not in s]
+        subjects = list(dict.fromkeys([*keep, *config.subjects]))
+        if subjects == list(current.subjects or []) and current.discard == config.discard:
+            result[config.name] = "exists"
+            continue
+        current.subjects, current.discard = subjects, config.discard
+        await peer._admin(peer.js.update_stream(current), config.name)
+        result[config.name] = "updated"
+    try:
+        await peer.js.stream_info(f"KV_{DONE_BUCKET}")
+        result[DONE_BUCKET] = "exists"
+    except js_errors.NotFoundError:
+        desc = "context-peer work-queue task records (write-once outcome and run records)"
+        await peer._admin(peer._add_kv(DONE_BUCKET, 1, DONE_MAX_AGE_SECONDS, True, desc), DONE_BUCKET)
+        result[DONE_BUCKET] = "created"
     for project in projects:
         for role in ROLES:
             name = consumer_name(project, role)
@@ -357,19 +400,32 @@ def _valid_dlq(c: Any) -> bool:
     return ints and texts and sha and task and prev
 
 
-async def dlq_entries(peer: Any, project: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+async def dlq_entries(
+    peer: Any, project: str | None = None, limit: int = 100, submitters: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Verified dead-letter records (newest last). Worker records must be signed by a trusted
-    identity; a max-deliveries advisory counts only if the task it names still verifies."""
+    identity; a max-deliveries advisory (which anyone can reflect onto its subject) counts only if
+    the task it names still verifies, signed by one of ``submitters`` when given, and only once per
+    task. Only the newest DLQ_SCAN_MAX stream entries are read, so a flood cannot make this
+    unbounded."""
     # A project's records, plus every advisory (its consumer, checked below, names the project).
     filters = (
         [f"{DLQ_PREFIX}.{check_project(project)}.*", f"{ADVISORY_PREFIX}.{TASKS_STREAM}.*"]
         if project
         else [None]
     )
+    try:
+        last = int((await peer.js.stream_info(DLQ_STREAM)).state.last_seq)
+    except js_errors.NotFoundError:
+        raise ConfigError(
+            f"stream {DLQ_STREAM} does not exist on the hub (cpeer admin provision --queue)"
+        ) from None
+    first = max(1, last - DLQ_SCAN_MAX + 1)
     out: list[dict[str, Any]] = []
+    advised: set[int] = set()
     for filt in filters:
-        seq = 1
-        while True:
+        seq = first
+        while seq <= last:
             try:
                 raw = await peer.js.get_msg(
                     DLQ_STREAM, seq=seq, next=True, **({"subject": filt} if filt else {})
@@ -380,7 +436,11 @@ async def dlq_entries(peer: Any, project: str | None = None, limit: int = 100) -
             if raw.subject.startswith(f"{DLQ_PREFIX}."):
                 entry = peer._guard(_dlq_record, peer, raw)
             elif raw.subject.startswith(f"{ADVISORY_PREFIX}.{TASKS_STREAM}."):
-                entry = await _advisory_entry(peer, raw, project)
+                entry = await _advisory_entry(peer, raw, project, submitters)
+                if entry is not None and entry["task_seq"] in advised:
+                    entry = None  # the same task's advisory again (or a reflected copy)
+                elif entry is not None:
+                    advised.add(entry["task_seq"])
             else:
                 peer._reject("foreign dead-letter entry")
                 entry = None
@@ -409,7 +469,9 @@ def _dlq_record(peer: Any, raw: Any) -> dict[str, Any] | None:
     }
 
 
-async def _advisory_entry(peer: Any, raw: Any, project: str | None) -> dict[str, Any] | None:
+async def _advisory_entry(
+    peer: Any, raw: Any, project: str | None, submitters: set[str] | None
+) -> dict[str, Any] | None:
     def parse() -> tuple[int, int, str] | None:
         adv = envelope.loads_strict(raw.data or b"")
         if (
@@ -441,6 +503,9 @@ async def _advisory_entry(peer: Any, raw: Any, project: str | None) -> dict[str,
     doc = peer._open_doc(TASKS_STREAM, msg.subject, msg.data, None)
     if doc is None or not isinstance(doc["content"], dict) or set(doc["content"]) != _TASK_KEYS:
         return None
+    if submitters is not None and doc["author"] not in submitters:
+        peer._reject("advisory for a task from a signer that is not an allowed submitter")
+        return None
     return {
         "seq": int(raw.seq),
         "source": "advisory",
@@ -460,8 +525,11 @@ async def _advisory_entry(peer: Any, raw: Any, project: str | None) -> dict[str,
 
 
 async def status(peer: Any, project: str | None = None) -> dict[str, Any]:
-    """Queue depth, in-flight deliveries and dead letters per (project, role), from server-generated
-    stream and consumer state (not forgeable by reflection), plus live claims holding a task."""
+    """Queue depth, in-flight deliveries and dead letters per (project, role), plus live verified
+    claims holding a task. The counts are the server's stream and consumer state: they count
+    messages, not verified tasks, so anything reflected onto a task or dead-letter subject (junk
+    included) is counted until a worker dead-letters it or it ages out. ``task dlq`` lists only
+    verified records."""
     from .claims import Claims
 
     if project:

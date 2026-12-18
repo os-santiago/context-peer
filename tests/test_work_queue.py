@@ -15,11 +15,13 @@ import time
 from pathlib import Path
 
 import nats.errors
+import nats.js.errors
 import pytest
 from nats.js import api
 
 from context_peer import tasks
 from context_peer.claims import CLAIMS_BUCKET, ClaimConflictError, Claims
+from context_peer.records import DONE_BUCKET, TaskRecords
 from context_peer.worker import Worker, WorkerOptions, build_env
 
 from .conftest import close_all, requires_nats
@@ -76,14 +78,20 @@ async def factory(make_peer, run_id):
             submitters={"human", boss.cfg.agent},
             env=build_env([]),
             pull_seconds=0.5,
+            workers={x.cfg.agent for x in peers},  # every identity of this test may record
             **opts,
         )
         w = Worker(p, options, f"test:{name}", stop)
         running.append((asyncio.create_task(w.run()), stop))
         return w
 
+    async def outcome(task_id: str, role: str = "developer") -> dict | None:
+        state, marker = await TaskRecords(boss, project, role, {x.cfg.agent for x in peers}).outcome(task_id)
+        assert state != "squatted"
+        return marker
+
     ns = type("F", (), {})()
-    ns.project, ns.boss, ns.peer, ns.start = project, boss, peer, start
+    ns.project, ns.boss, ns.peer, ns.start, ns.outcome = project, boss, peer, start, outcome
     try:
         yield ns
     finally:
@@ -131,9 +139,7 @@ async def test_two_workers_ten_tasks_each_processed_exactly_once(factory, tmp_pa
     assert await stored(factory.boss, factory.project) == 0  # acked tasks leave the work queue
     for n in range(1, 11):  # each claim was released, each task has its completion marker
         assert await Claims(factory.boss).get(factory.project, n) is None
-    assert {(await Claims(factory.boss).task_marker(factory.project, t))["outcome"] for t in submitted} == {
-        "completed"
-    }
+    assert {(await factory.outcome(t))["outcome"] for t in submitted} == {"completed"}
     thread = await factory.boss.thread(factory.project, f"{factory.project}-3")
     assert [m["type"] for m in thread] == ["handoff-ready"]
     assert thread[0]["to"] == factory.boss.cfg.agent and thread[0]["refs"] == [issue(3)]
@@ -376,7 +382,7 @@ async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_resul
     [entry] = entries
     assert entry["task"]["id"] == task["id"] and entry["task_from"] == factory.boss.cfg.agent
     assert entry["reason"] == "last attempt failed: exit status 3"
-    marker = await Claims(factory.boss).task_marker(factory.project, task["id"])
+    marker = await factory.outcome(task["id"])
     assert marker["outcome"] == "dead-lettered"
     thread = await factory.boss.thread(factory.project, f"{factory.project}-11")
     assert [m["type"] for m in thread] == ["blocked"]
@@ -431,6 +437,17 @@ async def test_max_deliveries_advisory_is_a_dead_letter_backstop(factory):
     entries = await wait_for(lambda: _dlq(factory.boss, factory.project, 1), timeout=15)
     assert entries[0]["source"] == "advisory" and entries[0]["task"]["id"] == task["id"]
     assert entries[0]["task_from"] == factory.boss.cfg.agent
+    # Advisories are unauthenticated: copies of it (reflected or replayed) count once, and an
+    # advisory only counts for a task from an allowed submitter when submitters are given.
+    adv = entries[0]
+    raw = await factory.boss.js.get_msg(tasks.DLQ_STREAM, seq=adv["seq"])
+    for _ in range(3):
+        await factory.boss.js.publish(raw.subject, raw.data, stream=tasks.DLQ_STREAM)
+    again = [e for e in await tasks.dlq_entries(factory.boss, factory.project) if e["source"] == "advisory"]
+    assert [e["task"]["id"] for e in again] == [task["id"]]
+    assert await tasks.dlq_entries(factory.boss, factory.project, submitters={"human"}) == []
+    allowed = await tasks.dlq_entries(factory.boss, factory.project, submitters={factory.boss.cfg.agent})
+    assert [e["seq"] for e in allowed] == [adv["seq"]]
 
 
 async def test_status_shows_queue_depth_in_flight_and_dead_letters(factory, tmp_path):
@@ -503,12 +520,23 @@ async def test_a_replayed_copy_of_a_running_task_waits_instead_of_running_beside
     assert w2.processed == 0
 
 
-async def test_junk_under_a_task_marker_key_does_not_block_the_marker(factory, tmp_path):
+async def test_junk_under_a_task_record_key_is_refused_never_run(factory, tmp_path):
+    """Anything stored under a task's outcome key that is not a listed worker's record (here: a
+    reflected server reply) makes the worker dead-letter the task instead of running it; junk on a
+    run key is skipped. The bucket is write-once, so the junk itself can never be replaced."""
     out = tmp_path / "runs"
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(17))
-    key = f"$KV.{CLAIMS_BUCKET}.{factory.project}.task.{task['id']}"
-    await factory.boss.js.publish(key, b'{"type":"io.nats.jetstream.api.v1.stream_info_response"}')
+    base = f"$KV.{DONE_BUCKET}.{factory.project}.developer.{task['id']}"
+    junk = b'{"type":"io.nats.jetstream.api.v1.stream_info_response"}'
+    await factory.boss.js.publish(f"{base}.run.1", junk)
+    await factory.boss.js.publish(f"{base}.done", junk)
+    with pytest.raises(nats.js.errors.APIError, match="maximum messages per subject"):
+        await factory.boss.js.publish(f"{base}.done", b"again")  # write-once, for everyone
     w = await factory.start("m1", record_cmd(out))
+    entries = await wait_for(lambda: _dlq(factory.boss, factory.project, 1), timeout=30)
+    assert "does not verify" in entries[0]["reason"] and lines(out) == [] and w.processed == 0
+    task2 = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(19))
+    await factory.boss.js.publish(f"$KV.{DONE_BUCKET}.{factory.project}.developer.{task2['id']}.run.1", junk)
     await wait_for(lambda: w.processed == 1)
-    marker = await Claims(factory.boss).task_marker(factory.project, task["id"])
-    assert marker["outcome"] == "completed"
+    assert lines(out) == [task2["id"], "1"]  # run.1 squatted: skipped and not counted
+    assert (await factory.outcome(task2["id"]))["outcome"] == "completed"

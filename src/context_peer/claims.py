@@ -45,12 +45,10 @@ CLAIM_TTL_MAX = 24 * 3600
 CLAIM_NOTE_MAX = 200
 INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
 ISSUE_NUMBER_MAX = 999_999_999
+CLAIMS_LIST_MAX = 1000  # keys read per listing: anyone can make the hub store junk keys
 
 _CLAIM_KEYS = {"op", "since", "ttl", "task", "instance", "note", "stolen_from"}
 _RELEASE_KEYS = {"op", "task", "instance", "note"}
-_MARKER_KEYS = {"op", "task", "outcome"}
-_RUN_KEYS = {"op", "task", "instance"}
-MARKER_OUTCOMES = ("completed", "dead-lettered")
 
 
 class ClaimsUnavailable(ConfigError):
@@ -77,13 +75,6 @@ def claim_key(project: str, number: int) -> str:
     if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= ISSUE_NUMBER_MAX:
         raise ValidationError("invalid issue number")
     return f"{envelope.check_token(project, 'project')}.{number}"
-
-
-def marker_key(project: str, task_id: str) -> str:
-    """Write-once record that a task reached a final outcome (completed or dead-lettered)."""
-    if not envelope.UUID_RE.fullmatch(task_id or ""):
-        raise ValidationError("invalid task id")
-    return f"{envelope.check_token(project, 'project')}.task.{task_id}"
 
 
 def _parse_ts(ts: str) -> datetime:
@@ -201,6 +192,7 @@ class Claims:
             raise ValidationError("invalid worker instance name")
         self.peer = peer
         self.instance = instance
+        self.truncated = 0
 
     async def _kv(self) -> Any:
         try:
@@ -367,90 +359,31 @@ class Claims:
         raise ConflictError(f"{key} changed concurrently several times; retry")
 
     async def list_live(self, project: str | None = None) -> list[dict[str, Any]]:
-        """Live verified claims, of one project or of all."""
+        """Live verified claims, of one project or of all. At most CLAIMS_LIST_MAX keys are read;
+        ``self.truncated`` then counts the keys left unread."""
         from .client import kv_keys
 
         await self._kv()
         pattern = f"{envelope.check_token(project, 'project')}.*" if project else "*.*"
         now = datetime.now(UTC)
         out = []
+        self.truncated = 0
+        keys = []
         for key in await kv_keys(self.peer.js, CLAIMS_BUCKET, pattern):
             proj, _, num = key.partition(".")
             if not envelope.TOKEN_RE.fullmatch(proj) or not re.fullmatch(r"[1-9][0-9]{0,8}", num):
                 self.peer._reject("malformed key")
                 continue
+            keys.append((proj, num, key))
+        if len(keys) > CLAIMS_LIST_MAX:  # a flood of junk keys: read a bounded number, say so
+            self.truncated = len(keys) - CLAIMS_LIST_MAX
+            keys = keys[:CLAIMS_LIST_MAX]
+        for proj, num, key in keys:
             doc, _ = await self.state(key)
             if live(doc, now):
                 assert doc is not None
                 out.append({"project": proj, "issue": int(num), **describe(doc, now)})
         return sorted(out, key=lambda c: (c["project"], c["issue"]))
-
-    # -- task markers ---------------------------------------------------------------
-
-    async def _task_history(self, key: str, task_id: str) -> tuple[dict[str, Any] | None, int, int]:
-        """(verified final marker or None, distinct verified run records, latest sequence)."""
-        await self._kv()
-        values, latest = await self.peer._history(CLAIMS_BUCKET, key)
-        marker, runs = None, set()
-        for _, data in values:
-            doc = self.peer._open_doc(CLAIMS_BUCKET, key, data, None)
-            if doc is None:
-                continue
-            c = doc["content"]
-            if not isinstance(c, dict) or c.get("task") != task_id:
-                self.peer._reject("malformed task record")
-            elif c.get("op") == "done" and set(c) == _MARKER_KEYS and c["outcome"] in MARKER_OUTCOMES:
-                marker = marker or {"author": doc["author"], "ts": doc["ts"], "outcome": c["outcome"]}
-            elif c.get("op") == "run" and set(c) == _RUN_KEYS:
-                runs.add(doc["sig"])  # a replayed copy of the same record counts once
-            else:
-                self.peer._reject("malformed task record")
-        return marker, len(runs), latest
-
-    async def task_marker(self, project: str, task_id: str) -> dict[str, Any] | None:
-        """The verified final-outcome marker of a task, or None. Junk under the key is ignored."""
-        marker, _, _ = await self._task_history(marker_key(project, task_id), task_id)
-        return marker
-
-    async def record_run(self, project: str, task_id: str) -> int:
-        """Record that this worker starts a run of a task; returns the task's run number (verified
-        run records, this one included). Runs are counted apart from deliveries, so deferrals
-        for a claimed issue never use up a task's attempts."""
-        key = marker_key(project, task_id)
-        data = self.peer._sign_doc(
-            CLAIMS_BUCKET, key, {"op": "run", "task": task_id, "instance": self.instance}
-        )
-        kv = await self._kv()
-        try:
-            await kv.put(key, data)
-        except nats.errors.TimeoutError:
-            raise CpeerError(f"run record write to {key} was not acknowledged (denied by the hub?)") from None
-        _, runs, _ = await self._task_history(key, task_id)
-        return max(runs, 1)
-
-    async def mark_task(self, project: str, task_id: str, outcome: str) -> bool:
-        """Record that a task reached a final outcome. False if a verified marker already exists
-        (another worker finished it first). Compare-and-set against the latest entry of any kind,
-        so unsigned junk under the key never prevents the verified marker."""
-        if outcome not in MARKER_OUTCOMES:
-            raise ValidationError("invalid task outcome")
-        key = marker_key(project, task_id)
-        data = self.peer._sign_doc(CLAIMS_BUCKET, key, {"op": "done", "task": task_id, "outcome": outcome})
-        kv = await self._kv()
-        for _ in range(5):
-            marker, _, latest = await self._task_history(key, task_id)
-            if marker is not None:
-                return False
-            try:
-                await kv.update(key, data, last=latest)
-                return True
-            except js_errors.KeyWrongLastSequenceError:
-                continue  # something landed meanwhile: re-read
-            except nats.errors.TimeoutError:
-                raise CpeerError(
-                    f"task marker write to {key} was not acknowledged (denied by the hub?)"
-                ) from None
-        raise ConflictError(f"{key} changed concurrently several times; retry")
 
 
 class _Raced(Exception):

@@ -30,7 +30,8 @@
 #   ($KV.CPEER_CLAIMS.<project>.<issue>) and list the queue consumers. Further rights are granted
 #   per project and kept in roles.conf (not secret), so later runs keep them:
 #     --worker NAME:PROJECT:ROLE  NAME may pull, heartbeat, ack and dead-letter PROJECT's ROLE tasks
-#                                 (ROLE: developer, reviewer or auditor) and write its task markers;
+#                                 (ROLE: developer, reviewer or auditor) and write that role's task
+#                                 records ($KV.CPEER_DONE.<project>.<role>.>, write-once);
 #     --submitter NAME:PROJECT    NAME may submit tasks for PROJECT (human may for every project).
 #   To revoke a grant, delete its line from roles.conf and rerun. Workers still verify every task's
 #   signature and submitter: these permissions are defence in depth, not identity.
@@ -259,8 +260,8 @@ queue_grants() {
     if [ "$kind" = worker ]; then
       c="tasks-$project-$role"
       printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_TASKS.%s", "$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.%s",' "$c" "$c"
-      printf '\n            "$JS.ACK.CPEER_TASKS.%s.>", "cpeer.tasks.dlq.%s.%s", "$KV.CPEER_CLAIMS.%s.task.*"' \
-        "$c" "$project" "$role" "$project"
+      printf '\n            "$JS.ACK.CPEER_TASKS.%s.>", "cpeer.tasks.dlq.%s.%s", "$KV.CPEER_DONE.%s.%s.>"' \
+        "$c" "$project" "$role" "$project" "$role"
     else
       printf ',\n            "cpeer.tasks.%s.*"' "$project"
     fi
@@ -353,7 +354,8 @@ HUMAN_EXTRA=',
             "$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG",
             "cpeer.tasks.*.*",
             "$JS.API.STREAM.CREATE.CPEER_TASKS", "$JS.API.STREAM.CREATE.CPEER_TASKS_DLQ",
-            "$JS.API.STREAM.CREATE.KV_CPEER_CLAIMS",
+            "$JS.API.STREAM.CREATE.KV_CPEER_CLAIMS", "$JS.API.STREAM.CREATE.KV_CPEER_DONE",
+            "$JS.API.STREAM.UPDATE.CPEER_TASKS", "$JS.API.STREAM.UPDATE.CPEER_TASKS_DLQ",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_TASKS.*", "$JS.API.CONSUMER.INFO.CPEER_TASKS.*"'
 
 tmp="auth.conf.tmp"

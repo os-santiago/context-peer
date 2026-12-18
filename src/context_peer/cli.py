@@ -425,6 +425,8 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
         )
     for name in args.submitter:
         check_agent(name, "submitter")
+    for name in args.peer_worker:
+        check_agent(name, "worker")
     if args.exec_timeout <= 0:
         raise CpeerError("--exec-timeout must be positive")
     if args.workdir and not Path(args.workdir).expanduser().is_dir():
@@ -435,11 +437,20 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
         argv=argv,
         pinned=pinned,
         submitters={HUMAN, *args.submitter},
+        workers={cfg.agent, *args.peer_worker},
         env=worker.build_env(args.env),
         cwd=str(Path(args.workdir).expanduser()) if args.workdir else None,
         exec_timeout=args.exec_timeout,
         once=args.once,
+        exec_user=worker.resolve_exec_user(args.exec_user) if args.exec_user else None,
     )
+    if opts.exec_user is None:
+        print(
+            "cpeer worker: warning: --exec runs as this user and can read this identity's credentials "
+            "and state; run it under --exec-user or a sandbox that hides them (README, 'Isolating "
+            "the command')",
+            file=sys.stderr,
+        )
     instance = new_instance()
     stopping = [False]
 
@@ -528,7 +539,10 @@ def cmd_task(args: argparse.Namespace, cfg: Config) -> int:
                     f"task {c['task']} for {_age(c['age_seconds'])}"
                 )
             return 0
-        entries = await tasks.dlq_entries(peer, project, args.limit)
+        for name in args.submitter:
+            check_agent(name, "submitter")
+        submitters = {HUMAN, *args.submitter} if args.submitter else None
+        entries = await tasks.dlq_entries(peer, project, args.limit, submitters)
         if args.json:
             print(to_json({"notice": UNTRUSTED_NOTICE, "dead_letters": neutralize_obj(entries)}))
             return 0
@@ -764,9 +778,12 @@ def _issue_claims(args: argparse.Namespace, cfg: Config) -> int:
     project = check_token(args.project, "project") if args.project else None
 
     async def run(peer: Peer) -> int:
-        live = await Claims(peer).list_live(project)
+        claims = Claims(peer)
+        live = await claims.list_live(project)
+        if claims.truncated:
+            print(f"warning: {claims.truncated} claim keys were not read (flooded bucket?)", file=sys.stderr)
         if args.json:
-            print(to_json({"claims": neutralize_obj(live)}))
+            print(to_json({"claims": neutralize_obj(live), "unread_keys": claims.truncated}))
             return 0
         if not live:
             print("no live claims" + (f" in {project}" if project else ""))
@@ -1093,6 +1110,14 @@ def build_parser() -> argparse.ArgumentParser:
     g = tsub.add_parser("dlq", help="list dead-lettered tasks (verified records only)")
     g.add_argument("--project", help="only this project")
     g.add_argument("--limit", type=int, default=50)
+    g.add_argument(
+        "--submitter",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="list max-deliveries advisories only for tasks signed by 'human' or these identities "
+        "(repeatable; as passed to the workers)",
+    )
     g.add_argument("--json", action="store_true")
 
     s = sub.add_parser(
@@ -1115,6 +1140,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="ID",
         help="identity whose signed tasks are accepted besides 'human' (repeatable)",
+    )
+    s.add_argument(
+        "--peer-worker",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="another worker identity of this project and role whose signed task records count "
+        "(repeatable; list every one, as for gen-auth.sh --worker). Records of anyone else are "
+        "ignored, and a record key they hold makes the task be dead-lettered rather than run",
+    )
+    s.add_argument(
+        "--exec-user",
+        metavar="USER",
+        help="run CMD as this Unix user (its own uid, gid and HOME, no supplementary groups), so it "
+        "cannot read the worker's credentials; needs root or CAP_SETUID/CAP_SETGID",
     )
     s.add_argument(
         "--env",

@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from context_peer import claims, cli, tasks
+from context_peer import claims, cli, records, tasks
 from context_peer.client import Peer
 from context_peer.config import Config
 from context_peer.errors import ConfigError
@@ -80,13 +80,16 @@ def test_claim_content_is_checked_strictly(doc, ok):
     assert claims.valid_content(doc) is ok
 
 
-def test_claim_and_marker_keys():
+def test_claim_and_record_keys():
     assert claims.claim_key("ai-sdlc", 1405) == "ai-sdlc.1405"
     for bad in (0, -1, True, 10**10, "5"):
         with pytest.raises(Exception, match="issue number"):
             claims.claim_key("ai-sdlc", bad)
-    with pytest.raises(Exception, match="task id"):
-        claims.marker_key("p", "x.y")
+    tid = "00000000-0000-4000-8000-000000000001"
+    assert records.base_key("ai-sdlc", "developer", tid) == f"ai-sdlc.developer.{tid}"
+    for args in (("p", "developer", "x.y"), ("p", "manager", tid), ("dlq", "developer", tid)):
+        with pytest.raises(Exception, match="task id|role|reserved"):
+            records.base_key(*args)
     assert claims.INSTANCE_RE.fullmatch(claims.new_instance())
 
 
@@ -106,7 +109,7 @@ def signed(keyring):
     """(peer that verifies, signer peers by name). No connection: only signing and verification."""
     cfg = Config(agent="worker", trusted_keys=str(keyring.trusted), issue_repos={"p": REPO})
     seeds = {}
-    for name, pin in (("boss", True), ("peer", True), ("stranger", False)):
+    for name, pin in (("boss", True), ("peer", True), ("peer2", True), ("stranger", False)):
         path = keyring.credentials(name, pin=pin)
         seeds[name] = path
 
@@ -230,6 +233,11 @@ async def test_the_command_gets_the_task_on_stdin_no_shell_and_only_its_env(tmp_
     assert set(seen["env"]) <= {"PATH", "PWD", "LC_CTYPE", "PYTHONCOERCECLOCALE"}  # nothing inherited
 
 
+# A stop must end the command well inside its own sleep (60 s): if the process group were not
+# signalled (no start_new_session), waiting for the leader would outlast this bound and fail.
+GROUP_KILL_BOUND = 15
+
+
 async def test_timeout_stop_and_tick_reasons_end_the_whole_process_group(tmp_path):
     pidfile = tmp_path / "pids"
     script = (
@@ -259,8 +267,9 @@ async def test_timeout_stop_and_tick_reasons_end_the_whole_process_group(tmp_pat
             return True
 
     env = {"PATH": os.environ["PATH"]}
-    code, why = await run_command(
-        argv, b"{}", env=env, cwd=None, timeout=1, interval=5, tick=_noop, stop=asyncio.Event()
+    code, why = await asyncio.wait_for(
+        run_command(argv, b"{}", env=env, cwd=None, timeout=1, interval=5, tick=_noop, stop=asyncio.Event()),
+        GROUP_KILL_BOUND,
     )
     assert code is None and why.startswith("timed out")
 
@@ -271,7 +280,7 @@ async def test_timeout_stop_and_tick_reasons_end_the_whole_process_group(tmp_pat
     )
     pids = await until_started()
     stop.set()
-    assert await job == (None, "stopped")
+    assert await asyncio.wait_for(job, GROUP_KILL_BOUND) == (None, "stopped")
     for _ in range(50):
         if all(gone(p) for p in pids):
             break
@@ -282,8 +291,11 @@ async def test_timeout_stop_and_tick_reasons_end_the_whole_process_group(tmp_pat
         return "claim lost: taken over"
 
     pidfile.unlink()
-    code, why = await run_command(
-        argv, b"{}", env=env, cwd=None, timeout=30, interval=0.2, tick=lost, stop=asyncio.Event()
+    code, why = await asyncio.wait_for(
+        run_command(
+            argv, b"{}", env=env, cwd=None, timeout=30, interval=0.2, tick=lost, stop=asyncio.Event()
+        ),
+        GROUP_KILL_BOUND,
     )
     assert (code, why) == (None, "claim lost: taken over")
 
@@ -438,7 +450,7 @@ async def test_a_descendant_that_ignores_sigterm_is_killed_with_its_group(tmp_pa
     await asyncio.sleep(0.3)  # the child has installed SIG_IGN
     child = int(pidfile.read_text())
     stop.set()
-    assert await job == (None, "stopped")
+    assert await asyncio.wait_for(job, GROUP_KILL_BOUND) == (None, "stopped")
     for _ in range(50):
         try:
             os.kill(child, 0)

@@ -9,6 +9,7 @@ check (signature, submitter) that holds even when bytes reach a subject through 
 """
 
 import asyncio
+import json
 import random
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from context_peer import cli, tasks
 from context_peer.claims import CLAIMS_BUCKET, Claims
 from context_peer.client import Peer
 from context_peer.config import Config
+from context_peer.records import DONE_BUCKET, TaskRecords
 from context_peer.worker import Worker, WorkerOptions, build_env
 
 from .test_identity import AUTH_DIR, AUTH_URL, DENIED, creds
@@ -35,6 +37,12 @@ pytestmark = [
 PROJECT = "factory"
 REPO = "o/r"
 OBSERVER = "tiamos"
+WORKERS = {"codex"}  # gen-auth.sh --worker codex:factory:developer
+TID = "00000000-0000-4000-8000-000000000000"
+
+
+def records(peer: Peer) -> TaskRecords:
+    return TaskRecords(peer, PROJECT, "developer", WORKERS)
 
 
 def issue(n: int) -> str:
@@ -116,8 +124,8 @@ async def test_submit_work_and_report_with_the_generated_permissions(hub):
     thread = await hub[OBSERVER].thread(PROJECT, f"{PROJECT}-{n}")
     assert [(m["from"], m["to"], m["type"]) for m in thread] == [("codex", "claude", "handoff-ready")]
     assert task["id"] in thread[0]["body"]
-    marker = await Claims(hub[OBSERVER]).task_marker(PROJECT, task["id"])
-    assert marker == {"author": "codex", "ts": marker["ts"], "outcome": "completed"}
+    state, marker = await records(hub["claude"]).outcome(task["id"])
+    assert state == "done" and marker == {"author": "codex", "ts": marker["ts"], "outcome": "completed"}
     assert await Claims(hub[OBSERVER]).get(PROJECT, n) is None
 
 
@@ -129,8 +137,10 @@ async def test_only_granted_identities_submit_pull_and_dead_letter(hub):
         (claude, tasks.task_subject("elsewhere", "developer")),  # a submitter of another project
         (claude, tasks.dlq_subject(PROJECT, "developer")),  # not a worker
         (codex, tasks.dlq_subject(PROJECT, "reviewer")),  # a worker of another role
-        (claude, f"$KV.{CLAIMS_BUCKET}.{PROJECT}.task.00000000-0000-4000-8000-000000000000"),
-        (codex, f"$KV.{CLAIMS_BUCKET}.elsewhere.task.00000000-0000-4000-8000-000000000000"),
+        (claude, f"$KV.{DONE_BUCKET}.{PROJECT}.developer.{TID}.done"),  # not a worker
+        (codex, f"$KV.{DONE_BUCKET}.{PROJECT}.reviewer.{TID}.done"),  # a worker of another role
+        (codex, f"$KV.{DONE_BUCKET}.elsewhere.developer.{TID}.done"),  # of another project
+        (codex, f"$KV.{CLAIMS_BUCKET}.{PROJECT}.task.{TID}"),  # the old marker keys: gone
     ):
         with pytest.raises(DENIED):
             await peer.js_short.publish(subj, b"{}")
@@ -153,6 +163,8 @@ async def test_only_granted_identities_submit_pull_and_dead_letter(hub):
             peer.js_short.delete_consumer(tasks.TASKS_STREAM, tasks.consumer_name(PROJECT, "developer")),
             peer.js_short.purge_stream(tasks.TASKS_STREAM),
             peer.js_short.purge_stream(f"KV_{CLAIMS_BUCKET}"),
+            peer.js_short.purge_stream(f"KV_{DONE_BUCKET}"),
+            peer.js_short.delete_msg(f"KV_{DONE_BUCKET}", 1),
         ):
             with pytest.raises(DENIED):
                 await request
@@ -282,3 +294,134 @@ async def test_raw_observer_login_still_cannot_pull_tasks(hub):
             await js.consumers_info(tasks.TASKS_STREAM)  # default _INBOX. prefix: no replies at all
     finally:
         await nc.close()
+
+
+# -- regressions of the audit's proofs of concept (PR #16) ---------------------------------------
+
+
+def counting_cmd(path: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.read(); open(sys.argv[1], 'a').write('x')",
+        str(path),
+    ]
+
+
+def runs(path: Path) -> int:
+    return path.read_text().count("x") if path.exists() else 0
+
+
+async def test_a_marker_signed_by_a_trusted_non_worker_is_refused_not_honoured(hub, tmp_path):
+    """poc_markers.py 1: claude (a submitter, not a worker) signs a 'completed' marker, stashes it
+    where it may write and reflects it onto the task's outcome key with a direct get. Before, the
+    worker skipped and acked the task silently. Now the marker does not count (claude is not a
+    listed worker) and the held key makes the worker dead-letter the task, visibly, without running
+    it."""
+    claude, codex = hub["claude"], hub["codex"]
+    task = await tasks.submit(claude, project=PROJECT, role="developer", issue=issue(number()), note="poc1")
+    key = f"{PROJECT}.developer.{task['id']}.done"
+    doc = claude._sign_doc(DONE_BUCKET, key, {"op": "done", "task": task["id"], "outcome": "completed"})
+    stash = f"zz{number()}.{number()}"
+    await claude.js.publish(f"$KV.{CLAIMS_BUCKET}.{stash}", doc)  # agents may write claim keys
+    await claude.nc.publish(
+        f"$JS.API.DIRECT.GET.KV_{CLAIMS_BUCKET}.$KV.{CLAIMS_BUCKET}.{stash}",
+        b"",
+        reply=f"$KV.{DONE_BUCKET}.{key}",
+    )
+    await claude.nc.flush()
+    await asyncio.sleep(0.5)
+    assert await records(codex).outcome(task["id"]) == ("squatted", None)
+    count = tmp_path / "runs"
+
+    async def dead_lettered(w):
+        return any(
+            e["task"] and e["task"]["id"] == task["id"] for e in await tasks.dlq_entries(codex, PROJECT)
+        )
+
+    await run_worker(codex, dead_lettered, argv=counting_cmd(count))
+    assert runs(count) == 0
+    [entry] = [
+        e for e in await tasks.dlq_entries(codex, PROJECT) if e["task"] and e["task"]["id"] == task["id"]
+    ]
+    assert entry["by"] == "codex" and "does not verify" in entry["reason"]
+
+
+async def test_an_observer_cannot_replay_a_completed_task(hub, tmp_path, monkeypatch):
+    """obs_replay.py / poc_markers.py 2: the observer stashes the queued task with a reflected direct
+    get, floods the outcome key after the run, then reflects the stash back onto the task subject.
+    Now: no unprovisioned task subject stores anything, the outcome record is write-once (the flood
+    is refused), and a replayed copy is acked without running, by the hub record (fresh local state
+    here) and by the worker's local record."""
+    obs, claude, codex = hub[OBSERVER], hub["claude"], hub["codex"]
+    task = await tasks.submit(claude, project=PROJECT, role="developer", issue=issue(number()), note="poc2")
+    get = f"$JS.API.DIRECT.GET.{tasks.TASKS_STREAM}"
+    seq = json.dumps({"seq": task["seq"]}).encode()
+    await obs.nc.publish(get, seq, reply=f"{tasks.TASK_PREFIX}.{PROJECT}.stash")  # stored nowhere now
+    raw = (await claude.nc.request(get, seq, timeout=2)).data
+    await obs.nc.flush()
+    info = await claude.js.stream_info(
+        tasks.TASKS_STREAM, subjects_filter=f"{tasks.TASK_PREFIX}.{PROJECT}.stash"
+    )
+    assert not info.state.subjects
+    assert not any("*" in s or ">" in s for s in info.config.subjects)
+    count = tmp_path / "runs"
+
+    async def completed(w):
+        return w.processed >= 1
+
+    await run_worker(codex, completed, argv=counting_cmd(count))
+    assert runs(count) == 1
+    key = f"$KV.{DONE_BUCKET}.{PROJECT}.developer.{task['id']}.done"
+    for _ in range(40):
+        await obs.nc.publish(f"$JS.API.STREAM.INFO.{tasks.TASKS_STREAM}", b"", reply=key)
+    await obs.nc.flush()
+    await asyncio.sleep(0.5)
+    state, marker = await records(claude).outcome(task["id"])
+    assert state == "done" and marker["author"] == "codex"
+    stored = await claude.js.stream_info(f"KV_{DONE_BUCKET}", subjects_filter=key)
+    assert stored.state.subjects == {key: 1}  # the flood was refused, the record kept
+
+    # The replay, as a copy without the original message id (so not deduplicated by the hub): run
+    # by a fresh worker process state, so only the hub record stands between it and a second run.
+    await claude.js.publish(tasks.task_subject(PROJECT, "developer"), raw)
+    monkeypatch.setenv("CPEER_STATE_DIR", str(tmp_path / "fresh-state"))
+    fresh = await connect("codex")
+    try:
+        before = await _stored(claude)
+
+        async def drained(w):
+            return await _stored(claude) < before
+
+        await run_worker(fresh, drained, argv=counting_cmd(count))
+    finally:
+        await fresh.close()
+    assert runs(count) == 1
+    assert codex.state.task_done(task["id"]) == "completed"  # and the first worker remembers it
+
+
+async def _stored(peer: Peer) -> int:
+    info = await peer.js.stream_info(
+        tasks.TASKS_STREAM, subjects_filter=tasks.task_subject(PROJECT, "developer")
+    )
+    return sum((info.state.subjects or {}).values())
+
+
+async def test_a_reflection_flood_cannot_evict_queued_tasks(hub):
+    """evict.py: 62,000 reflected stream-info replies onto cpeer.tasks.factory.junk evicted a queued
+    task (discard old). Now that subject stores nothing, and a full stream refuses new messages
+    instead of dropping queued ones."""
+    obs, claude = hub[OBSERVER], hub["claude"]
+    task = await tasks.submit(claude, project=PROJECT, role="reviewer", issue=issue(number()), note="victim")
+    junk = f"{tasks.TASK_PREFIX}.{PROJECT}.junk"
+    for _ in range(500):
+        await obs.nc.publish(f"$JS.API.STREAM.INFO.{tasks.TASKS_STREAM}", b"", reply=junk)
+    await obs.nc.flush()
+    await asyncio.sleep(0.5)
+    info = await claude.js.stream_info(tasks.TASKS_STREAM, subjects_filter=junk)
+    assert not info.state.subjects
+    assert info.config.discard == api.DiscardPolicy.NEW
+    assert info.config.max_bytes == tasks.STREAM_MAX_BYTES
+    assert (await claude.js.get_msg(tasks.TASKS_STREAM, seq=task["seq"])).subject == tasks.task_subject(
+        PROJECT, "reviewer"
+    )
