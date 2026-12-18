@@ -160,3 +160,28 @@ async def test_launch_commit_failure_reaps_child_before_return(tmp_path, monkeyp
             if child is not None and child.returncode is None:
                 child.kill()
                 await child.wait()
+
+
+async def test_listener_cleans_up_child_inheriting_stdout(tmp_path):
+    import asyncio
+    import sys
+    import time
+    from contextlib import closing
+
+    from context_peer.state import LocalState
+
+    marker = tmp_path / "child"
+    child = "import time, pathlib, sys; time.sleep(.4); pathlib.Path(sys.argv[1]).touch()"
+    leader = (
+        "import subprocess, sys; subprocess.Popen([sys.executable, '-c', *sys.argv[1:]]); "
+        "print('HTTP 429'); sys.exit(1)"
+    )
+    with closing(LocalState("codex", tmp_path)) as state:
+        state.add_unread("a", "claude", time.time(), "s", b"{}")
+        owner = state.claim_exec("a", 2)
+        output = bytearray()
+        argv = [sys.executable, "-c", leader, child, str(marker)]
+        assert await cli._exec(argv, {"id": "a"}, 2, state, owner, output) == 1
+        assert b"HTTP 429" in output
+        await asyncio.sleep(0.6)
+        assert not marker.exists()

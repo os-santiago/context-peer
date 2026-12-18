@@ -12,7 +12,7 @@ import uuid
 import nats.js.errors as js_errors
 import pytest
 
-from context_peer import records, tasks, worker
+from context_peer import records, rest, tasks, worker
 from context_peer.state import LocalState
 
 from .test_work_queue_offline import REPO, signed, task_bytes  # noqa: F401 - fixture
@@ -172,7 +172,8 @@ def harness(hub, tmp_path, monkeypatch):
     async def post(task, msg_type, text):
         log.append(f"post {msg_type}")
 
-    async def ran(msg, seq, task, label):
+    async def ran(msg, seq, task, label, permit):
+        assert permit == rest.Permit()
         log.append("run")
         return "ran"
 
@@ -281,7 +282,8 @@ def run_harness(harness, monkeypatch):
     monkeypatch.setattr(w, "_run", worker.Worker._run.__get__(w))
     verified = tasks.verify_task(w.peer, task, "cpeer.tasks.p.developer", submitters={"boss"}, pinned=REPO)[0]
 
-    async def fake_command(*a, **k):
+    async def fake_command(argv, payload, *, output, **kwargs):
+        assert isinstance(output, bytearray)
         log.append("command")
         return 0, "exited"
 
@@ -298,7 +300,7 @@ async def test_an_exhausted_run_budget_dead_letters_without_running(run_harness)
     for _ in range(tasks.TASK_MAX_ATTEMPTS):  # five runs stopped by SIGTERM: no outcome
         await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
     msg = FakeMsg(task)
-    out = await w._run(msg, 7, verified, "t")
+    out = await w._run(msg, 7, verified, "t", rest.Permit())
     assert out.startswith("dead-lettered") and "command" not in log and msg.calls == ["term"]
     assert (await w.records.outcome(TASK_ID))[1]["outcome"] == "dead-lettered"
 
@@ -311,7 +313,7 @@ async def test_an_unconfirmed_run_record_defers_instead_of_dead_lettering(run_ha
 
     monkeypatch.setattr(w.records, "record_run", unconfirmed)
     msg = FakeMsg(task)
-    out = await w._run(msg, 7, verified, "t")
+    out = await w._run(msg, 7, verified, "t", rest.Permit())
     assert out.startswith("deferred") and msg.calls == ["nak"] and "release" in log
     assert "command" not in log and (await w.records.outcome(TASK_ID))[0] == "none"
 
@@ -325,7 +327,7 @@ async def test_a_completed_run_whose_outcome_the_hub_refuses_is_not_acked(run_ha
     monkeypatch.setattr(w.records, "mark", refused)
     msg = FakeMsg(task)
     with pytest.raises(worker.CpeerError, match="did not store its outcome"):
-        await w._run(msg, 7, verified, "t")
+        await w._run(msg, 7, verified, "t", rest.Permit())
     assert msg.calls == [] and "release" not in log  # unacked, claim kept
     assert w.peer.state.task_done(TASK_ID) == "completed"
 
@@ -491,5 +493,149 @@ async def test_an_outcome_the_hub_does_not_hold_is_never_taken_as_stored(run_har
         assert await w._publish_outcome({"id": TASK_ID}, "completed") is False
     msg = FakeMsg(task)
     with pytest.raises(worker.CpeerError, match="did not store its outcome"):
-        await w._run(msg, 7, verified, "t")
+        await w._run(msg, 7, verified, "t", rest.Permit())
     assert msg.calls == []
+
+
+@pytest.mark.parametrize("during", ["presence", "reservation"])
+async def test_rest_before_launch_preserves_last_run(run_harness, monkeypatch, during):
+    w, kv, peers, log, task, verified = run_harness
+    for _ in range(tasks.TASK_MAX_ATTEMPTS - 1):
+        await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+
+    async def pause(*args, **kwargs):
+        rest.update(w.peer, "usage-limit")
+
+    original = kv.update
+
+    async def pause_after_write(*args, **kwargs):
+        await original(*args, **kwargs)
+        await pause()
+
+    with monkeypatch.context() as patch:
+        if during == "presence":
+            patch.setattr(w, "_presence", pause)
+        else:
+            patch.setattr(kv, "update", pause_after_write)
+        msg = FakeMsg(task)
+        await w._run(msg, 7, verified, "t", rest.Permit())
+        assert msg.calls == ["nak"] and log == ["release"]
+    rest.update(w.peer, "clear")
+    await w._run(FakeMsg(task), 7, verified, "t", rest.Permit())
+    assert log.count("command") == 1
+    with pytest.raises(records.RunsExhausted):
+        await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+
+
+@pytest.mark.parametrize("poison", ["malformed", "other-worker", "wrong-digest"])
+async def test_invalid_cancellation_never_refunds_a_run(hub, poison):
+    kv, peers = hub
+    mine = records.TaskRecords(peers["peer"], "p", "developer", {"peer", "peer2"})
+    assert await mine.record_run(TASK_ID, None, 1) == 1
+    key = f"{records.base_key('p', 'developer', TASK_ID)}.run.1"
+    cancel = f"{key}.cancel"
+    if poison == "malformed":
+        kv.data[cancel] = b"{"
+    else:
+        author = peers["peer2" if poison == "other-worker" else "peer"]
+        data = kv.data[key] if poison == "other-worker" else b"unrelated"
+        kv.data[cancel] = author._sign_doc(records.DONE_BUCKET, cancel, mine._cancellation(TASK_ID, data))
+    with pytest.raises(records.RunsExhausted):
+        await mine.record_run(TASK_ID, None, 1)
+    assert peers["peer"].rejected
+
+
+async def test_launched_usage_limit_counts_as_run(run_harness, monkeypatch):
+    w, _, _, _, task, verified = run_harness
+
+    async def limited(*args, output, **kwargs):
+        output.extend(b"API usage limit")
+        return 1, "exited"
+
+    monkeypatch.setattr(worker, "run_command", limited)
+    msg = FakeMsg(task)
+    result = await w._run(msg, 7, verified, "t", rest.Permit())
+    assert result.startswith("usage-limit") and msg.calls == ["nak"]
+    with pytest.raises(records.RunsExhausted):
+        await w.records.record_run(TASK_ID, None, 1)
+
+
+@pytest.mark.parametrize("mode", ["heartbeat", "stale", "listen", "listen-error"])
+def test_live_child_stops_reconnect_and_redelivery(harness, monkeypatch, capsys, mode):
+    import time
+    from unittest.mock import AsyncMock, Mock
+
+    from context_peer import cli
+    from context_peer.errors import CpeerError
+
+    w, _, _, log, task = harness
+    peer = w.peer
+    peer.presence_set = AsyncMock()
+    peer.send = AsyncMock(side_effect=CpeerError("offline"))
+    msg = FakeMsg(task)
+    msg.in_progress = AsyncMock(side_effect=CpeerError("heartbeat timeout"))
+    if mode == "stale":
+        msg.in_progress = AsyncMock()
+        w.claims.claim = AsyncMock(side_effect=[None, worker.ClaimConflictError("lost", {})])
+    w._run = worker.Worker._run.__get__(w)
+    w._check_consumer = AsyncMock()
+    peer.js.pull_subscribe_bind = AsyncMock()
+    sub = peer.js.pull_subscribe_bind.return_value
+    sub.fetch.side_effect = [[msg], [msg]]
+    monkeypatch.setattr(worker.Worker, "interval", 0.001)
+    monkeypatch.setattr(worker, "TERMINATE_GRACE", 0.001)
+    monkeypatch.setattr(rest, "KILL_GRACE", 0.01, raising=False)
+    monkeypatch.setattr(os, "killpg", Mock(side_effect=PermissionError))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    connections = []
+
+    async def connect(cfg, session):
+        connections.append(cfg)
+        assert len(connections) == 1, "reconnected with a live child"
+        spawn.return_value = types.SimpleNamespace(
+            pid=123, returncode=None, stdout=asyncio.StreamReader(), stdin=Mock(drain=AsyncMock())
+        )
+        return await session(peer)
+
+    monkeypatch.setattr(cli, "_with_peer", connect)
+    if mode.startswith("listen"):
+        if mode == "listen-error":
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def broken_refresh(*args):
+                try:
+                    yield
+                finally:
+                    spawn.return_value.returncode = 0  # late exit after KILL grace
+                    raise CpeerError("presence failed")
+
+            monkeypatch.setattr(rest, "refresh_work", broken_refresh)
+
+        async def batches(**kwargs):
+            yield [dict(id=k, thread="t", project="p", **{"from": "boss"}) for k in ("a", "b")]
+
+        for k in ("a", "b"):
+            peer.state.add_unread(k, "boss", time.time(), "s", b"{}")
+        peer.listen = batches
+        args = types.SimpleNamespace(
+            exec="true", exec_timeout=0.01, notify=False, timeout=None, once=True, ack=True
+        )
+        status = cli.cmd_listen(args, peer.cfg)
+        assert len(peer.state.unread()) == 2
+        monkeypatch.setattr(time, "time", lambda: 1e11)
+        assert peer.state.claim_exec("a", 1) is None
+    else:
+        status = cli._run_reconnecting(peer.cfg, lambda _: w.run())
+        sub.fetch.assert_awaited_once()
+        msg.in_progress.assert_awaited()
+        assert not msg.calls and "release" not in log
+    assert status == 1
+    spawn.assert_awaited_once()
+    peer.send.assert_awaited_once()
+    post = peer.send.await_args.kwargs
+    assert post["type"] == "blocked"
+    for text in (post["body"], capsys.readouterr().err):
+        assert "child-exit-unconfirmed" in text and "pid=123" in text

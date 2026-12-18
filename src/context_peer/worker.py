@@ -39,7 +39,7 @@ from typing import Any
 import nats.errors
 import nats.js.errors as js_errors
 
-from . import leaf, tasks
+from . import leaf, rest, tasks
 from .claims import ClaimConflictError, Claims
 from .errors import ConfigError, CpeerError, TurnLimitError
 from .records import RunsExhausted, TaskRecords
@@ -105,18 +105,16 @@ def exec_env(env: dict[str, str], user: ExecUser | None) -> dict[str, str]:
     return {**env, "HOME": user.home, "USER": user.name, "LOGNAME": user.name}
 
 
-async def _terminate(proc: asyncio.subprocess.Process) -> None:
+async def _terminate(
+    proc: asyncio.subprocess.Process, reader: asyncio.Task, child: rest.Child | None
+) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
-    if proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE)
-    # Always: the leader may have exited on SIGTERM while a descendant ignored it.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    await proc.wait()
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(rest.leader_exit(proc), timeout=TERMINATE_GRACE)
+    await rest.finish_group(proc, reader, child)
 
 
 async def run_command(
@@ -130,6 +128,8 @@ async def run_command(
     tick: Callable[[], Awaitable[str | None]],
     stop: asyncio.Event,
     user: ExecUser | None = None,
+    output: bytearray | None = None,
+    child: rest.Child | None = None,
 ) -> tuple[int | None, str]:
     """Run argv (no shell) with payload on stdin, in its own process group (so a stop kills every
     descendant) and, with ``user``, as that Unix user. Calls ``tick`` every ``interval`` seconds while
@@ -141,6 +141,8 @@ async def run_command(
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
             env=exec_env(env, user),
             cwd=cwd,
             start_new_session=True,
@@ -149,41 +151,37 @@ async def run_command(
     except OSError as exc:  # e.g. not executable or cwd not accessible for --exec-user
         return None, f"could not start the command: {exc.strerror or type(exc).__name__}"
 
-    async def feed() -> None:
-        assert proc.stdin is not None
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            proc.stdin.write(payload)
-            await proc.stdin.drain()
-            proc.stdin.close()
-
-    feeder = asyncio.create_task(feed())
-    waiter = asyncio.create_task(proc.wait())
+    if child is not None:
+        child.proc = proc
+    reader = asyncio.create_task(rest.capture(proc.stdout, output if output is not None else bytearray()))
+    feeder = asyncio.create_task(rest.feed(proc, payload))
+    waiter = asyncio.create_task(rest.leader_exit(proc))
     stopper = asyncio.create_task(stop.wait())
     deadline = time.monotonic() + timeout
-    try:
+
+    async def monitor() -> tuple[int | None, str]:
         while True:
             left = deadline - time.monotonic()
             done, _ = await asyncio.wait(
                 {waiter, stopper}, timeout=max(0.0, min(interval, left)), return_when=asyncio.FIRST_COMPLETED
             )
-            if waiter in done:
+            if waiter in done or proc.returncode is not None:
                 return proc.returncode, "exited"
             if stopper in done:
-                await _terminate(proc)
                 return None, "stopped"
             if time.monotonic() >= deadline:
-                await _terminate(proc)
                 return None, f"timed out after {timeout:.0f}s"
             reason = await tick()
             if reason:
-                await _terminate(proc)
                 return None, reason
+
+    try:
+        return await monitor()
     finally:
         stopper.cancel()
         feeder.cancel()
-        if proc.returncode is None:  # an exception (hub lost, cancelled): never leave it running
-            await _terminate(proc)
         waiter.cancel()
+        await _terminate(proc, reader, child)
 
 
 @dataclass
@@ -220,6 +218,7 @@ class Worker:
         self.ack_wait = float(tasks.TASK_ACK_WAIT)
         self.processed = 0
         self._presence_at = 0.0
+        self._work_fields = {}
 
     # -- setup --------------------------------------------------------------------------
 
@@ -252,7 +251,9 @@ class Worker:
         if not force and time.monotonic() - self._presence_at < PRESENCE_REFRESH_SECONDS:
             return
         try:
-            await self.peer.presence_set(status, note[:200], self.opts.project)
+            await self.peer.presence_set(
+                status, note[:200], self.opts.project, **(self._work_fields if status == "working" else {})
+            )
             self._presence_at = time.monotonic()
         except CpeerError as exc:
             _log(f"warning: presence not updated: {exc}")
@@ -269,9 +270,13 @@ class Worker:
             raise CpeerError(f"cannot open the work queue: {type(exc).__name__}") from None
         idle_note = f"{self.opts.role} worker for {self.opts.project}: idle"
         _log(f"{self.peer.cfg.agent} ({self.instance}) taking {self.opts.role} tasks of {self.opts.project}")
-        await self._presence("idle", idle_note, force=True)
+        if not rest.current(self.peer):
+            await self._presence("idle", idle_note, force=True)
         try:
             while not self.stop.is_set():
+                await rest.wait(self.peer, self.stop)
+                if self.stop.is_set():
+                    break
                 if self.peer.nc is None or self.peer.nc.is_closed:
                     raise CpeerError("connection to the hub lost")
                 try:
@@ -283,20 +288,27 @@ class Worker:
                 self.peer.pulls_ok += 1
                 for msg in msgs:
                     try:
+                        if rest.current(self.peer):
+                            await msg.nak()
+                            continue
                         outcome = await self.handle(msg)
                     except nats.errors.Error as exc:  # an ack, nak or term on a dropped connection
                         raise CpeerError(
                             f"work queue operation failed: {type(exc).__name__}; retry"
                         ) from None
                     _log(outcome)
-                    await self._presence("idle", idle_note, force=True)
+                    if rest.current(self.peer):
+                        await rest.publish(self.peer)
+                    else:
+                        await self._presence("idle", idle_note, force=True)
                     if self.opts.once and not outcome.startswith("ignored"):
                         return 0
-                await self._presence("idle", idle_note)
+                if not rest.current(self.peer):
+                    await self._presence("idle", idle_note)
         finally:
             with contextlib.suppress(nats.errors.Error):
                 await sub.unsubscribe()
-            if self.stop.is_set():
+            if self.stop.is_set() and not rest.current(self.peer):
                 with contextlib.suppress(CpeerError, nats.errors.Error):
                     await self.peer.presence_set("idle", "worker stopped", self.opts.project)
         return 0
@@ -357,7 +369,12 @@ class Worker:
         if finished:
             await self._release(task)
             return finished
-        return await self._run(msg, seq, task, label)
+        with rest.probe(self.peer) as ready:
+            if not ready:
+                await self._release(task)
+                await msg.nak(delay=self.opts.retry_delay)
+                return f"deferred {label}: account resting or probing"
+            return await self._run(msg, seq, task, label, ready)
 
     async def _retire_copy(
         self, msg: Any, seq: int, task: dict[str, Any], attempt: int, held: dict[str, Any]
@@ -391,9 +408,16 @@ class Worker:
             return f"dead-lettered {label}: {reason}"
         return ""
 
-    async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str) -> str:
+    async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str, permit: rest.Permit) -> str:
+        self._work_fields = dict(thread=task["thread"], started=rest.iso(rest.now()))
+        await self._presence("working", f"{task['thread']}: {self.opts.role} task", force=True)
         try:  # the run number
-            attempt = await self.records.record_run(task["id"], self.instance, tasks.TASK_MAX_ATTEMPTS)
+            attempt = await self.records.record_run(
+                task["id"],
+                self.instance,
+                tasks.TASK_MAX_ATTEMPTS,
+                cancelled=lambda: bool(rest.current(self.peer)),
+            )
         except RunsExhausted as exc:
             result = await self._give_up(msg, seq, task, tasks.TASK_MAX_ATTEMPTS, str(exc))
             await self._release(task)
@@ -405,7 +429,10 @@ class Worker:
             await msg.nak(delay=self.opts.retry_delay)
             await self._release(task)
             return f"deferred {label}: run not recorded ({exc}); retrying in {self.opts.retry_delay:.0f}s"
-        await self._presence("working", f"{task['thread']}: {self.opts.role} task", force=True)
+        if attempt is None:
+            await self._release(task)
+            await msg.nak()
+            return f"resting: released {label}"
         payload = {
             "notice": UNTRUSTED_NOTICE,
             "task": {
@@ -440,17 +467,21 @@ class Worker:
             return None
 
         started = time.monotonic()
-        code, why = await run_command(
-            self.opts.argv,
-            json.dumps(payload, ensure_ascii=False).encode() + b"\n",
-            env=self.opts.env,
-            cwd=self.opts.cwd,
-            timeout=self.opts.exec_timeout,
-            interval=self.interval,
-            tick=tick,
-            stop=self.stop,
-            user=self.opts.exec_user,
-        )
+        output = bytearray()
+        async with rest.guard_child(self.peer, task) as child:
+            code, why = await run_command(
+                self.opts.argv,
+                json.dumps(payload, ensure_ascii=False).encode() + b"\n",
+                env=self.opts.env,
+                cwd=self.opts.cwd,
+                timeout=self.opts.exec_timeout,
+                interval=self.interval,
+                tick=tick,
+                stop=self.stop,
+                user=self.opts.exec_user,
+                output=output,
+                child=child,
+            )
         took = int(time.monotonic() - started)
         if why == "stopped":
             await msg.nak()
@@ -462,6 +493,12 @@ class Worker:
             # redelivery then finds the issue claimed (by the operator, or done) and is handled.
             await self._post(task, "blocked", f"stopped after {took}s: {why}")
             return f"stopped {label}: {why}"
+        outcome, until = rest.classify(self.peer.cfg, code, output)
+        rest.update(self.peer, outcome, until, probe=permit)
+        if outcome == "usage-limit":
+            await self._release(task)
+            await msg.nak()
+            return f"usage-limit: released {label}"
         if code == 0:
             if not await self._mark(task, "completed"):
                 # Without the hub record, another worker could run a redelivered copy. Keep the
@@ -479,13 +516,14 @@ class Worker:
                 raise CpeerError(f"completed {label} but the ack was not confirmed; reconnecting")
             return f"completed {label} in {took}s"
         failure = f"exit status {code}" if code is not None else why
-        if attempt >= tasks.TASK_MAX_ATTEMPTS:
+        if outcome == "permanent" or attempt >= tasks.TASK_MAX_ATTEMPTS:
             result = await self._give_up(msg, seq, task, attempt, f"last attempt failed: {failure}")
             await self._release(task)
             return result
-        await msg.nak(delay=self.opts.retry_delay)
+        delay = min(MAX_DELAY, self.opts.retry_delay * 2 ** (attempt - 1))
+        await msg.nak(delay=delay)
         await self._release(task)
-        return f"attempt {attempt} of {label} failed ({failure}); retrying in {self.opts.retry_delay:.0f}s"
+        return f"attempt {attempt} of {label} failed ({failure}); retrying in {delay:.0f}s"
 
     async def _give_up(self, msg: Any, seq: int, task: dict[str, Any], attempt: int, reason: str) -> str:
         await self._dead_letter(msg, seq, reason, attempt, task)

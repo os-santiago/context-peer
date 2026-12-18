@@ -600,3 +600,48 @@ async def test_handler_can_write_state_and_stale_completion_warns(make_peer, tmp
         assert receiver.state.claim_exec(msg["id"], 1)
     finally:
         await close_all(sender, receiver)
+
+
+async def test_limit_releases_listener_and_gates_pulls(make_peer, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from context_peer import rest
+
+    at = datetime(2026, 12, 18, 15, 30, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+    sender = await make_peer("sender")
+    agent = await make_peer("listener", project=sender.cfg.project)
+    try:
+        cfg = config_file(tmp_path, agent)
+
+        async def run(*args):
+            return await asyncio.to_thread(cli.main, ["--config", cfg, *args])
+
+        sent = await sender.send(to=agent.cfg.agent, thread="test", type="note", body="test")
+        script = (
+            "import sys;sys.stderr.write('API usage limit ... try again at 2026-12-18T15:40:00Z');sys.exit(1)"
+        )
+        cmd = f'{sys.executable} -c "{script}"'
+        args = ["listen", "--once", "--ack", "--exec"]
+        assert await run(*args, cmd) == 0
+        assert [m["id"] for m in await agent.unread()] == [sent["id"]]
+        assert sent["id"] not in agent.state.notified(executing=True)
+
+        async def presence():
+            return next(e for e in await sender.presence_list() if e["agent"] == agent.cfg.agent)
+
+        row = await presence()
+        assert row["status"] == "resting" and row["until"] == "2026-12-18T15:40:00Z"
+        await sender.send(to=agent.cfg.agent, thread="test", type="note", body="another")
+        assert await run(*args, "true", "--timeout", "0.5") == 3
+        assert await pending(agent) == 1
+        at = at.replace(minute=40)
+        assert await run(*args, "true") == 0
+        assert (await presence())["status"] == "idle"
+        assert not await agent.unread()
+        assert await run("rest", "--until", "2026-12-18T17:00:00+01:00", "--reason", "manual") == 0
+        assert (await presence())["until"] == "2026-12-18T16:00:00Z"
+        assert await run("rest", "--clear") == 0
+        assert not rest.current(agent)
+    finally:
+        await close_all(sender, agent)

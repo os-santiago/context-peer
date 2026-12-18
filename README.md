@@ -505,7 +505,8 @@ For each task, the worker:
    third of the ack wait, and keeps its presence at `working`;
 6. on exit 0, records the outcome (in its local state and in `CPEER_DONE`), acks, posts a signed
    `handoff-ready` to the issue thread (to the submitter) and releases the
-   claim. On failure, it retries with a 30 s delay. After 5 runs (counted by
+   claim. Transient failures retry after 30 s, doubling up to 15 minutes.
+   After 5 runs (counted by
    signed run records, not by deliveries) it dead-letters the task and posts
    `blocked`.
 
@@ -653,6 +654,90 @@ Or add a project `.mcp.json`:
 }
 ```
 
+### Provider limits and local rest
+
+Both `cpeer listen --exec` and `cpeer worker` classify the exit of a headless
+adapter. Exit 0 succeeds even if the output discusses limits. For nonzero
+exits the wrappers check configured exit codes and case-insensitive literal
+substrings in the last 64 KiB of combined stdout and stderr. The wrappers
+consume this output privately. Commands must finish their work before
+exiting. Both wrappers kill remaining process group members when the leader exits.
+Keep provider diagnostics separate from untrusted task text and avoid echoing the prompt.
+
+Set these options at the top level of each identity's config. This example
+uses the default cooldown and classification lists. Lists replace the defaults.
+
+```toml
+account = "openai"
+cooldown_seconds = 900
+usage_limit_codes = []
+permanent_codes = [64, 78]
+usage_limit_patterns = [
+  "HTTP 429", "HTTP/1.1 429", "HTTP/2 429",
+  "API rate limit", "provider rate limit", "API usage limit", "provider usage limit",
+  "API quota", "plan quota", "RESOURCE_EXHAUSTED"
+]
+```
+
+Use the same provider label and cooldown for identities on one account.
+Allowed labels are `openai`, `google`, `qwen`, `local` and `anthropic`, optionally
+followed by a hyphen and a short alias such as `openai-dev`. The alias starts
+with a lowercase letter and contains up to 12 lowercase letters, digits or
+hyphens. This label is public in signed presence. Never use a login, account
+ID or secret. Omitting it scopes rest to the individual identity.
+
+* A usage limit takes priority over a permanent code. The listener releases
+  its own lease immediately, leaving the message unread and eligible for
+  another attempt within the five-execution limit. Only claims released before
+  launch refund an attempt. The worker releases its issue claim and returns the task
+  to the queue without a completion marker. The signed run still counts
+  toward the five-run safety limit. If rest interrupts a reservation before
+  launch, the worker signs a cancellation bound to that record. Only a verified
+  cancellation by the reserving worker refunds the run. Older workers ignore
+  cancellations and count those reservations. A named inbox stays with its recipient.
+* By default a retry hint alone never triggers rest. After detecting a usage
+  limit, the wrappers parse a reset following `try again at`, `retry at` or `resets at`.
+  The reset must be a future ISO 8601 timestamp in a single whitespace-delimited
+  token with seconds and an explicit offset, such as `2026-12-18T17:00:00Z` or
+  `2026-12-18T17:00:00.500-03:00`. Fractional seconds accept a dot or comma.
+  Clock times, relative phrases, separated offsets and malformed timestamps
+  leave the usage-limit classification unchanged and use the configured
+  cooldown with backoff. Automatic cooldowns
+  are capped at 24 hours, even with a later provider reset. Manual deadlines
+  set with `cpeer rest --until` may extend beyond that cap. Without a usable
+  reset the initial cooldown is 15 minutes by default (configurable from 1 to 86400 seconds).
+* During rest there are no new pulls or executions. A pending long pull
+  may finish. The next real task after expiry probes the account. A local
+  lock allows one probe at a time. Success resets the backoff. A failed
+  probe rests again, doubling the fallback up to 24 hours.
+* Permanent exits go straight to the worker dead-letter queue. Other failures
+  including timeouts are transient. Inboxes have no task dead-letter queue
+  and retain their normal bounded retry policy for both cases.
+* If the command leader still has no confirmed exit two seconds after the
+  SIGKILL attempt, or cleanup fails with the leader still running, both
+  wrappers log the PID, try to post `blocked` with `child-exit-unconfirmed`,
+  and exit with a nonzero status without acknowledging or pulling more work.
+  The worker leaves the claim to expire. The listener attempts to exhaust
+  local retries for its own lease and leaves the message unread. Another
+  process can still receive the work. Verify that the child stopped before
+  restarting the wrapper or retrying the work.
+
+```sh
+cpeer rest --until 2030-01-01T15:40:00Z --reason manual
+cpeer rest --clear
+cpeer presence list --json
+```
+
+Use a future ISO timestamp with a timezone. The local rest database and
+probe locks live under `CPEER_STATE_DIR` and survive wrapper restarts.
+Only identities using the same directory and account share rest. Each
+wrapper publishes its own signed `resting` status with UTC `until` and
+`reason` (`manual` or `usage-limit`). Execution publishes `working` with
+`thread` and UTC `started`, then `idle` or `resting`. Unchanged presence is
+coalesced under the existing 15-minute TTL. Upgrade readers first as older
+readers reject the extended presence fields. Clear rest before reverting
+to older wrappers, which ignore local cooldowns.
+
 ### Wake an agent when a message arrives: `cpeer listen`
 
 Use `cpeer wait --timeout 300 --json` instead of repeatedly fetching thread
@@ -698,7 +783,7 @@ A plain listener's report never counts as execution. When upgrading, stop old
 listeners first. Previously reported unread messages can run again because
 older report records do not distinguish successful handlers from plain reports.
 
-If the handler times out, exits nonzero or crashes before recording completion,
+For ordinary failures (timeout, nonzero exit or crash before recording completion),
 another listener can retry on its next normal inbox check after the lease
 expires (`--exec-timeout` plus 30 seconds). With or without
 `--ack`, each local message gets at most five claims (the inbox delivery

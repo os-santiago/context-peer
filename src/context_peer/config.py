@@ -6,6 +6,7 @@ Credentials are referenced by file path only and are never printed.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -64,6 +65,24 @@ class Config:
     # JetStream domain of the hub when `server` is a local leaf node (cpeer init --leaf): writes to
     # buckets with a single writer (the project context) go to the hub through this domain.
     hub_domain: str | None = None
+    account: str | None = None
+    cooldown_seconds: int = 900
+    usage_limit_codes: list[int] = field(default_factory=list)
+    permanent_codes: list[int] = field(default_factory=lambda: [64, 78])
+    usage_limit_patterns: list[str] = field(
+        default_factory=lambda: [
+            "HTTP 429",
+            "HTTP/1.1 429",
+            "HTTP/2 429",
+            "API rate limit",
+            "provider rate limit",
+            "API usage limit",
+            "provider usage limit",
+            "API quota",
+            "plan quota",
+            "RESOURCE_EXHAUSTED",
+        ]
+    )
     source: str = field(default="defaults", compare=False)
 
     @property
@@ -97,6 +116,10 @@ class Config:
             if isinstance(value, dict):  # issue_repos: keys are project tokens, values OWNER/REPO
                 inner = ", ".join(f'{k} = "{v}"' for k, v in sorted(value.items()))
                 lines.append(f"{key} = {{ {inner} }}")
+            elif isinstance(value, list):
+                # JSON escapes C0 controls, but TOML also forbids literal DEL.
+                encoded = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+                lines.append(f"{key} = {encoded}")
             elif isinstance(value, int):
                 lines.append(f"{key} = {value}")
             else:
@@ -123,12 +146,30 @@ def _issue_repos(value: Any, origin: str) -> dict[str, str]:
     return out
 
 
+def valid_account(value):
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"(openai|google|qwen|local|anthropic)(?:-[a-z][a-z0-9-]{0,11})?", value)
+    )
+
+
 def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
     known = {f.name for f in fields(Config)} - {"source"}
     unknown = set(data) - known
     if unknown:
         raise ConfigError(f"{origin}: unknown setting(s): {', '.join(sorted(unknown))}")
     out = dict(data)
+    if "account" in out and not valid_account(out["account"]):
+        raise ConfigError("account must be a provider label with an optional short alias")
+    cooldown = out.get("cooldown_seconds", 900)
+    if type(cooldown) is not int or not 1 <= cooldown <= 86400:
+        raise ConfigError("cooldown_seconds must be an integer from 1 to 86400")
+    for key in ("usage_limit_codes", "permanent_codes"):
+        codes = out.get(key, [])
+        if not isinstance(codes, list) or any(type(c) is not int or not 1 <= c <= 255 for c in codes):
+            raise ConfigError(f"{key} must be an array of nonzero exit codes")
+    patterns = out.get("usage_limit_patterns", [])
+    if not isinstance(patterns, list) or any(not isinstance(p, str) or not p.strip() for p in patterns):
+        raise ConfigError("usage_limit_patterns must be an array of nonempty strings")
     for name in ("max_thread_messages", "max_message_age_days"):
         if name in out:
             try:

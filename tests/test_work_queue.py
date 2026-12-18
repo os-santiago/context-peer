@@ -373,7 +373,16 @@ async def _dlq(peer, project, count):
     return entries if len(entries) >= count else None
 
 
-async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_result(factory, tmp_path):
+async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_result(
+    factory, tmp_path, monkeypatch
+):
+    release = Worker._release
+
+    async def delayed_release(self, task):
+        await asyncio.sleep(0.35)
+        await release(self, task)
+
+    monkeypatch.setattr(Worker, "_release", delayed_release)
     out = tmp_path / "runs"
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(11))
     await factory.start("f1", record_cmd(out, 0, 3), retry_delay=0.2)
@@ -384,9 +393,13 @@ async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_resul
     assert entry["reason"] == "last attempt failed: exit status 3"
     marker = await wait_for(lambda: factory.outcome(task["id"]), timeout=15)  # written after the DLQ
     assert marker["outcome"] == "dead-lettered"
-    thread = await factory.boss.thread(factory.project, f"{factory.project}-11")
+
+    async def released():
+        return await Claims(factory.boss).get(factory.project, 11) is None
+
+    thread = await wait_for(lambda: factory.boss.thread(factory.project, f"{factory.project}-11"), timeout=15)
     assert [m["type"] for m in thread] == ["blocked"]
-    assert await Claims(factory.boss).get(factory.project, 11) is None
+    await wait_for(released, timeout=15)
 
 
 async def test_a_task_for_an_issue_claimed_by_someone_else_waits(factory, tmp_path):
@@ -555,3 +568,29 @@ async def test_provision_raises_an_outdated_delivery_budget_in_place(factory):
     assert result[tasks.consumer_name(factory.project, "developer")] == "exists"
     info = await js.consumer_info(tasks.TASKS_STREAM, name)
     assert info.config.max_deliver == tasks.TASK_MAX_DELIVERIES + 1 and info.num_pending == 1
+
+
+async def test_limited_worker_returns_task_to_available_worker(factory, tmp_path):
+    from context_peer import rest
+
+    task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(1))
+    limited = await factory.start(
+        "limited", [sys.executable, "-c", "print('API quota exceeded');raise SystemExit(1)"]
+    )
+    await wait_for(lambda: rest.current(limited.peer))
+    assert not await factory.outcome(task["id"])
+    assert await stored(factory.boss, factory.project) == 1
+    out = tmp_path / "runs"
+    available = await factory.start("available", record_cmd(out))
+    await wait_for(lambda: available.processed == 1)
+    assert lines(out) == [task["id"], "2"]
+    assert limited.processed == 0
+
+
+async def test_permanent_failure_dead_letters_immediately(factory, tmp_path):
+    out = tmp_path / "runs"
+    task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(1))
+    await factory.start("permanent", record_cmd(out, 0, 64))
+    marker = await wait_for(lambda: factory.outcome(task["id"]))
+    assert marker["outcome"] == "dead-lettered"
+    assert lines(out) == [task["id"], "1"]

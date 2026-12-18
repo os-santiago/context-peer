@@ -62,3 +62,44 @@ def test_wait_uses_one_listener(monkeypatch):
     monkeypatch.setattr(cli, "load", lambda path: Config(agent="alice"))
     assert cli.main(["wait", "--json", "--timeout", "1"]) == 0
     assert calls == ["connect", "pull"]
+
+
+async def test_account_transitions_coalesce_and_sign_work_and_rest():
+    peer = Peer(Config(agent="agent", account="openai"))
+    peer.signer, _ = signing.Signer.generate("agent")
+    peer.trust = Mock()
+    peer.trust.verify.return_value = True
+    peer.js = AsyncMock()
+    kv = peer.js.key_value.return_value
+    kv.get.side_effect = errors.KeyNotFoundError()
+    for status, fields in [
+        ("working", dict(thread="cp-29", started="2026-12-18T15:00:00Z")),
+        ("resting", dict(reason="usage-limit", until="2026-12-18T15:40:00Z")),
+        ("idle", {}),
+    ]:
+        first = await peer.presence_set(status, **fields)
+        assert first["account"] == "openai"
+        kv.get.side_effect = None
+        kv.get.return_value = SimpleNamespace(value=kv.put.await_args.args[1])
+        assert await peer.presence_set(status, **fields) == first
+    assert kv.put.await_count == 3
+
+
+async def test_closed_connection_during_final_presence(tmp_path, capsys):
+    import nats.errors
+    import pytest
+
+    from context_peer import rest
+    from context_peer.errors import CpeerError
+
+    peer = Peer(Config(agent="alice", project="p"))
+    peer.state = SimpleNamespace(dir=tmp_path)
+    peer.signer, _ = signing.Signer.generate("alice")
+    peer.js = AsyncMock()
+    kv = peer.js.key_value.return_value
+    kv.get.side_effect = errors.KeyNotFoundError()
+    kv.put.side_effect = nats.errors.ConnectionClosedError()
+    await rest.publish(peer)
+    assert "presence not updated" in capsys.readouterr().err
+    with pytest.raises(CpeerError):
+        await peer.presence_set("idle")
