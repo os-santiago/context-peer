@@ -23,7 +23,7 @@ import os
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -266,6 +266,16 @@ class LocalState:
             ).rowcount
             == 1
         )
+
+    @contextlib.contextmanager
+    def exec_launch(self, msg_id: str, owner: str, timeout: float) -> Iterator[bool]:
+        """Exclude takeover from the final lease check through spawn only."""
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield self.renew_exec(msg_id, owner, timeout)
+        except sqlite3.Error as exc:
+            raise StateError(f"cannot reserve handler launch for {msg_id}: {type(exc).__name__}") from exc
 
     @_db_errors
     def complete_exec(self, msg_id: str, owner: str, ack: bool) -> bool:

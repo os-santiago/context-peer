@@ -60,3 +60,33 @@ async def test_migrate_walks_every_page_of_consumers_before_switching():
     assert offsets == [0, 256, 512, 515]
     assert sorted(updated) == [f"inbox-{a}" for a in agents]
     assert result[client_mod.STREAM] == "subject format 2"
+
+
+async def test_spawn_failure_holds_write_lock_then_rolls_back(tmp_path, monkeypatch, capsys):
+    import asyncio
+    import sqlite3
+    import time
+    from contextlib import closing
+
+    import pytest
+
+    from context_peer.state import LocalState
+
+    with closing(LocalState("codex", tmp_path)) as state:
+        state.add_unread("a", "claude", time.time(), "s", b"{}")
+        owner = state.claim_exec("a", 1)
+        expiry = state.db.execute("SELECT expires FROM exec_claims").fetchone()
+
+        async def fail(*args, **kwargs):
+            with (
+                closing(sqlite3.connect(state.path, timeout=0)) as other,
+                pytest.raises(sqlite3.OperationalError, match="locked"),
+            ):
+                other.execute("BEGIN IMMEDIATE")
+            raise FileNotFoundError
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
+        assert await cli._exec(["missing"], {"id": "a"}, 60, state, owner) == -1
+        assert "spawn failed" in capsys.readouterr().err
+        assert not state.db.in_transaction
+        assert state.db.execute("SELECT expires FROM exec_claims").fetchone() == expiry

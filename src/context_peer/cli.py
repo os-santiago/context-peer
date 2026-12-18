@@ -31,6 +31,7 @@ from .client import (
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES, VERDICTS, check_agent
 from .errors import ConfigError, CpeerError
+from .state import LocalState
 from .tasks import ROLES
 from .textsafe import neutralize, neutralize_obj
 
@@ -339,6 +340,7 @@ def cmd_inbox(args: argparse.Namespace, cfg: Config) -> int:
 
 LISTEN_BACKOFF_MAX = 60.0
 EXEC_TIMEOUT_SECONDS = 300
+EXEC_SPAWN_TIMEOUT = 5
 
 
 class _ListenTimeout(Exception):
@@ -361,11 +363,21 @@ def _notify(notify_send: str, env: dict[str, Any]) -> None:
         print(f"warning: notify-send failed: {type(exc).__name__}", file=sys.stderr)
 
 
-async def _exec(argv: list[str], env: dict[str, Any], timeout: float) -> int:
+async def _exec(
+    argv: list[str], env: dict[str, Any], timeout: float, state: LocalState, owner: str
+) -> int | None:
     """Run the handler with the verified message as JSON on stdin. Message content never reaches
     argv, the environment or a shell."""
     payload = json.dumps({"notice": UNTRUSTED_NOTICE, "message": env}, ensure_ascii=False).encode() + b"\n"
-    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+    try:
+        with state.exec_launch(env["id"], owner, timeout) as current:
+            if not current:
+                return None
+            async with asyncio.timeout(EXEC_SPAWN_TIMEOUT):
+                proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+    except (OSError, TimeoutError) as exc:
+        print(f"warning: --exec spawn failed for {env['id']}: {type(exc).__name__}", file=sys.stderr)
+        return -1
     try:
         await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
     except TimeoutError:
@@ -411,9 +423,12 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
             if argv:
                 if not peer.state.renew_exec(env["id"], owner, args.exec_timeout):
                     continue
-                code = await _exec(argv, env, args.exec_timeout)
+                code = await _exec(argv, env, args.exec_timeout, peer.state, owner)
+                if code is None:
+                    continue
                 if code == 0:
-                    peer.state.complete_exec(env["id"], owner, args.ack)
+                    if not peer.state.complete_exec(env["id"], owner, args.ack):
+                        print(f"warning: lost lease for {env['id']}; completion ignored", file=sys.stderr)
                 else:
                     print(
                         f"warning: --exec handler exited {code} for {env['id']}; not acked", file=sys.stderr

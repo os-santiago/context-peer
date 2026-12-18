@@ -487,40 +487,56 @@ async def test_failed_exec_retries_after_plain_report(make_peer, tmp_path, capsy
         await close_all(sender, receiver)
 
 
-async def test_takeover_during_notification(make_peer, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pause", ["notification", "serialization"])
+async def test_takeover_before_spawn(make_peer, tmp_path, monkeypatch, pause):
     sender = await make_peer("claude")
     receiver = await make_peer("codex", project=sender.cfg.project)
     try:
         msg = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="pause")
         await receiver.inbox()
+        handler = tmp_path / "handler.py"
+        handler.write_text(HANDLER)
+        out = tmp_path / "calls"
         args = [
             "--config",
             config_file(tmp_path, receiver),
             "listen",
             "--once",
             "--timeout",
-            "2",
+            "5",
             "--exec",
-            sys.executable,
+            f"{sys.executable} {handler} {out} 0",
         ]
-        calls = []
-
-        async def run(*args):
-            calls.append(1)
-            return 0
+        loop = asyncio.get_running_loop()
+        takeovers = []
 
         def takeover(*unused):
             import sqlite3
 
+            takeovers.append(1)
             with sqlite3.connect(receiver.state.path) as db:
                 db.execute("UPDATE exec_claims SET expires=0")
-            assert cli.main(args) == 0
+            # Keep A paused until B has run the real command and recorded success.
+            future = asyncio.run_coroutine_threadsafe(asyncio.to_thread(cli.main, args), loop)
+            assert future.result(timeout=10) == 0
 
-        monkeypatch.setattr(cli, "_exec", run)
-        monkeypatch.setattr(cli, "_notify", takeover)
-        monkeypatch.setattr(cli.shutil, "which", lambda cmd: sys.executable)
-        assert await asyncio.to_thread(cli.main, args + ["--notify"]) == 0
-        assert calls == [1]
+        if pause == "notification":
+            monkeypatch.setattr(cli, "_notify", takeover)
+            monkeypatch.setattr(cli.shutil, "which", lambda cmd: sys.executable)
+            first = args + ["--notify"]
+        else:
+            dumps = json.dumps
+
+            def serialize(value, **kwargs):
+                if isinstance(value, dict) and value.get("notice") == cli.UNTRUSTED_NOTICE and not takeovers:
+                    takeover()
+                return dumps(value, **kwargs)
+
+            monkeypatch.setattr(json, "dumps", serialize)
+            first = args
+        assert await asyncio.to_thread(cli.main, first) == 0
+        assert takeovers == [1]
+        assert len(out.read_text().splitlines()) == 1
         assert not receiver.state.claim_exec(msg["id"], 1)
     finally:
         await close_all(sender, receiver)
@@ -551,5 +567,35 @@ async def test_stale_completion_and_retry_limit(make_peer):
         assert mid in state.notified(executing=True)
         assert mid not in state.notified()
         assert await receiver.unread()
+    finally:
+        await close_all(sender, receiver)
+
+
+async def test_handler_can_write_state_and_stale_completion_warns(make_peer, tmp_path, capsys):
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        msg = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="expire")
+        await receiver.inbox()
+        handler = tmp_path / "expire.py"
+        handler.write_text(
+            "import sqlite3, sys\n"
+            "with sqlite3.connect(sys.argv[1], timeout=1) as db:\n"
+            "    db.execute('UPDATE exec_claims SET expires=0')\n"
+        )
+        args = [
+            "--config",
+            config_file(tmp_path, receiver),
+            "listen",
+            "--once",
+            "--timeout",
+            "5",
+            "--ack",
+            "--exec",
+            f"{sys.executable} {handler} {receiver.state.path}",
+        ]
+        assert await asyncio.to_thread(cli.main, args) == 0
+        assert f"lost lease for {msg['id']}" in capsys.readouterr().err
+        assert receiver.state.claim_exec(msg["id"], 1)
     finally:
         await close_all(sender, receiver)
