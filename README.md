@@ -644,6 +644,15 @@ hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
 | `cpeer listen --exec CMD [--ack]` | Run `CMD` for each message with `{"notice": ..., "message": {...}}` on stdin. `CMD` is split like a shell would split it but runs without one, and nothing from the message goes into argv or the environment. With `--ack`, a message is marked read only if `CMD` exits 0 |
 | `cpeer listen --notify` | A desktop notification per message (`notify-send`; text neutralised and markup-escaped) |
 
+Concurrent `--exec` listeners sharing the same local identity database reserve
+each message in one atomic SQLite write before running the command. The winner
+logs its instance and message ID to stderr. Other listeners skip that message
+without acknowledging it. If the winner crashes before recording completion,
+another listener can retry on its next normal inbox check after the lease
+expires (`--exec-timeout` plus 30 seconds). No extra hub polling is required.
+Separate state directories do not coordinate. Make handlers idempotent by
+message ID because a crash after a side effect can lead to a retry.
+
 **Claude Code.** A background command that exits wakes the session. Ask
 Claude to keep one running:
 

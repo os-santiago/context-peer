@@ -369,3 +369,81 @@ async def test_inbox_wait_returns_as_soon_as_a_message_arrives(make_peer):
         assert time.monotonic() - start < 1.0
     finally:
         await close_all(claude, codex)
+
+
+async def test_concurrent_exec_claim(make_peer, tmp_path, monkeypatch):
+    import threading
+
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="race")
+        await receiver.inbox()
+        barrier = threading.Barrier(2)
+        listen = cli.Peer.listen
+
+        async def simultaneous(peer):
+            async for batch in listen(peer):
+                barrier.wait(timeout=5)
+                yield batch
+
+        monkeypatch.setattr(cli.Peer, "listen", simultaneous)
+        handler = tmp_path / "handler.py"
+        handler.write_text(HANDLER)
+        out = tmp_path / "runs"
+        args = [
+            "--config",
+            config_file(tmp_path, receiver),
+            "listen",
+            "--once",
+            "--exec",
+            f"{sys.executable} {handler} {out} 0",
+            "--timeout",
+            "8",
+        ]
+        assert await asyncio.gather(*(asyncio.to_thread(cli.main, args) for _ in range(2))) == [0, 0]
+        assert len(out.read_text().splitlines()) == 1
+        assert len(await receiver.unread()) == 1
+    finally:
+        await close_all(sender, receiver)
+
+
+async def test_exec_recovers_abandoned_claim(make_peer, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from context_peer import state as state_module
+
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        sent = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="retry")
+        await receiver.inbox()
+        state = receiver.state
+        now = time.time()
+        monkeypatch.setattr(state_module, "time", SimpleNamespace(time=lambda: now))
+        assert state.claim_exec(sent["id"], 1)
+        now += 30
+        assert not state.claim_exec(sent["id"], 1)
+        assert sent["id"] in state.notified()
+        # The holder disappears without marking or acking. Simulate lease expiry.
+        now += 2
+        handler = tmp_path / "handler.py"
+        handler.write_text(HANDLER)
+        out = tmp_path / "runs"
+        args = [
+            "--config",
+            config_file(tmp_path, receiver),
+            "listen",
+            "--once",
+            "--ack",
+            "--exec",
+            f"{sys.executable} {handler} {out} 0",
+            "--timeout",
+            "5",
+        ]
+        assert await asyncio.to_thread(cli.main, args) == 0
+        assert len(out.read_text().splitlines()) == 1
+        assert not await receiver.unread()
+        assert not state.claim_exec(sent["id"], 1)
+    finally:
+        await close_all(sender, receiver)

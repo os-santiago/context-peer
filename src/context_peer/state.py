@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (status) WHERE status = 'unread';
 CREATE TABLE IF NOT EXISTS ctx_hwm (key TEXT PRIMARY KEY, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS exec_claims (id TEXT PRIMARY KEY, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS tasks_done (id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts REAL NOT NULL);
 """
@@ -227,13 +228,33 @@ class LocalState:
             (msg_id,),
         )
         self.db.execute("DELETE FROM notified WHERE id = ?", (msg_id,))
+        self.db.execute("DELETE FROM exec_claims WHERE id = ?", (msg_id,))
         return cur.rowcount == 1
 
     @_db_errors
+    def claim_exec(self, msg_id: str, timeout: float) -> bool:
+        """One atomic CAS in the identity's inbox. Recheck stale batches even after completion."""
+        now = time.time()
+        return (
+            self.db.execute(
+                "INSERT INTO exec_claims(id, expires) "
+                "SELECT id, ? FROM messages WHERE id = ? AND status = 'unread' "
+                "AND NOT EXISTS (SELECT 1 FROM notified WHERE id = messages.id) "
+                "ON CONFLICT(id) DO UPDATE SET expires = excluded.expires WHERE exec_claims.expires <= ?",
+                (now + timeout + 30, msg_id, now),
+            ).rowcount
+            == 1
+        )
+
+    @_db_errors
     def notified(self) -> set[str]:
-        """Ids of unread messages that 'cpeer listen' already reported (it reports each once; the
-        message stays unread until acked)."""
-        return {row[0] for row in self.db.execute("SELECT id FROM notified")}
+        """Skip messages already reported or under a live exec lease, without acking either."""
+        return {
+            row[0]
+            for row in self.db.execute(
+                "SELECT id FROM notified UNION SELECT id FROM exec_claims WHERE expires > ?", (time.time(),)
+            )
+        }
 
     @_db_errors
     def mark_notified(self, ids: list[str]) -> None:

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import shlex
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, bundle, handoff, leaf, tlsinfo
-from .claims import CLAIM_TTL_DEFAULT
+from .claims import CLAIM_TTL_DEFAULT, new_instance
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -380,6 +381,9 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
     argv = shlex.split(args.exec) if args.exec else None
     if argv is not None and (not argv or shutil.which(argv[0]) is None):
         raise CpeerError(f"--exec: command not found: {argv[0] if argv else '(empty)'}")
+    if argv and (not math.isfinite(args.exec_timeout) or args.exec_timeout <= 0):
+        raise CpeerError("--exec-timeout must be finite and positive")
+    instance = new_instance() if argv else None
     notify_send = shutil.which("notify-send") if args.notify else None
     if args.notify and notify_send is None:
         print("warning: notify-send not found; --notify is ignored", file=sys.stderr)
@@ -396,6 +400,11 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                 _print_messages(batch, False, "")
                 sys.stdout.flush()
         for env in batch:
+            if argv:
+                assert peer.state is not None
+                if not peer.state.claim_exec(env["id"], args.exec_timeout):
+                    continue
+                print(f"listener {instance} executing {env['id']}", file=sys.stderr, flush=True)
             if notify_send:
                 await asyncio.to_thread(_notify, notify_send, env)
             ok = True
@@ -408,7 +417,8 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                     )
             if args.ack and ok:
                 await peer.ack(env["id"])
-        peer.mark_notified(batch)
+            else:
+                peer.mark_notified([env])
 
     async def session(peer: Peer) -> int:
         print(f"listening as {cfg.agent} on {cfg.server}", file=sys.stderr, flush=True)
@@ -470,7 +480,6 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
     import signal
 
     from . import tasks, work, worker
-    from .claims import new_instance
 
     project = tasks.check_project(cfg.resolve_project(args.project))
     tasks.check_role(args.role)
