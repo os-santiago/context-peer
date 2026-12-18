@@ -113,9 +113,17 @@ class Topology:
 
     def partition(self, name: str) -> None:
         rt("network", "disconnect", self.hubnet, self.leaf_container(name))
+        self.refresh_ports(name)
 
     def heal(self, name: str) -> None:
         rt("network", "connect", self.hubnet, self.leaf_container(name))
+        self.refresh_ports(name)
+
+    def refresh_ports(self, name: str) -> None:
+        """The runtime may re-publish a container's ports when its networks change."""
+        c = self.leaf_container(name)
+        self.urls[name] = f"nats://127.0.0.1:{port(c, 4222)}"
+        self.monitors[name] = port(c, 8222)
 
     def cfg(self, user: str, project: str, **over) -> Config:
         hub = self.hub_dir
@@ -257,6 +265,28 @@ async def peers(topo: Topology, project: str, *users: str) -> dict[str, Peer]:
     return {u: await Peer(topo.cfg(u, project)).connect() for u in users}
 
 
+async def rejoin(topo: Topology, project: str, ps: dict[str, Peer]) -> None:
+    """Reconnect clients whose connection the container runtime dropped.
+
+    Docker re-programs a container's published ports when its networks change, which closes the
+    connections that pass through them (podman keeps them). On a real leaf host the agents reach
+    the leaf over loopback, so only the harness needs this; under podman nothing is reconnected.
+    """
+    for user, p in ps.items():
+        if p.nc is not None and not p.nc.is_closed:
+            continue
+        await p.close()
+        deadline = time.time() + 15
+        while True:
+            try:
+                ps[user] = await Peer(topo.cfg(user, project)).connect()
+                break
+            except (CpeerError, OSError):
+                if time.time() > deadline:
+                    raise
+                await asyncio.sleep(0.5)
+
+
 async def close(ps: dict[str, Peer]) -> None:
     for p in ps.values():
         await p.close()
@@ -343,6 +373,7 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         await asyncio.sleep(1)
         topo.partition("a")
         await asyncio.sleep(1)
+        await rejoin(topo, project, ps)
         # Local work on leaf a keeps going.
         local = await ps["codex"].send(to="aider", thread="local", type="note", body="same host, no hub")
         got = await collect(ps["aider"], project, 1)
@@ -363,6 +394,7 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
 
         topo.heal("a")
         await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+        await rejoin(topo, project, ps)
         got_claude = await collect(ps["claude"], project, 150)
         assert sorted(m["id"] for m in got_claude) == sorted(bulk)  # all, exactly once
         assert [m["id"] for m in await collect(ps["codex"], project, 1)] == [from_hub["id"]]
