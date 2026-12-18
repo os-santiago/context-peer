@@ -103,6 +103,13 @@ OBSERVER_PUBLISH = sorted(
 )
 
 
+def observer_publish(*agents):
+    # Exact allowlist excludes CREATE, DURABLE.CREATE, DELETE, PAUSE, MSG.NEXT and broader wildcards.
+    return sorted(
+        OBSERVER_PUBLISH + [f"$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-{a}" for a in ("human", *agents)]
+    )
+
+
 def user_permissions(auth_conf: str, user: str) -> tuple[list[str], list[str], str]:
     """(publish allow, subscribe allow, whole block) of one user in the generated auth.conf."""
     start = auth_conf.index(f'user: "{user}"')
@@ -119,7 +126,11 @@ def test_observer_gets_the_read_only_permission_set_and_no_signing_key(tmp_path)
     result = run(hub, "claude", "--observer", "tiamos")
     assert result.returncode == 0, result.stderr
     publish, subscribe, block = user_permissions((hub / "auth.conf").read_text(), "tiamos")
-    assert sorted(publish) == OBSERVER_PUBLISH  # nothing more (a write), nothing less (a read)
+    # The shared helper extracts quoted subjects. Reject unquoted extras (including wildcards) too.
+    allow = block.split("publish:", 1)[1].split("subscribe:", 1)[0]
+    allow = re.sub(r"(?m)^[ \t]*#.*$", "", allow)
+    assert re.fullmatch(r'\s*\{\s*allow:\s*\[(?:[\s,]|"[^"]+")*\]\s*\}\s*', allow)
+    assert sorted(publish) == observer_publish("claude")
     assert subscribe == ["_INBOX_tiamos.>"]
     assert "deny" not in block and "allow_responses" not in block
     cred = hub / "observers" / "tiamos.toml"
@@ -130,7 +141,9 @@ def test_observer_gets_the_read_only_permission_set_and_no_signing_key(tmp_path)
     again = run(hub, "codex")  # a later run keeps the observer and its password
     assert again.returncode == 0, again.stderr
     assert digest(cred) == before
-    assert user_permissions((hub / "auth.conf").read_text(), "tiamos")[0] == publish
+    assert sorted(user_permissions((hub / "auth.conf").read_text(), "tiamos")[0]) == observer_publish(
+        "claude", "codex"
+    )
 
 
 @pytest.mark.parametrize(
@@ -287,10 +300,15 @@ def test_message_subjects_bind_the_sender_with_and_without_the_legacy_format(tmp
     ]
     human, _, _ = user_permissions((hub / "auth.conf").read_text(), "human")
     assert {"$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"} <= set(human)
-    assert run(hub, "claude", "--no-legacy-subjects").returncode == 0
+    hardened = run(hub, "claude", "--no-legacy-subjects")
+    assert hardened.returncode == 0
+    assert "format-1" not in hardened.stderr
     for user in ("claude", "human"):
         publish, _, _ = user_permissions((hub / "auth.conf").read_text(), user)
         assert [p for p in publish if p.startswith("cpeer.msg.")] == [f"cpeer.msg.*.*.{user}.*"]
+    regenerated = run(hub, "claude")
+    assert regenerated.returncode == 0
+    assert "format-1" in regenerated.stderr and "--no-legacy-subjects" in regenerated.stderr
 
 
 # Everything an agent could do before the work queue existed (with legacy subjects): a later run
@@ -372,7 +390,7 @@ def test_work_queue_grants_add_exact_rights_and_widen_nothing(tmp_path):
         "$JS.API.CONSUMER.INFO.CPEER_TASKS.*",
     } <= set(human)
     assert not any("CPEER_TASKS" in p and ("DELETE" in p or "PURGE" in p) for p in human)
-    assert sorted(user_permissions(conf, "tiamos")[0]) == OBSERVER_PUBLISH
+    assert sorted(user_permissions(conf, "tiamos")[0]) == observer_publish("claude", "codex", "aider")
     roles = (hub / "roles.conf").read_text().splitlines()
     assert [ln for ln in roles if not ln.startswith("#")] == [
         "worker aider ai-sdlc developer",

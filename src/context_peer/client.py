@@ -95,9 +95,14 @@ INBOX_MAX_PER_CALL = 500  # deliveries processed per inbox call; the rest is rep
 INBOX_DRAIN_MIN_SECONDS = 3.0
 INBOX_ACK_WAIT = 30
 INBOX_BACKOFF = [30, 60, 300, 900]  # redelivery delays for a message whose processing keeps failing
+ACTIVITY_TIMEOUT = 5.0  # total budget for a dashboard snapshot
 LISTEN_PULL_SECONDS = 30.0  # one long pull; returns as soon as a message arrives
 
 CTX_KEYS = ("context", "environment")
+ACTIVITY_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 KEY_TS_RE = r"[0-9]{8}T[0-9]{9}Z"
 
@@ -675,6 +680,58 @@ class Peer:
                 "(gen-auth.sh writes one per identity)"
             )
         return self.signer
+
+    async def inbox_activity(self) -> list[dict[str, Any]]:
+        """Unsigned JetStream telemetry for pinned identities on this server, in agent order.
+
+        One INFO request per identity, including those without a local inbox. Never list
+        consumers, open a pull or retry. A failed request must not look like an idle inbox.
+        """
+        if self.nc is None:
+            raise CpeerError("not connected")
+        rows = []
+        try:
+            async with asyncio.timeout(ACTIVITY_TIMEOUT):
+                for agent in sorted(self.trust.identities()):
+                    name = inbox_consumer_name(agent)
+                    reply = await self.nc.request(
+                        f"$JS.API.CONSUMER.INFO.{STREAM}.{name}", b"", timeout=ACTIVITY_TIMEOUT
+                    )
+                    info = self._guard(self._activity_info, reply.data)
+                    if info is None:
+                        continue
+                    if "error" in info:
+                        error = info["error"]
+                        if isinstance(error, dict) and error.get("err_code") == 10014:  # consumer not found
+                            continue
+                        raise CpeerError(f"hub refused consumer info for {name}")
+                    row = self._guard(self._activity_row, agent, info)
+                    if row is not None:
+                        rows.append(row)
+        except (TimeoutError, nats.errors.Error) as exc:
+            raise CpeerError("inbox activity unavailable (check observer permissions and hub)") from exc
+        return rows
+
+    @staticmethod
+    def _activity_info(data: bytes) -> dict[str, Any]:
+        info = envelope.loads_strict(data)
+        if not isinstance(info, dict):
+            raise ValueError("expected a consumer info response")
+        return info
+
+    @staticmethod
+    def _activity_row(agent: str, info: dict[str, Any]) -> dict[str, Any]:
+        if info["stream_name"] != STREAM or info["name"] != inbox_consumer_name(agent):
+            raise ValueError("unexpected consumer")
+        waiting, pending = info["num_waiting"], info["num_pending"]
+        if any(type(count) is not int or count < 0 for count in (waiting, pending)):
+            raise ValueError("invalid consumer counters")
+        active = info["delivered"].get("last_active")
+        if active is not None:
+            if not isinstance(active, str) or not ACTIVITY_TIME_RE.fullmatch(active):
+                raise ValueError("invalid last delivery time")
+            datetime.fromisoformat(active)  # Check calendar and clock. Keep the original precision.
+        return {"agent": agent, "waiting": waiting, "last_active": active, "pending": pending}
 
     async def _load_inbox(self) -> None:
         name = inbox_consumer_name(self.cfg.require_agent())

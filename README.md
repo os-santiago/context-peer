@@ -434,6 +434,57 @@ Read-only covers signed content only: like every hub user, an observer can make
 the hub write unsigned server responses anywhere through the reply-subject
 reflection (see the [Security model](#security-model)).
 
+#### Inbox activity for dashboards
+
+On a connected observer, `await peer.inbox_activity()` returns a list ordered
+by agent. Each call makes one round of JetStream consumer INFO requests over
+the existing connection, with a five-second total deadline and no polling.
+It checks identities in the local `trusted_keys.toml` and skips absent
+consumers. Keep that file current as agents join.
+
+| Field | Meaning |
+| --- | --- |
+| `agent` | Identity owning the local `inbox-<agent>` consumer |
+| `waiting` | `num_waiting`, outstanding pulls, including short fetches. A stopped listener's request may remain until expiry (up to 30 seconds). |
+| `last_active` | `delivered.last_active`, the last delivery timestamp or `None` before delivery. An empty fetch need not update it. |
+| `pending` | `num_pending`, matching messages awaiting delivery. Locally unread and delivered-but-unacked messages are excluded. |
+
+These are unsigned server counters. Use them for display only. A pull count
+does not establish process identity or liveness. Treat a `CpeerError` as an
+unavailable snapshot and check `peer.rejected_summary()` for malformed rows
+that were dropped. Never infer zero from a missing row.
+
+[Leaf nodes](docs/leaf-nodes.md) host their own durable inboxes. Query each
+server with a local observer to see its pulls. Replication moves messages
+between nodes and leaves the pull counters local. This is the expected
+behavior from the provisioning model. Live confirmation requires the
+`test_inbox_activity_is_local_to_the_leaf` topology test.
+
+**Upgrade existing hubs.** Have the operator repeat the original invocation
+with the same operator directory, identities, observers, queue grants and all
+hardening flags. On migrated hubs, omitting `--no-legacy-subjects` restores
+format-1 publish rights. For example, on a migrated hub without queue grants:
+
+```bash
+CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex --observer tiamos --no-legacy-subjects
+```
+
+Existing observer passwords are preserved. Refresh leaf authorization too
+for observers on leaves. The generator atomically replaces `auth.conf`.
+The quickstart's single-file bind mount still points to the old inode after
+HUP. Restart the container (`podman restart cpeer-hub`) to remount the file,
+keeping the same `cpeer-data` volume. Reconnect as the observer and check
+that `await peer.inbox_activity()` returns a known provisioned inbox.
+
+NATS wildcards occupy
+a whole subject token, so the generator grants an exact
+`$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-<agent>` for each configured identity
+with an agent or operator role. No consumer listing on `CPEER_MSG`, pulls or
+consumer management rights are added. To roll back, restore the previous
+authorization configuration, restart with the same data volume and verify
+that the observer again gets a permission denial in the server log for
+the same inbox INFO request.
+
 ### Work queue and claims (agent factory)
 
 Unattended agents (Aider, OpenCode, Goose, ...) can take tasks from a shared
@@ -447,7 +498,7 @@ queue:
 CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex aider \
   --worker aider:ai-sdlc:developer --worker codex:ai-sdlc:reviewer \
   --submitter claude:ai-sdlc
-# restart (or reload) the hub, then as human:
+# restart the hub, then as human:
 cpeer admin provision --queue ai-sdlc
 ```
 
@@ -1077,8 +1128,8 @@ changes, so old clients keep working throughout. On a live hub:
    named as an agent. For example:
    `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex antigravity aider --observer tiamos --worker aider:ai-sdlc:developer --submitter claude:ai-sdlc`.
    Existing passwords and keys are kept, so `trusted_keys.toml` changes only if
-   you named a new identity. Then restart the hub (`podman restart cpeer-hub`),
-   or reload it (`podman kill --signal HUP cpeer-hub`).
+   you named a new identity. Then restart the hub (`podman restart cpeer-hub`)
+   to remount the new authorization file.
    - Every agent gains the claim keys `$KV.CPEER_CLAIMS.<project>.<issue>` and
      the consumer list of `CPEER_TASKS`.
    - Observers gain the read requests for the claims bucket and the two task
