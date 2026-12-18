@@ -495,3 +495,66 @@ async def test_an_outcome_the_hub_does_not_hold_is_never_taken_as_stored(run_har
     with pytest.raises(worker.CpeerError, match="did not store its outcome"):
         await w._run(msg, 7, verified, "t", rest.Permit())
     assert msg.calls == []
+
+
+@pytest.mark.parametrize("during", ["presence", "reservation"])
+async def test_rest_before_launch_preserves_last_run(run_harness, monkeypatch, during):
+    w, kv, peers, log, task, verified = run_harness
+    for _ in range(tasks.TASK_MAX_ATTEMPTS - 1):
+        await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+
+    async def pause(*args, **kwargs):
+        rest.update(w.peer, "usage-limit")
+
+    original = kv.update
+
+    async def pause_after_write(*args, **kwargs):
+        await original(*args, **kwargs)
+        await pause()
+
+    with monkeypatch.context() as patch:
+        if during == "presence":
+            patch.setattr(w, "_presence", pause)
+        else:
+            patch.setattr(kv, "update", pause_after_write)
+        msg = FakeMsg(task)
+        await w._run(msg, 7, verified, "t", rest.Permit())
+        assert msg.calls == ["nak"] and log == ["release"]
+    rest.update(w.peer, "clear")
+    await w._run(FakeMsg(task), 7, verified, "t", rest.Permit())
+    assert log.count("command") == 1
+    with pytest.raises(records.RunsExhausted):
+        await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+
+
+@pytest.mark.parametrize("poison", ["malformed", "other-worker", "wrong-digest"])
+async def test_invalid_cancellation_never_refunds_a_run(hub, poison):
+    kv, peers = hub
+    mine = records.TaskRecords(peers["peer"], "p", "developer", {"peer", "peer2"})
+    assert await mine.record_run(TASK_ID, None, 1) == 1
+    key = f"{records.base_key('p', 'developer', TASK_ID)}.run.1"
+    cancel = f"{key}.cancel"
+    if poison == "malformed":
+        kv.data[cancel] = b"{"
+    else:
+        author = peers["peer2" if poison == "other-worker" else "peer"]
+        data = kv.data[key] if poison == "other-worker" else b"unrelated"
+        kv.data[cancel] = author._sign_doc(records.DONE_BUCKET, cancel, mine._cancellation(TASK_ID, data))
+    with pytest.raises(records.RunsExhausted):
+        await mine.record_run(TASK_ID, None, 1)
+    assert peers["peer"].rejected
+
+
+async def test_launched_usage_limit_counts_as_run(run_harness, monkeypatch):
+    w, _, _, _, task, verified = run_harness
+
+    async def limited(*args, output, **kwargs):
+        output.extend(b"API usage limit")
+        return 1, "exited"
+
+    monkeypatch.setattr(worker, "run_command", limited)
+    msg = FakeMsg(task)
+    result = await w._run(msg, 7, verified, "t", rest.Permit())
+    assert result.startswith("usage-limit") and msg.calls == ["nak"]
+    with pytest.raises(records.RunsExhausted):
+        await w.records.record_run(TASK_ID, None, 1)

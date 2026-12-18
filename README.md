@@ -691,7 +691,10 @@ ID or secret. Omitting it scopes rest to the individual identity.
   another attempt within the five-execution limit. Only claims released before
   launch refund an attempt. The worker releases its issue claim and returns the task
   to the queue without a completion marker. The signed run still counts
-  toward the five-run safety limit. A named inbox stays with its recipient.
+  toward the five-run safety limit. If rest interrupts a reservation before
+  launch, the worker signs a cancellation bound to that record. Only a verified
+  cancellation by the reserving worker refunds the run. Older workers ignore
+  cancellations and count those reservations. A named inbox stays with its recipient.
 * By default a retry hint alone never triggers rest. After detecting a usage
   limit, the wrappers parse a reset following `try again at`, `retry at` or `resets at`.
   The reset must be a future ISO 8601 timestamp in a single whitespace-delimited

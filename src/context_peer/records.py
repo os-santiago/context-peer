@@ -4,7 +4,8 @@ Keys, per project and role (hub permissions grant each worker only its own role'
 
 * ``<project>.<role>.<task id>.done``: the task's final outcome (completed or dead-lettered);
 * ``<project>.<role>.<task id>.run.<n>``: one per run of the task, so run attempts are counted
-  apart from deliveries.
+  apart from deliveries. A matching .cancel suffix signed by the same worker refunds a
+  reservation interrupted by rest before launch.
 
 Anything stored on a key counts as taking it: a value that does not verify, and equally a delete
 or purge marker (reflected from elsewhere). Keys are read as raw stream messages for that reason.
@@ -19,6 +20,8 @@ that project and role. Content under a ``done`` key that does not verify that wa
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from typing import Any
 
 import nats.errors
@@ -117,12 +120,45 @@ class TaskRecords:
         state, _ = await self.outcome(task_id)
         return state
 
-    async def record_run(self, task_id: str, instance: str | None, max_runs: int) -> int:
+    async def _counts(self, key: str, task_id: str) -> bool:
+        data = await self._get(key)
+        if data is None:
+            return False
+        run = self.peer._guard(self._verified, key, data, _RUN_KEYS, task_id)
+        if not run:
+            return False
+        cancel_key = f"{key}.cancel"
+        raw = await self._get(cancel_key)
+        if raw is None:
+            return True
+        cancel = self.peer._guard(self._verified, cancel_key, raw, {"op", "task", "digest"}, task_id)
+        if not cancel:
+            return True
+        if cancel["author"] != run["author"] or cancel["content"] != self._cancellation(task_id, data):
+            self.peer._reject("cancellation does not match the signed run")
+            return True
+        return False
+
+    @staticmethod
+    def _cancellation(task_id: str, data: bytes) -> dict[str, str]:
+        return {"op": "cancel", "task": task_id, "digest": hashlib.sha256(data).hexdigest()}
+
+    async def record_run(
+        self,
+        task_id: str,
+        instance: str | None,
+        max_runs: int,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> int | None:
         """Store a run record and return the task's run number: the listed workers' run records,
         this one included. Keys squatted by anything else are skipped, never counted. Raises
         RunsExhausted, writing nothing, when ``max_runs`` runs are already recorded (runs stopped
         by SIGTERM count too), and CpeerError if the hub did not confirm the write (the write may
-        have landed; a retry then counts it)."""
+        have landed; a retry then counts it). Return None if rest prevents launch. Check again
+        after the write because rest can change while awaiting its acknowledgement."""
+        if cancelled and cancelled():
+            return None
         base = base_key(self.project, self.role, task_id)
         prefix = f"$KV.{DONE_BUCKET}."
         info = await self.peer.js.stream_info(f"KV_{DONE_BUCKET}", subjects_filter=f"{prefix}{base}.run.*")
@@ -131,17 +167,22 @@ class TaskRecords:
         for n in range(1, RUN_KEYS_MAX + 1):
             key = f"{base}.run.{n}"
             if key in taken:
-                data = await self._get(key)
-                if data is not None and self.peer._guard(self._verified, key, data, _RUN_KEYS, task_id):
+                if await self._counts(key, task_id):
                     runs += 1
                 continue
             if runs >= max_runs:
                 raise RunsExhausted(f"all {max_runs} runs of task {task_id} were used")
             content = {"op": "run", "task": task_id, "n": n, "instance": instance}
-            if await self._create(key, self.peer._sign_doc(DONE_BUCKET, key, content)):
+            data = self.peer._sign_doc(DONE_BUCKET, key, content)
+            if await self._create(key, data):
+                if cancelled and cancelled():
+                    cancel_key = f"{key}.cancel"
+                    signed = self.peer._sign_doc(DONE_BUCKET, cancel_key, self._cancellation(task_id, data))
+                    if not await self._create(cancel_key, signed):
+                        raise CpeerError("run cancellation key already occupied")
+                    return None
                 return runs + 1
-            data = await self._get(key)  # someone wrote it meanwhile
-            if data is not None and self.peer._guard(self._verified, key, data, _RUN_KEYS, task_id):
+            if await self._counts(key, task_id):  # someone wrote it meanwhile
                 runs += 1
         raise RunsExhausted(f"no free run record for task {task_id} ({RUN_KEYS_MAX} keys taken)")
 

@@ -400,8 +400,15 @@ class Worker:
         return ""
 
     async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str, permit: rest.Permit) -> str:
+        self._work_fields = dict(thread=task["thread"], started=rest.iso(rest.now()))
+        await self._presence("working", f"{task['thread']}: {self.opts.role} task", force=True)
         try:  # the run number
-            attempt = await self.records.record_run(task["id"], self.instance, tasks.TASK_MAX_ATTEMPTS)
+            attempt = await self.records.record_run(
+                task["id"],
+                self.instance,
+                tasks.TASK_MAX_ATTEMPTS,
+                cancelled=lambda: bool(rest.current(self.peer)),
+            )
         except RunsExhausted as exc:
             result = await self._give_up(msg, seq, task, tasks.TASK_MAX_ATTEMPTS, str(exc))
             await self._release(task)
@@ -413,8 +420,10 @@ class Worker:
             await msg.nak(delay=self.opts.retry_delay)
             await self._release(task)
             return f"deferred {label}: run not recorded ({exc}); retrying in {self.opts.retry_delay:.0f}s"
-        self._work_fields = dict(thread=task["thread"], started=rest.iso(rest.now()))
-        await self._presence("working", f"{task['thread']}: {self.opts.role} task", force=True)
+        if attempt is None:
+            await self._release(task)
+            await msg.nak()
+            return f"resting: released {label}"
         payload = {
             "notice": UNTRUSTED_NOTICE,
             "task": {
@@ -449,10 +458,6 @@ class Worker:
             return None
 
         started = time.monotonic()
-        if rest.current(self.peer):
-            await self._release(task)
-            await msg.nak()
-            return f"resting: released {label}"
         output = bytearray()
         code, why = await run_command(
             self.opts.argv,
