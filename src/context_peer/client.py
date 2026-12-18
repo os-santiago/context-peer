@@ -275,6 +275,7 @@ _observe_clock = time.monotonic
 class _Observation:
     marker: tuple[Any, int, int, int | None] | None = None
     data: Any = None
+    visible: tuple[int, ...] = ()
     due: float = 0
     delay: int = 10
 
@@ -1402,10 +1403,15 @@ class Peer:
         content = {"status": status, "note": note, "project": proj}
         self._require_signer()
         async with self._presence_lock:
-            kv = await self._kv(PRESENCE_BUCKET)
+            try:
+                kv = await self._kv(PRESENCE_BUCKET)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence read timed out opening the bucket") from None
             # Consult the current signed value across CLI invocations and hub restarts.
             try:
                 current = await kv.get(me)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence read timed out") from None
             except js_errors.KeyNotFoundError:
                 pass
             else:
@@ -1488,11 +1494,13 @@ class Peer:
                 raise CpeerError("observation unavailable during retry cooldown")
             if topic == "messages":
                 return cache.data, changed
-            # Signed timestamps can expire even without a stream update.
-            rows = [row for row in cache.data if self._fresh(row["ts"], PRESENCE_TTL_SECONDS)]
-            changed |= len(rows) != len(cache.data)
-            cache.data = rows
-            return [row.copy() for row in rows], changed
+            # A wall-clock correction can make an expired row visible again.
+            visible = tuple(
+                i for i, row in enumerate(cache.data) if self._fresh(row["ts"], PRESENCE_TTL_SECONDS)
+            )
+            changed |= visible != cache.visible
+            cache.visible = visible
+            return [cache.data[i].copy() for i in visible], changed
 
     async def presence_list(self) -> list[dict[str, Any]]:
         """Verified presence of every agent seen in the last PRESENCE_TTL_SECONDS. The signer must be

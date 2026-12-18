@@ -385,7 +385,8 @@ returns verified presence rows and a changed flag. `await peer.observe("messages
 returns the stream sequence and a changed flag. Use the usual verified thread reader
 on change. Each topic checks stream info after 10 seconds, backing off to 30, 60 and
 120 seconds while idle (up to 10% jitter, capped at 120 seconds). Cached presence
-expires locally. Each cache hit checks local trust without contacting the hub.
+is filtered by local time on each call, so a clock correction can restore rows
+without a stream update. Each cache hit checks local trust without contacting the hub.
 If trust changed or cannot be read, the observer drops the cached rows, raises
 `CpeerError` and refreshes on the next call. If this happens during a presence
 scan, the observer discards the scan and raises `CpeerError`. Calls during the

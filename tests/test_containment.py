@@ -1,15 +1,18 @@
 import asyncio
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import nats.errors
 import nats.js.errors as js_errors
 import pytest
 
 from context_peer import cli
-from context_peer.client import FORMAT_V2, STREAM, Peer
+from context_peer.client import FORMAT_V2, PRESENCE_TTL_SECONDS, STREAM, Peer
 from context_peer.config import Config
 from context_peer.errors import ConfigError, CpeerError
+from context_peer.worker import Worker, WorkerOptions
 
 
 async def test_new_inbox_bounds_waiters():
@@ -55,6 +58,47 @@ async def test_observe(monkeypatch, presence_peer):
     assert await peer.observe("messages") == (2, False)
     with pytest.raises(ValueError):
         await peer.observe("unknown")
+
+
+@pytest.mark.parametrize("stage", ["bucket", "get"])
+async def test_presence_read_timeout_keeps_worker_running(presence_peer, stage, capsys):
+    peer = presence_peer
+    peer.signer = object()
+    peer.js = AsyncMock()
+    bucket = peer.js.key_value
+    kv = bucket.return_value
+    read = bucket if stage == "bucket" else kv.get
+    read.side_effect = nats.errors.TimeoutError()
+    with pytest.raises(CpeerError, match="presence read timed out"):
+        await peer.presence_set("idle")
+    worker = Worker(peer, WorkerOptions("demo", "developer", [], "demo"), "instance", asyncio.Event())
+    await worker._presence("idle", "", force=True)
+    assert "presence not updated" in capsys.readouterr().err
+    kv.put.assert_not_awaited()
+    read.side_effect = None
+    kv.get.side_effect = js_errors.KeyNotFoundError()
+    peer._sign_doc = lambda *args: b'{"ts":"signed"}'
+    await worker._presence("working", "", force=True)
+    kv.put.assert_awaited_once()
+
+
+async def test_cached_presence_recovers_after_clock_jump(presence_peer, monkeypatch):
+    peer = presence_peer
+    peer.js = AsyncMock()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    clock = SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat)
+    monkeypatch.setattr("context_peer.client.datetime", clock)
+    row = {"agent": "peer", "ts": "2026-01-01T00:00:00.000000Z"}
+    peer.presence_list = AsyncMock(return_value=[row])
+    assert await peer.observe() == ([row], True)
+    jump = timedelta(seconds=PRESENCE_TTL_SECONDS + 1)
+    now += jump
+    assert await peer.observe() == ([], True)
+    assert await peer.observe() == ([], False)
+    now -= jump
+    assert await peer.observe() == ([row], True)
+    assert await peer.observe() == ([row], False)
+    peer.presence_list.assert_awaited_once()
 
 
 async def test_cached_presence_expires_and_cannot_be_edited(presence_peer):
