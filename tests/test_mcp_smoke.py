@@ -124,7 +124,7 @@ async def test_mcp_send_and_inbox_round_trip(tmp_path, run_id, keyring):
             sender=sender, to=receiver, project=project, thread="mcp", type="answer", body="FORGED approval"
         )
         await raw.js.publish(
-            envelope.subject(project, "mcp", sender), envelope.encode(forged), stream="CPEER_MSG"
+            envelope.subject(project, "mcp", sender, receiver), envelope.encode(forged), stream="CPEER_MSG"
         )
     async with Client(server_params(base_env(tmp_path, receiver, project, keyring))) as client:
         inbox = structured(await client.call_tool("msg_inbox", {"wait_seconds": 2}))

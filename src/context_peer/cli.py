@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+import random
+import shlex
+import shutil
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -22,7 +27,7 @@ from .client import (
 )
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES, VERDICTS
-from .errors import CpeerError
+from .errors import ConfigError, CpeerError
 from .textsafe import neutralize, neutralize_obj
 
 
@@ -205,6 +210,9 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
         if args.admin_cmd == "provision":
             for name, state in (await peer.provision(args.agents)).items():
                 print(f"ok {name}: {state}")
+        elif args.admin_cmd == "migrate":
+            for name, state in (await peer.migrate(finish=args.finish)).items():
+                print(f"ok {name}: {state}")
         else:
             print(f"ok inbox-{args.agent}: {await peer.reset_inbox(args.agent)}")
         return 0
@@ -261,6 +269,120 @@ def cmd_inbox(args: argparse.Namespace, cfg: Config) -> int:
         return 0
 
     return asyncio.run(_with_peer(cfg, run))
+
+
+LISTEN_BACKOFF_MAX = 60.0
+EXEC_TIMEOUT_SECONDS = 300
+
+
+class _ListenTimeout(Exception):
+    pass
+
+
+def _notify(notify_send: str, env: dict[str, Any]) -> None:
+    """Desktop notification. Title fields are schema-validated tokens; the body is neutralised,
+    shortened and markup-escaped, and passed as one argv item after '--' (no shell)."""
+    import subprocess
+
+    body = neutralize(env["body"], multiline=False)[:200]
+    body = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    title = f"cpeer: {env['from']} {env['type']} ({env['project']}/{env['thread']})"
+    try:
+        subprocess.run(  # noqa: S603 - fixed program, argv list, no shell
+            [notify_send, "--app-name=cpeer", "--", title, body], timeout=10, check=False, capture_output=True
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warning: notify-send failed: {type(exc).__name__}", file=sys.stderr)
+
+
+async def _exec(argv: list[str], env: dict[str, Any], timeout: float) -> int:
+    """Run the handler with the verified message as JSON on stdin. Message content never reaches
+    argv, the environment or a shell."""
+    payload = json.dumps({"notice": UNTRUSTED_NOTICE, "message": env}, ensure_ascii=False).encode() + b"\n"
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+    try:
+        await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        print(f"warning: --exec handler timed out after {timeout:.0f}s for {env['id']}", file=sys.stderr)
+        return -1
+    return proc.returncode or 0
+
+
+def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
+    """Block on this agent's inbox and react the moment a verified message arrives."""
+    argv = shlex.split(args.exec) if args.exec else None
+    if argv is not None and (not argv or shutil.which(argv[0]) is None):
+        raise CpeerError(f"--exec: command not found: {argv[0] if argv else '(empty)'}")
+    notify_send = shutil.which("notify-send") if args.notify else None
+    if args.notify and notify_send is None:
+        print("warning: notify-send not found; --notify is ignored", file=sys.stderr)
+    if args.timeout is not None and not args.once:
+        raise CpeerError("--timeout only applies to --once")
+    deadline = time.monotonic() + args.timeout if args.timeout is not None else None
+    connected = [False]
+
+    async def handle(peer: Peer, batch: list[dict[str, Any]]) -> None:
+        if not argv:
+            if args.json:
+                for env in neutralize_obj(batch):
+                    print(json.dumps(env, ensure_ascii=False), flush=True)
+            else:
+                _print_messages(batch, False, "")
+                sys.stdout.flush()
+        for env in batch:
+            if notify_send:
+                await asyncio.to_thread(_notify, notify_send, env)
+            ok = True
+            if argv:
+                code = await _exec(argv, env, args.exec_timeout)
+                ok = code == 0
+                if not ok:
+                    print(
+                        f"warning: --exec handler exited {code} for {env['id']}; not acked", file=sys.stderr
+                    )
+            if args.ack and ok:
+                await peer.ack(env["id"])
+        peer.mark_notified(batch)
+
+    async def session(peer: Peer) -> int:
+        connected[0] = True
+        print(f"listening as {cfg.agent} on {cfg.server}", file=sys.stderr, flush=True)
+        stream = peer.listen()
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise _ListenTimeout
+            try:
+                batch = await asyncio.wait_for(anext(stream), timeout=remaining)
+            except TimeoutError:
+                raise _ListenTimeout from None
+            await handle(peer, batch)
+            if args.once:
+                await stream.aclose()
+                return 0
+
+    delay = 1.0
+    while True:
+        connected[0] = False
+        try:
+            return asyncio.run(_with_peer(cfg, session))
+        except _ListenTimeout:
+            print("no message before --timeout", file=sys.stderr)
+            return 3
+        except ConfigError:
+            raise  # wrong setup: retrying will not help
+        except CpeerError as exc:
+            if connected[0]:
+                delay = 1.0  # the connection worked: start the backoff again
+            wait = min(delay, LISTEN_BACKOFF_MAX) * random.uniform(0.8, 1.2)  # noqa: S311 - jitter
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                print("no message before --timeout", file=sys.stderr)
+                return 3
+            print(f"warning: {exc}; reconnecting in {wait:.1f}s", file=sys.stderr, flush=True)
+            time.sleep(wait)
+            delay = min(delay * 2, LISTEN_BACKOFF_MAX)
 
 
 def cmd_ack(args: argparse.Namespace, cfg: Config) -> int:
@@ -524,6 +646,34 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--json", action="store_true")
 
+    s = sub.add_parser(
+        "listen",
+        help="wait on your inbox and react as soon as a verified message for you arrives",
+        description=(
+            "Long-pulls this agent's inbox (reconnecting with backoff) and reports each verified "
+            "unread message once. Messages stay unread until 'cpeer ack' (or --ack)."
+        ),
+    )
+    s.add_argument("--once", action="store_true", help="exit 0 after the first batch (wakes a harness)")
+    s.add_argument("--timeout", type=float, help="with --once: exit 3 if nothing arrives within SECONDS")
+    s.add_argument(
+        "--exec",
+        metavar="CMD",
+        help="run CMD (split like a shell would, but run without one) per message, with the message "
+        "JSON on stdin; message content is never put in argv or the environment",
+    )
+    s.add_argument(
+        "--exec-timeout",
+        type=float,
+        default=EXEC_TIMEOUT_SECONDS,
+        help="seconds per --exec run (default 300)",
+    )
+    s.add_argument("--notify", action="store_true", help="desktop notification (notify-send) per message")
+    s.add_argument(
+        "--ack", action="store_true", help="mark each message read once handled (with --exec: exit status 0)"
+    )
+    s.add_argument("--json", action="store_true", help="print one JSON object per message")
+
     s = sub.add_parser("ack", help="mark messages as read")
     s.add_argument("ids", nargs="+", metavar="ID")
 
@@ -583,6 +733,13 @@ def build_parser() -> argparse.ArgumentParser:
     asub = s.add_subparsers(dest="admin_cmd", required=True)
     g = asub.add_parser("provision", help="create the stream, buckets and inbox consumers (idempotent)")
     g.add_argument("agents", nargs="*", metavar="AGENT", help="agents that need an inbox")
+    g = asub.add_parser(
+        "migrate",
+        help="move the mailbox to per-recipient subjects (after every client is upgraded; see README)",
+    )
+    g.add_argument(
+        "--finish", action="store_true", help="end the transition: inboxes stop delivering format-1 messages"
+    )
     g = asub.add_parser("reset-inbox", help="recreate an agent's inbox consumer after the last ack")
     g.add_argument("agent")
     g = asub.add_parser(
@@ -688,6 +845,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "config": cmd_config,
     "send": cmd_send,
     "inbox": cmd_inbox,
+    "listen": cmd_listen,
     "ack": cmd_ack,
     "thread": cmd_thread,
     "ctx": cmd_ctx,

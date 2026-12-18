@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (status) WHERE status = 'unread';
 CREATE TABLE IF NOT EXISTS ctx_hwm (key TEXT PRIMARY KEY, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY);
 """
 
 
@@ -158,6 +159,9 @@ class LocalState:
         try:
             self.db.execute("DELETE FROM messages WHERE ts < ? AND status = 'read'", (cutoff,))
             self.db.execute(
+                "DELETE FROM notified WHERE id NOT IN (SELECT id FROM messages WHERE status = 'unread')"
+            )
+            self.db.execute(
                 "INSERT INTO meta (k, v) VALUES ('pruned_before', ?) "
                 "ON CONFLICT(k) DO UPDATE SET v = max(v, excluded.v)",
                 (cutoff,),
@@ -221,7 +225,18 @@ class LocalState:
             "WHERE id = ? AND status = 'unread'",
             (msg_id,),
         )
+        self.db.execute("DELETE FROM notified WHERE id = ?", (msg_id,))
         return cur.rowcount == 1
+
+    @_db_errors
+    def notified(self) -> set[str]:
+        """Ids of unread messages that 'cpeer listen' already reported (it reports each once; the
+        message stays unread until acked)."""
+        return {row[0] for row in self.db.execute("SELECT id FROM notified")}
+
+    @_db_errors
+    def mark_notified(self, ids: list[str]) -> None:
+        self.db.executemany("INSERT OR IGNORE INTO notified (id) VALUES (?)", [(i,) for i in ids])
 
     @_db_errors
     def ctx_hwm(self, key: str) -> float:
