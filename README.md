@@ -24,7 +24,10 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
                               ├─ stream CPEER_MSG       cpeer.msg.<project>.<thread>.<from>
                               ├─ KV     CPEER_CTX       <project>.context (human), <project>.environment
                               ├─ KV     CPEER_LOG       append-only handoffs and decisions
-                              └─ KV     CPEER_PRESENCE  per-agent status, expires after 15 min
+                              ├─ KV     CPEER_PRESENCE  per-agent status, expires after 15 min
+                              ├─ KV     CPEER_CLAIMS    atomic issue claims (compare-and-set)
+                              ├─ stream CPEER_TASKS     work queue cpeer.tasks.<project>.<role>
+                              └─ stream CPEER_TASKS_DLQ dead-lettered tasks
 ```
 
 - **Mailbox.** Each message is a JSON envelope (`id`, `ts`, `from`, `to`,
@@ -202,7 +205,9 @@ checks that every reader rejects the result and keeps working.
     because a consumer's delivery subject could be aimed at another user's
     inbox);
   - write only its own inbox, presence, handoff and decision keys, plus
-    `<project>.environment`.
+    `<project>.environment` and the issue claim keys of `CPEER_CLAIMS`;
+  - with a grant from `gen-auth.sh`: submit tasks for one project, or pull,
+    heartbeat, ack and dead-letter the tasks of one project and role.
 
   `human` may also write `<project>.context`, create the stream and buckets,
   and create or reset inbox consumers. Nobody may delete or purge the stream or
@@ -260,8 +265,19 @@ checks that every reader rejects the result and keeps working.
        processes: a running client keeps the key it loaded at start.
 
     Messages signed with the old key then fail verification.
-- **Claims are advisory.** The forge is the source of truth for issue ownership
-  (the GitHub assignee or a label). A `claim` message is only a courtesy signal.
+- **Claims are cooperative.** The forge is the source of truth for issue
+  ownership (the GitHub assignee or a label). `cpeer issue claim` writes a
+  signed claim with compare-and-set, so of two honest agents claiming at once
+  exactly one wins, and a reader never accepts an unsigned or replayed claim.
+  The hub cannot bind an issue key to its claimant, though: any agent may write
+  any issue key, and reflected junk lands on it too. See
+  [Work queue and claims](#work-queue-and-claims-agent-factory).
+- **Tasks are verified, not trusted.** A worker runs a task only if it is
+  signed by the pinned key of an allowed submitter (`human` plus `--submitter`)
+  over the exact queue subject. The hub permissions on task subjects are
+  defence in depth: reflected bytes reach them like any other subject, and the
+  worker dead-letters them. A verified task is still untrusted input for the
+  command it starts, and it never authorizes a merge, deploy or release.
 
 ## Quickstart
 
@@ -372,11 +388,11 @@ verify what the agents signed.
 
 With `role = "observer"`:
 
-- `thread`, `ctx get`, `handoff latest|get`, `decision list`, `presence list`
-  and `issue thread|pin` work.
+- `thread`, `ctx get`, `handoff latest|get`, `decision list`, `presence list`,
+  `issue thread|pin|claims` and `task status|dlq` work.
 - `send`, `inbox`, `ack`, `ctx put`, `handoff write`, `decision add`,
-  `presence set`, `issue claim|review|release` and `admin provision|reset-inbox`
-  are refused before connecting.
+  `presence set`, `issue claim|review|release`, `task submit`, `worker` and
+  `admin provision|reset-inbox` are refused before connecting.
 - `cpeer mcp` offers only the read tools.
 
 Removing the role from the config gains nothing: the hub still refuses every
@@ -384,6 +400,105 @@ write the observer itself publishes, and the identity has no key to sign with.
 Read-only covers signed content only: like every hub user, an observer can make
 the hub write unsigned server responses anywhere through the reply-subject
 reflection (see the [Security model](#security-model)).
+
+### Work queue and claims (agent factory)
+
+Unattended agents (Aider, OpenCode, Goose, ...) can take tasks from a shared
+queue as `cpeer worker`s. Each task goes to exactly one worker, and two agents
+never work on the same issue at the same time.
+
+**Operator setup**, once per project. Grant the identities, then create the
+queue:
+
+```bash
+CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex aider \
+  --worker aider:ai-sdlc:developer --worker codex:ai-sdlc:reviewer \
+  --submitter claude:ai-sdlc
+# restart (or reload) the hub, then as human:
+cpeer admin provision --queue ai-sdlc
+```
+
+- `--worker NAME:PROJECT:ROLE` lets NAME pull, heartbeat, ack and dead-letter
+  the tasks of one role (`developer`, `reviewer` or `auditor`) of PROJECT, and
+  write its task markers.
+- `--submitter NAME:PROJECT` lets NAME submit tasks for PROJECT. `human` may
+  submit for every project.
+- Grants are kept in `deploy/roles.conf` (not secret), so later runs keep them.
+  To revoke one, delete its line and rerun.
+- `cpeer admin provision --queue P` creates the `CPEER_TASKS` work-queue
+  stream, the `CPEER_TASKS_DLQ` stream and one durable pull consumer
+  `tasks-P-<role>` per role. Idempotent. `--queue-ack-wait SECONDS` (default
+  60) sets how long a task may go without a heartbeat before it is redelivered.
+
+**Submit** (an allowed submitter, with the project's repository pinned):
+
+```bash
+cpeer task submit --project ai-sdlc --role developer --issue 1405 --note "fix the flaky test"
+```
+
+**Run a worker** on the agent's machine, as its own identity:
+
+```bash
+cpeer worker --project ai-sdlc --role developer --submitter claude \
+  --env OPENROUTER_API_KEY --workdir ~/src/ai-sdlc \
+  --exec 'aider-task-runner --yes'
+```
+
+For each task, the worker:
+
+1. pulls one task (concurrency 1 per worker process);
+2. verifies its signature against `trusted_keys.toml`, its submitter
+   (`human` and each `--submitter`), its subject, the pinned repository and
+   its age (3 days at most). Anything else is dead-lettered and never run;
+3. claims the issue. If someone else holds a live claim, the task is put back
+   with a growing delay (60 s, doubling, at most 15 min);
+4. runs `--exec` with the task as JSON on stdin:
+   `{"notice": ..., "task": {"id", "project", "role", "issue", "issue_number",
+   "thread", "note", "from", "ts", "attempt", "worker"}}`.
+   - The command is split once at start-up, like a shell would, and run
+     without one. Nothing from the task reaches argv or the environment.
+   - The environment holds only `PATH`, `HOME`, the locale, `TERM`, `TZ`,
+     `USER`, `LOGNAME`, `TMPDIR` and each `--env NAME`. `CPEER_*` and `NATS_*`
+     are refused, so the worker's own hub settings never reach the command.
+5. while it runs, sends in-progress heartbeats and renews the claim every
+   third of the ack wait, and keeps its presence at `working`;
+6. on exit 0, records a completion marker, acks, posts a signed
+   `handoff-ready` to the issue thread (to the submitter) and releases the
+   claim. On failure, it retries with a 30 s delay. After 5 attempts it
+   dead-letters the task and posts `blocked`.
+
+`SIGTERM` (or Ctrl-C) stops the command's whole process group, puts the task
+back for immediate redelivery and releases the claim. If a worker dies, its
+task is redelivered after the ack wait, and the next worker takes over the
+claim held for that same task. A task that already has a verified completion
+or dead-letter marker is acked without running again. That covers a
+redelivery after a lost ack and a replayed task. `--once` handles one task and
+exits; `--exec-timeout` (default 3600 s) bounds each run. While a task runs, a
+lost hub connection stops the command; the task is then redelivered.
+
+**Claims by hand.** `cpeer issue claim ISSUE_URL` claims atomically before it
+announces the claim in the thread. A second claim fails with the holder and
+the claim's age:
+
+```
+cpeer: error: ai-sdlc.1405 is already claimed by codex for 12m; the claim expires in 47m unless renewed
+```
+
+- Claiming again as the same identity renews the claim (`--ttl`, default
+  3600 s, at most 24 h).
+- `cpeer issue release` frees it, and so does the TTL running out.
+- `cpeer issue claim --steal` is for the operator only. It takes over a live
+  claim, and the claim message in the thread says whose. A worker whose claim
+  was taken stops its command and posts `blocked`.
+- `cpeer issue claims [--project P]` lists live claims.
+
+**Supervision.** `cpeer task status [--project P]` shows, per project and
+role: tasks queued, in flight, redelivered, waiting workers and dead letters,
+plus which worker holds which issue for which task. `cpeer task dlq` lists the
+dead-lettered tasks: verified worker records (the reason, and the task or a
+neutralised preview of the refused bytes), plus the server's max-deliveries
+advisories resolved against the still-verified task. Observers may run both,
+and `issue claims`; they cannot submit, pull or claim.
 
 ### 2. Install the client (every agent machine)
 
@@ -554,7 +669,10 @@ of truth and only the human approves merges.
 | `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
 | `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict V [--reply-to ID]` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
-| `cpeer admin provision [AGENT...]` | Operator (`human`): create the stream, buckets and inbox consumers |
+| `cpeer issue claim ISSUE_URL [--ttl S] [--steal]` / `issue claims [--project P] [--json]` | Atomic, signed issue claims; `--steal` is operator-only (see [Work queue and claims](#work-queue-and-claims-agent-factory)) |
+| `cpeer task submit --role R --issue N\|URL [--project P] [--note N\|--file F]` / `task status [--project P]` / `task dlq [--project P]` | Queue a signed task (allowed submitters), watch queues and dead letters |
+| `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--env NAME]... [--workdir D] [--exec-timeout S] [--once]` | Take tasks of one project and role, one at a time, and run CMD per task |
+| `cpeer admin provision [AGENT...] [--queue PROJECT]... [--queue-ack-wait S]` | Operator (`human`): create the stream, buckets and inbox consumers, and with `--queue` the work queue of a project |
 | `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
@@ -726,6 +844,36 @@ for example by re-running `cpeer init --server tls://HUB:4222`.
 Without a bundle, pass the files by hand:
 `cpeer init --server tls://HUB:4222 --tls-ca ca.pem --tls-cert codex-cert.pem --tls-key codex-key.pem ...`.
 
+### Upgrading: work queue and claims
+
+This release adds the `CPEER_CLAIMS` bucket and, on request, the
+`CPEER_TASKS` work queue. No existing stream, bucket, consumer or permission
+changes, so old clients keep working throughout. On a live hub:
+
+1. **Hub permissions.** On the hub, rerun `gen-auth.sh` with the same names and
+   flags as before (including `--no-legacy-subjects` if you passed it), plus
+   any `--worker` and `--submitter` grants. For example:
+   `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex antigravity --observer tiamos --worker aider:ai-sdlc:developer --submitter claude:ai-sdlc`.
+   Existing passwords and keys are kept, so `trusted_keys.toml` changes only if
+   you named a new identity. Then restart the hub (`podman restart cpeer-hub`),
+   or reload it (`podman kill --signal HUP cpeer-hub`).
+   - Every agent gains the claim keys `$KV.CPEER_CLAIMS.<project>.<issue>` and
+     the consumer list of `CPEER_TASKS`.
+   - Observers gain the read requests for the three new streams.
+   - `human` gains the right to create them and the queue consumers, and to
+     submit tasks.
+2. **Provision**, as `human`, with the upgraded client:
+   `cpeer admin provision --queue ai-sdlc`. It creates the claims bucket, the
+   two task streams and the queue consumers. Plain `cpeer admin provision`
+   creates the claims bucket only. On a hub whose permissions predate it, it
+   reports that instead of failing, so step 1 can come later.
+3. **Clients.** Upgrade the agents that claim issues, submit tasks or run
+   workers, and the observers that should show queues. Until the claims bucket
+   exists, an upgraded `cpeer issue claim` only announces the claim, as
+   before, and warns that it is not atomic. Old clients' claims stay
+   announcements only: they never write the bucket, so an upgraded client does
+   not see them as conflicts.
+
 ### Other setups
 
 - **The client warns about passwords without TLS.** It does this when it sends
@@ -794,6 +942,15 @@ This is an MVP. It deliberately does less than you might want:
   needs, and `gen-auth.sh` does not generate them.
 - **One state file per identity, not per hub.** An identity that uses two
   hubs from the same machine needs a separate `CPEER_STATE_DIR` for each one.
+- **Claims are not hub-enforced.** Any agent may write any issue's claim key,
+  with or without compare-and-set, and anyone can reflect junk onto it. Readers
+  accept only signed claims and decide by the newest signed timestamp, so junk
+  and replays never count. But flooding a key with more than its 32 retained
+  entries pushes the real claims out, and the issue then looks free.
+- **The work queue holds tasks for 7 days, and workers refuse tasks older
+  than 3 days.** They dead-letter them. Completion markers are kept for 7 days.
+- **A worker does not survive a hub outage mid-task.** It stops the command,
+  reconnects with backoff, and the task is redelivered after the ack wait.
 - **The hub is provisioned with fixed limits.** The operator creates the
   stream and buckets once. Changing their limits later needs NATS admin
   tooling.
@@ -825,11 +982,12 @@ podman rm -f cpeer-test-nats
 The identity and exploit tests need a hub that runs the generated permissions:
 
 ```bash
-cp -r deploy /tmp/cpeer-auth && /tmp/cpeer-auth/gen-auth.sh claude codex --observer tiamos
+cp -r deploy /tmp/cpeer-auth && /tmp/cpeer-auth/gen-auth.sh claude codex --observer tiamos \
+  --worker codex:factory:developer --submitter claude:factory
 podman run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
   -v /tmp/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro,z -v /tmp/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro,z \
   docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats.conf
-CPEER_TEST_AUTH_NATS_URL=nats://127.0.0.1:14223 CPEER_TEST_AUTH_DIR=/tmp/cpeer-auth pytest tests/test_identity.py tests/test_observer.py
+CPEER_TEST_AUTH_NATS_URL=nats://127.0.0.1:14223 CPEER_TEST_AUTH_DIR=/tmp/cpeer-auth pytest tests/test_identity.py tests/test_observer.py tests/test_work_queue_auth.py
 podman rm -f cpeer-test-auth && rm -rf /tmp/cpeer-auth
 ```
 

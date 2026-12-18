@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, bundle, handoff, tlsinfo
+from .claims import CLAIM_TTL_DEFAULT
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -26,8 +27,9 @@ from .client import (
     to_json,
 )
 from .config import Config, default_config_path, load, write
-from .envelope import MESSAGE_TYPES, VERDICTS
+from .envelope import MESSAGE_TYPES, VERDICTS, check_agent
 from .errors import ConfigError, CpeerError
+from .tasks import ROLES
 from .textsafe import neutralize, neutralize_obj
 
 
@@ -208,7 +210,10 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
 
     async def run(peer: Peer) -> int:
         if args.admin_cmd == "provision":
-            for name, state in (await peer.provision(args.agents)).items():
+            ack_wait = args.queue_ack_wait
+            if ack_wait is not None and not 1 <= ack_wait <= 3600:
+                raise CpeerError("--queue-ack-wait must be between 1 and 3600 seconds")
+            for name, state in (await peer.provision(args.agents, args.queue, ack_wait)).items():
                 print(f"ok {name}: {state}")
         elif args.admin_cmd == "migrate":
             for name, state in (await peer.migrate(finish=args.finish)).items():
@@ -321,7 +326,6 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
     if args.timeout is not None and not args.once:
         raise CpeerError("--timeout only applies to --once")
     deadline = time.monotonic() + args.timeout if args.timeout is not None else None
-    connected = [False]
 
     async def handle(peer: Peer, batch: list[dict[str, Any]]) -> None:
         if not argv:
@@ -347,7 +351,6 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
         peer.mark_notified(batch)
 
     async def session(peer: Peer) -> int:
-        connected[0] = True
         print(f"listening as {cfg.agent} on {cfg.server}", file=sys.stderr, flush=True)
         stream = peer.listen()
         while True:
@@ -363,26 +366,197 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                 await stream.aclose()
                 return 0
 
+    try:
+        return _run_reconnecting(cfg, session, deadline)
+    except _ListenTimeout:
+        print("no message before --timeout", file=sys.stderr)
+        return 3
+
+
+def _run_reconnecting(
+    cfg: Config, session: Callable[[Peer], Awaitable[int]], deadline: float | None = None
+) -> int:
+    """Run ``session`` on a fresh connection, reconnecting with jittered exponential backoff when
+    the hub fails. The backoff starts over only after a session pulled successfully at least once,
+    so a failure right after connecting (each attempt a bcrypt login on the hub) keeps backing off.
+    A wrong setup (ConfigError) is never retried. Raises _ListenTimeout once ``deadline`` (a
+    time.monotonic() value) would pass while waiting."""
     delay = 1.0
+    peers: list[Peer] = []
+
+    async def tracked(peer: Peer) -> int:
+        peers.append(peer)
+        return await session(peer)
+
     while True:
-        connected[0] = False
+        peers.clear()
         try:
-            return asyncio.run(_with_peer(cfg, session))
-        except _ListenTimeout:
-            print("no message before --timeout", file=sys.stderr)
-            return 3
+            return asyncio.run(_with_peer(cfg, tracked))
         except ConfigError:
             raise  # wrong setup: retrying will not help
         except CpeerError as exc:
-            if connected[0]:
+            if peers and peers[0].pulls_ok:
                 delay = 1.0  # the connection worked: start the backoff again
             wait = min(delay, LISTEN_BACKOFF_MAX) * random.uniform(0.8, 1.2)  # noqa: S311 - jitter
             if deadline is not None and time.monotonic() + wait >= deadline:
-                print("no message before --timeout", file=sys.stderr)
-                return 3
+                raise _ListenTimeout from None
             print(f"warning: {exc}; reconnecting in {wait:.1f}s", file=sys.stderr, flush=True)
             time.sleep(wait)
             delay = min(delay * 2, LISTEN_BACKOFF_MAX)
+
+
+def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
+    """Take tasks of one (project, role) from the shared work queue, one at a time."""
+    import signal
+
+    from . import tasks, work, worker
+    from .claims import new_instance
+
+    project = tasks.check_project(cfg.resolve_project(args.project))
+    tasks.check_role(args.role)
+    argv = shlex.split(args.exec)
+    if not argv or shutil.which(argv[0]) is None:
+        raise CpeerError(f"--exec: command not found: {argv[0] if argv else '(empty)'}")
+    pinned = work.resolve_repo(cfg.issue_repos, project, args.repo)
+    if not pinned:
+        raise ConfigError(
+            f"no repository is pinned for project {project}: run 'cpeer issue pin OWNER/REPO --project "
+            f"{project}' or pass --repo OWNER/REPO"
+        )
+    for name in args.submitter:
+        check_agent(name, "submitter")
+    if args.exec_timeout <= 0:
+        raise CpeerError("--exec-timeout must be positive")
+    if args.workdir and not Path(args.workdir).expanduser().is_dir():
+        raise CpeerError(f"--workdir {args.workdir} is not a directory")
+    opts = worker.WorkerOptions(
+        project=project,
+        role=args.role,
+        argv=argv,
+        pinned=pinned,
+        submitters={HUMAN, *args.submitter},
+        env=worker.build_env(args.env),
+        cwd=str(Path(args.workdir).expanduser()) if args.workdir else None,
+        exec_timeout=args.exec_timeout,
+        once=args.once,
+    )
+    instance = new_instance()
+    stopping = [False]
+
+    async def session(peer: Peer) -> int:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def on_signal() -> None:
+            stopping[0] = True
+            stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, on_signal)
+        if stopping[0]:
+            return 0
+        return await worker.Worker(peer, opts, instance, stop).run()
+
+    return _run_reconnecting(cfg, session)
+
+
+def _issue_url(value: str, repo: str | None) -> str:
+    """An issue URL from a URL or a bare number of the pinned repository."""
+    value = value.strip()
+    if value.isdigit():
+        if not repo:
+            raise ConfigError("a bare issue number needs a pinned repository (cpeer issue pin) or --repo")
+        return f"https://github.com/{repo}/issues/{int(value)}"
+    return value
+
+
+def cmd_task(args: argparse.Namespace, cfg: Config) -> int:
+    from . import tasks, work
+
+    if args.task_cmd == "submit":
+        project = tasks.check_project(cfg.resolve_project(args.project))
+        tasks.check_role(args.role)
+        repo = work.resolve_repo(cfg.issue_repos, project, args.repo)
+        issue = _issue_url(args.issue, repo)
+        work.issue_in_repo(issue, repo)
+        note = _read_text(args.file, args.note, "note") if (args.file or args.note is not None) else ""
+
+        async def submit(peer: Peer) -> int:
+            task = await tasks.submit(
+                peer, project=project, role=args.role, issue=issue, note=note, repo=repo
+            )
+            if args.json:
+                print(to_json(task))
+            else:
+                print(f"queued {args.role} task {task['id']} for {issue} (stream sequence {task['seq']})")
+            return 0
+
+        return asyncio.run(_with_peer(cfg, submit))
+    project = tasks.check_project(args.project) if args.project else None
+
+    async def show(peer: Peer) -> int:
+        if args.task_cmd == "status":
+            state = await tasks.status(peer, project)
+            if args.json:
+                print(to_json(neutralize_obj(state)))
+                return 0
+            if not state["queues"]:
+                print("no work queues" + (f" for {project}" if project else ""))
+            else:
+                print(
+                    f"{'PROJECT':<20} {'ROLE':<10} {'QUEUED':>6} {'IN-FLIGHT':>9} {'REDELIVERED':>11} "
+                    f"{'WAITING':>7} {'DLQ':>5}"
+                )
+                for q in state["queues"]:
+
+                    def n(v: Any) -> str:
+                        return "-" if v is None else str(v)
+
+                    print(
+                        f"{q['project']:<20} {q['role']:<10} {n(q['pending']):>6} {n(q['in_flight']):>9} "
+                        f"{n(q['redelivered']):>11} {n(q['waiting_workers']):>7} {q['dead_letters']:>5}"
+                    )
+            if state["advisories"]:
+                print(
+                    f"{state['advisories']} max-deliveries advisory(ies) in {tasks.DLQ_STREAM}: "
+                    "cpeer task dlq"
+                )
+            for c in state["working"]:
+                inst = neutralize(c["instance"] or "-", multiline=False)
+                print(
+                    f"working: {c['project']}#{c['issue']} {c['holder']} ({inst}) "
+                    f"task {c['task']} for {_age(c['age_seconds'])}"
+                )
+            return 0
+        entries = await tasks.dlq_entries(peer, project, args.limit)
+        if args.json:
+            print(to_json({"notice": UNTRUSTED_NOTICE, "dead_letters": neutralize_obj(entries)}))
+            return 0
+        if not entries:
+            print("no dead-lettered tasks" + (f" for {project}" if project else ""))
+        for e in entries:
+            print(
+                f"#{e['seq']} {e['ts'] or '-'} {e['project']}/{e['role']} by {e['by']} "
+                f"attempts {e['attempts']}: {neutralize(e['reason'], multiline=False)}"
+            )
+            if e["task"]:
+                t = e["task"]
+                print(
+                    f"  task {neutralize(str(t.get('id')), multiline=False)} from {e['task_from']}: "
+                    f"{neutralize(str(t.get('issue')), multiline=False)}"
+                )
+            elif e["preview"] is not None:
+                text = neutralize(e["preview"], multiline=False)
+                print(f"  unverified content ({e['sha256'][:16]}...): {text}")
+        return 0
+
+    return asyncio.run(_with_peer(cfg, show))
+
+
+def _age(seconds: int) -> str:
+    from .claims import age_text
+
+    return age_text(seconds)
 
 
 def cmd_ack(args: argparse.Namespace, cfg: Config) -> int:
@@ -508,6 +682,8 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     """Issue-driven coordination: deterministic wrappers around send and presence."""
     from . import work  # imported here: keeps this command's dependency local
 
+    if args.issue_cmd == "claims":
+        return _issue_claims(args, cfg)
     project = cfg.resolve_project(args.project)
     if args.issue_cmd == "pin":
         return _issue_pin(args, cfg, project)
@@ -531,7 +707,32 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     # Validate everything before sending, so a bad note cannot leave a message without its presence.
     note = None if skip_presence else check_presence_note(work.presence_note(thread, args.note, default))
 
+    steal = getattr(args, "steal", False)
+    if steal and cfg.agent != HUMAN:
+        raise CpeerError(f"only the operator ('{HUMAN}') may steal a claim")
+    _, _, number = work.parse_issue(args.issue)
+
     async def run(peer: Peer) -> int:
+        nonlocal body
+        from .claims import Claims, ClaimsUnavailable
+
+        if args.issue_cmd in ("claim", "release"):
+            claims = Claims(peer)
+            try:
+                if args.issue_cmd == "claim":
+                    held = await claims.claim(
+                        project, number, ttl=args.ttl, note=args.note or "", steal=steal
+                    )
+                    left = _age(held["expires_in_seconds"])
+                    print(f"claimed {held['key']} (expires in {left} unless renewed)")
+                    if held["stolen_from"]:
+                        body = f"claim stolen from {held['stolen_from']} by the operator: {body}"
+                elif await claims.release(project, number, note=args.note or ""):
+                    print(f"released the claim on {project}.{number}")
+                else:
+                    print(f"note: {project}.{number} had no live claim of yours", file=sys.stderr)
+            except ClaimsUnavailable as exc:
+                print(f"warning: {exc}; the {args.issue_cmd} is only announced, not atomic", file=sys.stderr)
         extra = {"reply_to": getattr(args, "reply_to", None), "verdict": verdict}
         extra = {k: v for k, v in extra.items() if v is not None}  # review-result only
         env = await peer.send(
@@ -541,6 +742,34 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
         if not skip_presence:
             await peer.presence_set(status, note, project)
             print(f"presence {status}")
+        return 0
+
+    return asyncio.run(_with_peer(cfg, run))
+
+
+def _issue_claims(args: argparse.Namespace, cfg: Config) -> int:
+    """Live verified claims (read-only: observers too)."""
+    from .claims import Claims
+    from .envelope import check_token
+
+    project = check_token(args.project, "project") if args.project else None
+
+    async def run(peer: Peer) -> int:
+        live = await Claims(peer).list_live(project)
+        if args.json:
+            print(to_json({"claims": neutralize_obj(live)}))
+            return 0
+        if not live:
+            print("no live claims" + (f" in {project}" if project else ""))
+        for c in live:
+            inst = f" ({neutralize(c['instance'], multiline=False)})" if c["instance"] else ""
+            task = f" task {c['task']}" if c["task"] else ""
+            stolen = f" stolen from {c['stolen_from']}" if c["stolen_from"] else ""
+            note = f" - {neutralize(c['note'], multiline=False)}" if c["note"] else ""
+            print(
+                f"{c['project']}#{c['issue']:<8} {c['holder']}{inst} for {_age(c['age_seconds'])}, "
+                f"expires in {_age(c['expires_in_seconds'])}{task}{stolen}{note}"
+            )
         return 0
 
     return asyncio.run(_with_peer(cfg, run))
@@ -733,6 +962,20 @@ def build_parser() -> argparse.ArgumentParser:
     asub = s.add_subparsers(dest="admin_cmd", required=True)
     g = asub.add_parser("provision", help="create the stream, buckets and inbox consumers (idempotent)")
     g.add_argument("agents", nargs="*", metavar="AGENT", help="agents that need an inbox")
+    g.add_argument(
+        "--queue",
+        action="append",
+        default=[],
+        metavar="PROJECT",
+        help="also create the work queue and its developer, reviewer and auditor consumers for PROJECT "
+        "(repeatable)",
+    )
+    g.add_argument(
+        "--queue-ack-wait",
+        type=float,
+        metavar="SECONDS",
+        help="for new queue consumers: seconds without a heartbeat before a task is redelivered (default 60)",
+    )
     g = asub.add_parser(
         "migrate",
         help="move the mailbox to per-recipient subjects (after every client is upgraded; see README)",
@@ -808,6 +1051,78 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         g.add_argument("--note", help="short body; also the presence note")
         g.add_argument("--no-presence", action="store_true", help="do not update presence")
+        if name == "claim":
+            g.add_argument(
+                "--ttl",
+                type=int,
+                default=CLAIM_TTL_DEFAULT,
+                help="seconds the claim stays live unless renewed by claiming again "
+                f"(default {CLAIM_TTL_DEFAULT})",
+            )
+            g.add_argument(
+                "--steal",
+                action="store_true",
+                help="operator only: take over a live claim of someone else (recorded in the thread)",
+            )
+    g = isub.add_parser("claims", help="list live issue claims (holder, age, task)")
+    g.add_argument("--project", help="only this project (default: every project)")
+    g.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("task", help="work queue for the agent factory: submit tasks, watch queues")
+    tsub = s.add_subparsers(dest="task_cmd", required=True)
+    g = tsub.add_parser("submit", help="queue a signed task for an issue (allowed submitters only)")
+    g.add_argument("--role", required=True, choices=ROLES)
+    g.add_argument("--issue", required=True, help="issue URL, or its number in the pinned repository")
+    g.add_argument("--project", help="project (default from config)")
+    g.add_argument("--repo", help="OWNER/REPO when the project has no pin")
+    g.add_argument("--note", help="short instructions for the worker (untrusted data for it)")
+    g.add_argument("--file", help="read the note from a file ('-' for stdin)")
+    g.add_argument("--json", action="store_true")
+    g = tsub.add_parser("status", help="queue depth, in-flight tasks, dead letters and working claims")
+    g.add_argument("--project", help="only this project")
+    g.add_argument("--json", action="store_true")
+    g = tsub.add_parser("dlq", help="list dead-lettered tasks (verified records only)")
+    g.add_argument("--project", help="only this project")
+    g.add_argument("--limit", type=int, default=50)
+    g.add_argument("--json", action="store_true")
+
+    s = sub.add_parser(
+        "worker",
+        help="take tasks of one project and role from the work queue and run a command for each",
+        description=(
+            "Pulls one task at a time from the shared queue of PROJECT/ROLE, verifies its signature, "
+            "claims the issue, runs CMD (split like a shell would, but run without one) with the task "
+            "as JSON on stdin, heartbeats while it runs, then acks and posts a signed result to the "
+            "issue thread. Nothing from the task reaches argv or the environment."
+        ),
+    )
+    s.add_argument("--role", required=True, choices=ROLES)
+    s.add_argument("--project", help="project (default from config)")
+    s.add_argument("--exec", required=True, metavar="CMD", help="command run per task, task JSON on stdin")
+    s.add_argument("--repo", help="OWNER/REPO when the project has no pin")
+    s.add_argument(
+        "--submitter",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="identity whose signed tasks are accepted besides 'human' (repeatable)",
+    )
+    s.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="pass this environment variable to CMD (repeatable); only PATH, HOME, locale, TERM, TZ, "
+        "USER, LOGNAME and TMPDIR are passed otherwise",
+    )
+    s.add_argument("--workdir", help="working directory of CMD")
+    s.add_argument(
+        "--exec-timeout",
+        type=float,
+        default=3600,
+        help="seconds per run before CMD is stopped (default 3600)",
+    )
+    s.add_argument("--once", action="store_true", help="exit after handling one task")
 
     sub.add_parser("mcp", help="run the MCP server over stdio")
     return p
@@ -824,7 +1139,8 @@ OBSERVER_ALLOWED: dict[str, set[str] | None] = {
     "handoff": {"latest", "get", "template"},
     "decision": {"list"},
     "presence": {"list"},
-    "issue": {"thread", "pin"},  # pin writes only the local config
+    "issue": {"thread", "pin", "claims"},  # pin writes only the local config
+    "task": {"status", "dlq"},
 }
 
 
@@ -854,6 +1170,8 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "presence": cmd_presence,
     "admin": cmd_admin,
     "issue": cmd_issue,
+    "task": cmd_task,
+    "worker": cmd_worker,
     "mcp": cmd_mcp,
 }
 

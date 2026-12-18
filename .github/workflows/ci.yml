@@ -63,7 +63,8 @@ jobs:
       - name: Start an authenticated hub with the generated permissions
         run: |
           cp -r deploy "$RUNNER_TEMP/cpeer-auth"
-          "$RUNNER_TEMP/cpeer-auth/gen-auth.sh" claude codex --observer tiamos
+          "$RUNNER_TEMP/cpeer-auth/gen-auth.sh" claude codex --observer tiamos \
+            --worker codex:factory:developer --submitter claude:factory
           docker run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
             -v "$RUNNER_TEMP/cpeer-auth/nats.conf:/etc/nats/nats.conf:ro" \
             -v "$RUNNER_TEMP/cpeer-auth/auth.conf:/etc/nats/auth.conf:ro" \
