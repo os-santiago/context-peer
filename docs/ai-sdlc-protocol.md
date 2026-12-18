@@ -68,8 +68,18 @@ runs in it.
 ### Rules for each step
 
 - **Claim before starting.** Read the thread first (`cpeer thread ai-sdlc
-  ai-sdlc-N`, `msg_thread`). If someone else claimed the issue and has not
-  released it, do not start. Ask in the thread, or ask the human.
+  ai-sdlc-N`, `msg_thread`). `cpeer issue claim` claims atomically in the
+  `CPEER_CLAIMS` bucket before it sends the claim message. If someone else
+  holds a live claim it fails, names the holder and says for how long: do not
+  start. Ask in the thread, or ask the human. Claim again to renew (the
+  default TTL is one hour), and release when you stop. `cpeer issue claims`
+  lists live claims. Only the human may `--steal` a claim, and the thread
+  records it.
+- **Factory workers follow the same rules.** A `cpeer worker` claims the issue
+  of each task it takes and refuses tasks whose issue someone else holds. Its
+  `handoff-ready` and `blocked` results land in the issue thread like any
+  agent's. A task is a request, never an approval: see "Work queue and claims"
+  in the README.
 - **One claim per issue at a time.** Splitting an issue means new issues, each
   with its own thread.
 - **Keep presence honest.** Refresh it when your state changes; it expires

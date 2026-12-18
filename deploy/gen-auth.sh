@@ -26,13 +26,26 @@
 #   message get) and receive replies on _INBOX_<name>.>. No message publish, no KV write, no
 #   consumer, no inbox, and no signing key: they never sign, so they are not in trusted_keys.toml.
 #   Their credentials are in observers/<name>.toml (user and password only).
+# * Work queue (cpeer task / cpeer worker): every agent may write signed issue claims
+#   ($KV.CPEER_CLAIMS.<project>.<issue>) and list the queue consumers. Further rights are granted
+#   per project and kept in roles.conf (not secret), so later runs keep them:
+#     --worker NAME:PROJECT:ROLE  NAME may pull, heartbeat, ack and dead-letter PROJECT's ROLE tasks
+#                                 (ROLE: developer, reviewer or auditor) and write that role's task
+#                                 records ($KV.CPEER_DONE.<project>.<role>.>, write-once);
+#     --submitter NAME:PROJECT    NAME may submit tasks for PROJECT (human may for every project).
+#   To revoke a grant, delete its line from roles.conf and rerun. Workers still verify every task's
+#   signature and submitter: these permissions are defence in depth, not identity.
 #
 # bcrypt hashing uses `htpasswd` (apache2-utils / httpd-tools) when installed, otherwise
 # the official httpd image through podman or docker. Public keys are derived with `openssl`.
 set -eu
 
 cd "$(dirname "$0")"
-usage() { echo "usage: $0 AGENT... [--observer NAME]... [--no-legacy-subjects]" >&2; exit 2; }
+usage() {
+  echo "usage: $0 AGENT... [--observer NAME]... [--worker NAME:PROJECT:ROLE]... [--submitter NAME:PROJECT]..." >&2
+  echo "       [--no-legacy-subjects]" >&2
+  exit 2
+}
 [ "$#" -ge 1 ] || usage
 
 HTTPD_IMAGE="docker.io/library/httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34"
@@ -73,6 +86,48 @@ add_observer() {
   [ "$1" != "human" ] || { echo "'human' is reserved for the operator" >&2; exit 2; }
   case " $observers " in *" $1 "*) ;; *) observers="$observers $1" ;; esac
 }
+# Work-queue grants: one line each, "worker NAME PROJECT ROLE" or "submitter NAME PROJECT".
+grants=""
+valid_project() {
+  case "$1" in
+    *[!A-Za-z0-9_-]*|[!A-Za-z0-9]*|""|dlq) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+add_grant() {
+  # $1 = worker|submitter, $2 = name, $3 = project, $4 = role (worker only)
+  valid_id "$2" || { echo "invalid id in a $1 grant: '$2'" >&2; exit 2; }
+  [ "$2" != "human" ] || { echo "'human' needs no $1 grant" >&2; exit 2; }
+  valid_project "$3" || { echo "invalid project in a $1 grant: '$3' (letters, digits, - or _; not 'dlq')" >&2; exit 2; }
+  if [ "$1" = worker ]; then
+    case "$4" in developer|reviewer|auditor) ;; *) echo "invalid role in a worker grant: '$4' (developer, reviewer or auditor)" >&2; exit 2 ;; esac
+    line="worker $2 $3 $4"
+  else
+    line="submitter $2 $3"
+  fi
+  case "
+$grants
+" in *"
+$line
+"*) ;; *) grants="${grants:+$grants
+}$line" ;; esac
+}
+load_roles() {
+  # In a function: `set --` must not replace the script's own arguments.
+  set -f  # no globbing while splitting lines
+  while IFS= read -r rline || [ -n "$rline" ]; do
+    case "$rline" in ''|'#'*) continue ;; esac
+    # shellcheck disable=SC2086 # split on purpose; every field is validated by add_grant
+    set -- $rline
+    case "$1:$#" in
+      worker:4) add_grant worker "$2" "$3" "$4" ;;
+      submitter:3) add_grant submitter "$2" "$3" ;;
+      *) echo "roles.conf: invalid line: $rline" >&2; exit 2 ;;
+    esac
+  done < roles.conf
+  set +f
+}
+[ ! -f roles.conf ] || load_roles
 for f in secrets/*.toml; do
   [ -e "$f" ] || continue
   add_agent "$(basename "$f" .toml)"
@@ -85,6 +140,20 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --observer) [ "$#" -ge 2 ] || usage; add_observer "$2"; shift 2 ;;
     --no-legacy-subjects) legacy_subjects=""; shift ;;
+    --worker)
+      [ "$#" -ge 2 ] || usage
+      IFS=: read -r w_name w_project w_role w_rest <<EOF_GRANT
+$2
+EOF_GRANT
+      [ -z "$w_rest" ] || { echo "invalid --worker '$2' (NAME:PROJECT:ROLE)" >&2; exit 2; }
+      add_grant worker "$w_name" "$w_project" "$w_role"; shift 2 ;;
+    --submitter)
+      [ "$#" -ge 2 ] || usage
+      IFS=: read -r w_name w_project w_rest <<EOF_GRANT
+$2
+EOF_GRANT
+      [ -z "$w_rest" ] || { echo "invalid --submitter '$2' (NAME:PROJECT)" >&2; exit 2; }
+      add_grant submitter "$w_name" "$w_project"; shift 2 ;;
     -*) echo "unknown option: $1" >&2; usage ;;
     *) add_agent "$1"; shift ;;
   esac
@@ -92,6 +161,14 @@ done
 for o in $observers; do
   case " $agents " in *" $o "*) echo "'$o' cannot be both an agent and an observer" >&2; exit 2 ;; esac
 done
+if [ -n "$grants" ]; then
+  printf '%s\n' "$grants" | while read -r _ g_name _; do
+    case " $agents " in
+      *" $g_name "*) ;;
+      *) echo "'$g_name' has a work-queue grant but is not an agent (name it as an agent too)" >&2; exit 2 ;;
+    esac
+  done || exit 2
+fi
 
 gen_password() {
   # 32 random bytes, URL-safe, no quotes or backslashes.
@@ -148,6 +225,7 @@ user_block() {
   esac
   legacy_allow=""
   [ -z "$legacy_subjects" ] || legacy_allow=" \"cpeer.msg.*.*.$u\","
+  queue_allow=$(queue_grants "$u")
   cat <<CONF
     {
       user: "$u"
@@ -164,13 +242,30 @@ user_block() {
             "\$JS.ACK.CPEER_MSG.inbox-$u.>",
             "\$KV.CPEER_PRESENCE.$u",
             "\$KV.CPEER_CTX.*.environment",
-            "\$KV.CPEER_LOG.*.handoff.*.$u", "\$KV.CPEER_LOG.*.decision.*.*.$u"$3
+            "\$KV.CPEER_LOG.*.handoff.*.$u", "\$KV.CPEER_LOG.*.decision.*.*.$u",
+            "\$KV.CPEER_CLAIMS.*.*", "\$JS.API.CONSUMER.LIST.CPEER_TASKS"$queue_allow$3
           ]
         }
         subscribe: { allow: ["_INBOX_$u.>"] }
       }
     }
 CONF
+}
+
+queue_grants() {
+  # Extra allow-list entries of user $1 from its work-queue grants (each starts with a comma).
+  [ -n "$grants" ] || return 0
+  printf '%s\n' "$grants" | while read -r kind name project role; do
+    [ "$name" = "$1" ] || continue
+    if [ "$kind" = worker ]; then
+      c="tasks-$project-$role"
+      printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_TASKS.%s", "$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.%s",' "$c" "$c"
+      printf '\n            "$JS.ACK.CPEER_TASKS.%s.>", "cpeer.tasks.dlq.%s.%s", "$KV.CPEER_DONE.%s.%s.>"' \
+        "$c" "$project" "$role" "$project" "$role"
+    else
+      printf ',\n            "cpeer.tasks.%s.*"' "$project"
+    fi
+  done
 }
 
 # Read-only: the JetStream API requests that read the context-peer streams, and replies.
@@ -233,7 +328,14 @@ observer_block() {
             "\$JS.API.DIRECT.GET.KV_CPEER_LOG", "\$JS.API.DIRECT.GET.KV_CPEER_LOG.>",
             "\$JS.API.DIRECT.GET.KV_CPEER_CTX", "\$JS.API.DIRECT.GET.KV_CPEER_CTX.>",
             "\$JS.API.STREAM.MSG.GET.CPEER_MSG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_PRESENCE",
-            "\$JS.API.STREAM.MSG.GET.KV_CPEER_LOG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_CTX"
+            "\$JS.API.STREAM.MSG.GET.KV_CPEER_LOG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_CTX",
+            "\$JS.API.STREAM.INFO.CPEER_TASKS", "\$JS.API.STREAM.INFO.CPEER_TASKS_DLQ",
+            "\$JS.API.STREAM.INFO.KV_CPEER_CLAIMS",
+            "\$JS.API.DIRECT.GET.CPEER_TASKS", "\$JS.API.DIRECT.GET.CPEER_TASKS.>",
+            "\$JS.API.DIRECT.GET.CPEER_TASKS_DLQ", "\$JS.API.DIRECT.GET.CPEER_TASKS_DLQ.>",
+            "\$JS.API.DIRECT.GET.KV_CPEER_CLAIMS", "\$JS.API.DIRECT.GET.KV_CPEER_CLAIMS.>",
+            "\$JS.API.STREAM.MSG.GET.CPEER_TASKS", "\$JS.API.STREAM.MSG.GET.CPEER_TASKS_DLQ",
+            "\$JS.API.STREAM.MSG.GET.KV_CPEER_CLAIMS", "\$JS.API.CONSUMER.LIST.CPEER_TASKS"
           ]
         }
         subscribe: { allow: ["_INBOX_$o.>"] }
@@ -249,10 +351,15 @@ HUMAN_EXTRA=',
             "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",
             "$JS.API.CONSUMER.DELETE.CPEER_MSG.*",
-            "$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"'
+            "$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG",
+            "cpeer.tasks.*.*",
+            "$JS.API.STREAM.CREATE.CPEER_TASKS", "$JS.API.STREAM.CREATE.CPEER_TASKS_DLQ",
+            "$JS.API.STREAM.CREATE.KV_CPEER_CLAIMS", "$JS.API.STREAM.CREATE.KV_CPEER_DONE",
+            "$JS.API.STREAM.UPDATE.CPEER_TASKS", "$JS.API.STREAM.UPDATE.CPEER_TASKS_DLQ",
+            "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_TASKS.*", "$JS.API.CONSUMER.INFO.CPEER_TASKS.*"'
 
 tmp="auth.conf.tmp"
-trap 'rm -f "$tmp" "$trusted"' EXIT
+trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 {
   echo "# Generated by gen-auth.sh: bcrypt hashes only. Plaintext passwords live in each"
   echo "# user's client credentials file. Keep this file private and never commit it."
@@ -269,6 +376,14 @@ trap 'rm -f "$tmp" "$trusted"' EXIT
   echo "}"
 } > "$tmp"
 mv "$tmp" auth.conf
+if [ -n "$grants" ] || [ -f roles.conf ]; then
+  { echo "# Work-queue grants for gen-auth.sh (not secret). One per line:"
+    echo "#   worker NAME PROJECT ROLE | submitter NAME PROJECT"
+    [ -z "$grants" ] || printf '%s\n' "$grants"
+  } > roles.conf.tmp
+  chmod 644 roles.conf.tmp
+  mv roles.conf.tmp roles.conf
+fi
 chmod 644 "$trusted"
 mv "$trusted" trusted_keys.toml
 chmod 600 auth.conf "$HUMAN_DIR/human.toml"

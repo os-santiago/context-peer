@@ -16,6 +16,7 @@ deploy/trusted_keys.toml
 deploy/tls/*.pem
 deploy/tls/*.key
 deploy/auth.conf
+deploy/roles.conf
 deploy/tls/server.sans
 deploy/pki/
 *.cpeer-bundle.tar

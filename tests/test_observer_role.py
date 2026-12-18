@@ -187,6 +187,10 @@ def test_the_gate_is_deny_by_default():
         ("presence", "list"),
         ("issue", "thread"),
         ("issue", "pin"),
+        ("issue", "claims"),
+        ("task", "status"),
+        ("task", "dlq"),
     }
     assert set(allowed) == reads | {("config", None), ("thread", None), ("mcp", None)}
     assert ("send", None) in refused and ("issue", "claim") in refused
+    assert ("task", "submit") in refused and ("worker", None) in refused
