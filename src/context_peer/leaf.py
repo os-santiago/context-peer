@@ -231,6 +231,29 @@ def hub_write_subject(subject: str, hub_domain: str = HUB_DOMAIN) -> str | None:
     return None
 
 
+# Hub streams a leaf does not carry, and why. Their guarantees hold only on the copy that enforces
+# them (tasks.py): CPEER_DONE is write-once, CPEER_TASKS a work queue with per-subject discard-new
+# caps, and issue claims are decided by compare-and-set in one place. A source copy would stall or
+# drop those limits, and a mirror would let a leaf answer from a stale copy. Behind a leaf node the
+# work-queue commands refuse, and issue claims fall back to "announced, not atomic".
+NOT_REPLICATED = {
+    "CPEER_TASKS": "work queue: each task is delivered once, from the hub",
+    "CPEER_TASKS_DLQ": "dead letters written by workers on the hub",
+    "KV_CPEER_DONE": "write-once task records (discard new per subject)",
+    "KV_CPEER_CLAIMS": "atomic issue claims (compare-and-set on the hub)",
+}
+
+
+def refuse_behind_leaf(cfg: Any, what: str) -> None:
+    """The work queue lives on the hub only (NOT_REPLICATED): refuse it through a leaf node."""
+    if getattr(cfg, "hub_domain", None):
+        raise ConfigError(
+            f"{what} is not available through a leaf node: the work queue, task records and claims "
+            "live on the hub only. Run it with a configuration that connects to the hub directly "
+            "(see docs/leaf-nodes.md, 'Work queue and claims')"
+        )
+
+
 def check_local_url(url: str) -> str:
     """A leaf is reached on this machine only: nats:// on a loopback address, no TLS hop."""
     parts = urlsplit(url)
@@ -786,7 +809,7 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
             f"connected to JetStream domain {actual!r}, expected this leaf's {domain!r}: point --server at "
             "the local leaf (never at the hub)"
         )
-    result = await peer.provision(list(manifest["inboxes"]), first_seq=fresh_first_seq())
+    result = await peer.provision(list(manifest["inboxes"]), first_seq=fresh_first_seq(), claims_bucket=False)
     writers = list(manifest["writers"])
     hub = manifest["hub_domain"]
     pending: list[Replica] = []  # source replicas whose feeding consumer does not exist yet

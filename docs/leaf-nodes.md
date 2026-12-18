@@ -113,6 +113,27 @@ mirrored value, and a write fails with "the hub is unreachable from this leaf no
 as a conflict when it races another write, or when it is based on a mirror that lags behind the
 hub.
 
+### Work queue and claims
+
+A leaf does not carry the work queue (`NOT_REPLICATED` in `src/context_peer/leaf.py`). These
+streams keep their guarantees only on the hub copy that enforces them (see `tasks.py`):
+
+| Hub stream | Why it stays on the hub |
+|---|---|
+| `CPEER_TASKS` | work queue: each task is delivered once, with per-subject discard-new caps |
+| `CPEER_TASKS_DLQ` | dead letters written by workers on the hub |
+| `KV_CPEER_DONE` | write-once task records (one message per key, discard new per key) |
+| `KV_CPEER_CLAIMS` | issue claims, decided by compare-and-set in one place |
+
+A source copy of one of them would stall replication or drop its limits. A mirror would let a leaf
+answer from a stale copy. So behind a leaf (`hub_domain` set):
+
+- `cpeer worker`, `cpeer task submit`, `cpeer task status` and `cpeer task dlq` refuse, with a
+  pointer here. Run workers and submitters with a configuration that connects to the hub directly
+  (an identity homed on the hub);
+- `cpeer issue claim` and `release` still send their announcement, but print "only announced, not
+  atomic", as on a hub without the claims bucket.
+
 ### Handoffs: the same "latest" everywhere
 
 `handoff latest` picks the handoff with the newest *signed* timestamp; ties go to the greater key.
@@ -290,12 +311,11 @@ up by itself.
   - `source`: for streams that every node writes, where every item's subject names its writer, and
     that never refuse an item (no `discard_new_per_subject`, and no discard-new with a size limit).
     A write-once log whose readers take the first verified copy per key can be `keyed_once`;
-  - `mirror`: for streams with one writer or atomic semantics, written through the hub domain like
-    the context. The work-queue records of `cpeer task` and `cpeer worker` belong here, never in
-    `source` mode: `CPEER_DONE` is write-once, so a sourced copy of it would stall replication, and
-    issue claims must be decided in one place;
-  - not replicated: a work queue that is consumed once (`CPEER_TASKS`). Workers behind a leaf use
-    it through the hub domain, and need the hub to take work.
+  - `mirror`: for streams with one writer, written through the hub domain like the context;
+  - not replicated: streams whose guarantees need the one copy that enforces them, such as the
+    work queue, its task records and the claims (see [Work queue and claims](#work-queue-and-claims)).
+    Never put a write-once or discard-new stream in `source` mode: a sourced copy would stall
+    replication.
 
   `attach` and `provision` refuse a `source` stream whose configuration could refuse an item.
 

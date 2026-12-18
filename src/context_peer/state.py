@@ -45,6 +45,7 @@ CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (status) WHERE status = 'unread';
 CREATE TABLE IF NOT EXISTS ctx_hwm (key TEXT PRIMARY KEY, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS tasks_done (id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts REAL NOT NULL);
 """
 
 
@@ -250,6 +251,41 @@ class LocalState:
             "ON CONFLICT(key) DO UPDATE SET ts = max(ts, excluded.ts)",
             (key, ts),
         )
+
+    # Work-queue tasks this identity's workers finished (completed or dead-lettered), keyed by task
+    # id with the task's signed time. Kept for longer than a task is accepted, so a replayed copy is
+    # refused here even if the hub-side record is missing. Like ``prune``, deletion is bounded by
+    # the newest signed time recorded, so a local clock that jumps ahead does not forget tasks
+    # whose copies are still acceptable once the clock is back.
+
+    @_db_errors
+    def task_done(self, task_id: str) -> str | None:
+        row = self.db.execute("SELECT outcome FROM tasks_done WHERE id = ?", (task_id,)).fetchone()
+        return row[0] if row else None
+
+    @_db_errors
+    def record_task_done(
+        self,
+        task_id: str,
+        outcome: str,
+        keep_seconds: float,
+        now: float | None = None,
+        signed_ts: float | None = None,
+    ) -> None:
+        now = time.time() if now is None else now
+        ts = min(signed_ts, now + self.skew) if signed_ts is not None else now
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "INSERT OR IGNORE INTO tasks_done (id, outcome, ts) VALUES (?, ?, ?)", (task_id, outcome, ts)
+            )
+            newest = self.db.execute("SELECT max(ts) FROM tasks_done").fetchone()[0]
+            cutoff = min(now, newest + self.skew) - keep_seconds
+            self.db.execute("DELETE FROM tasks_done WHERE ts < ?", (cutoff,))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self._rollback()
+            raise
 
     @_db_errors
     def snapshot(self) -> dict[str, Any]:

@@ -86,17 +86,20 @@ def test_human_dir_reuses_the_operator_password_and_signing_key(installed):
     assert not (hub / "human" / "human.toml").exists()
 
 
+OBSERVED_STREAMS = (
+    "CPEER_MSG",
+    "KV_CPEER_PRESENCE",
+    "KV_CPEER_LOG",
+    "KV_CPEER_CTX",
+    "CPEER_TASKS",
+    "CPEER_TASKS_DLQ",
+    "KV_CPEER_CLAIMS",
+)
 OBSERVER_PUBLISH = sorted(
-    [f"$JS.API.STREAM.INFO.{s}" for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")]
-    + [
-        f"$JS.API.DIRECT.GET.{s}{suffix}"
-        for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")
-        for suffix in ("", ".>")
-    ]
-    + [
-        f"$JS.API.STREAM.MSG.GET.{s}"
-        for s in ("CPEER_MSG", "KV_CPEER_PRESENCE", "KV_CPEER_LOG", "KV_CPEER_CTX")
-    ]
+    [f"$JS.API.STREAM.INFO.{s}" for s in OBSERVED_STREAMS]
+    + [f"$JS.API.DIRECT.GET.{s}{suffix}" for s in OBSERVED_STREAMS for suffix in ("", ".>")]
+    + [f"$JS.API.STREAM.MSG.GET.{s}" for s in OBSERVED_STREAMS]
+    + ["$JS.API.CONSUMER.LIST.CPEER_TASKS"]  # queue depth and in-flight counts (read-only)
 )
 
 
@@ -288,3 +291,139 @@ def test_message_subjects_bind_the_sender_with_and_without_the_legacy_format(tmp
     for user in ("claude", "human"):
         publish, _, _ = user_permissions((hub / "auth.conf").read_text(), user)
         assert [p for p in publish if p.startswith("cpeer.msg.")] == [f"cpeer.msg.*.*.{user}.*"]
+
+
+# Everything an agent could do before the work queue existed (with legacy subjects): a later run
+# must keep every one of these rights and add only the listed work-queue ones.
+AGENT_BEFORE = [
+    "cpeer.msg.*.*.{u}.*",
+    "cpeer.msg.*.*.{u}",
+    "$JS.API.INFO",
+    "$JS.API.STREAM.INFO.*",
+    "$JS.API.STREAM.MSG.GET.*",
+    "$JS.API.DIRECT.GET.>",
+    "$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-{u}",
+    "$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-{u}",
+    "$JS.ACK.CPEER_MSG.inbox-{u}.>",
+    "$KV.CPEER_PRESENCE.{u}",
+    "$KV.CPEER_CTX.*.environment",
+    "$KV.CPEER_LOG.*.handoff.*.{u}",
+    "$KV.CPEER_LOG.*.decision.*.*.{u}",
+]
+AGENT_QUEUE = ["$KV.CPEER_CLAIMS.*.*", "$JS.API.CONSUMER.LIST.CPEER_TASKS"]
+
+
+def worker_rights(project: str, role: str) -> list[str]:
+    c = f"tasks-{project}-{role}"
+    return [
+        f"$JS.API.CONSUMER.INFO.CPEER_TASKS.{c}",
+        f"$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.{c}",
+        f"$JS.ACK.CPEER_TASKS.{c}.>",
+        f"cpeer.tasks.dlq.{project}.{role}",
+        f"$KV.CPEER_DONE.{project}.{role}.>",  # its own role's write-once task records only
+    ]
+
+
+def fresh_hub(tmp_path):
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    shutil.copy(SCRIPT, hub / "gen-auth.sh")
+    return hub
+
+
+def test_work_queue_grants_add_exact_rights_and_widen_nothing(tmp_path):
+    hub = fresh_hub(tmp_path)
+    result = run(
+        hub,
+        "claude",
+        "codex",
+        "aider",
+        "--worker",
+        "aider:ai-sdlc:developer",
+        "--worker",
+        "codex:ai-sdlc:reviewer",
+        "--submitter",
+        "claude:ai-sdlc",
+        "--observer",
+        "tiamos",
+    )
+    assert result.returncode == 0, result.stderr
+    conf = (hub / "auth.conf").read_text()
+    expected = {
+        "claude": ["cpeer.tasks.ai-sdlc.*"],
+        "codex": worker_rights("ai-sdlc", "reviewer"),
+        "aider": worker_rights("ai-sdlc", "developer"),
+    }
+    for user, extra in expected.items():
+        publish, subscribe, block = user_permissions(conf, user)
+        before = [p.format(u=user) for p in AGENT_BEFORE]
+        assert sorted(publish) == sorted(before + AGENT_QUEUE + extra), user
+        assert subscribe == [f"_INBOX_{user}.>"] and "deny" not in block
+    human, _, _ = user_permissions(conf, "human")
+    assert {
+        "cpeer.tasks.*.*",
+        "$JS.API.STREAM.CREATE.CPEER_TASKS",
+        "$JS.API.STREAM.CREATE.CPEER_TASKS_DLQ",
+        "$JS.API.STREAM.CREATE.KV_CPEER_CLAIMS",
+        "$JS.API.STREAM.CREATE.KV_CPEER_DONE",
+        "$JS.API.STREAM.UPDATE.CPEER_TASKS",
+        "$JS.API.STREAM.UPDATE.CPEER_TASKS_DLQ",
+        "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_TASKS.*",
+        "$JS.API.CONSUMER.INFO.CPEER_TASKS.*",
+    } <= set(human)
+    assert not any("CPEER_TASKS" in p and ("DELETE" in p or "PURGE" in p) for p in human)
+    assert sorted(user_permissions(conf, "tiamos")[0]) == OBSERVER_PUBLISH
+    roles = (hub / "roles.conf").read_text().splitlines()
+    assert [ln for ln in roles if not ln.startswith("#")] == [
+        "worker aider ai-sdlc developer",
+        "worker codex ai-sdlc reviewer",
+        "submitter claude ai-sdlc",
+    ]
+    assert (hub / "roles.conf").stat().st_mode & 0o777 == 0o644
+    # A later run without the options keeps the grants (and adds a new one without duplicates).
+    again = run(hub, "--worker", "aider:ai-sdlc:developer", "--submitter", "codex:other")
+    assert again.returncode == 0, again.stderr
+    conf2 = (hub / "auth.conf").read_text()
+    assert sorted(user_permissions(conf2, "aider")[0]) == sorted(user_permissions(conf, "aider")[0])
+    assert "cpeer.tasks.other.*" in user_permissions(conf2, "codex")[0]
+    assert sum(ln.startswith("worker aider") for ln in (hub / "roles.conf").read_text().splitlines()) == 1
+
+
+def test_without_grants_agents_only_gain_claims_and_the_consumer_list(tmp_path):
+    hub = fresh_hub(tmp_path)
+    assert run(hub, "claude").returncode == 0
+    publish, _, _ = user_permissions((hub / "auth.conf").read_text(), "claude")
+    assert sorted(publish) == sorted([p.format(u="claude") for p in AGENT_BEFORE] + AGENT_QUEUE)
+    assert not (hub / "roles.conf").exists()
+
+
+@pytest.mark.parametrize(
+    "args, error",
+    [
+        (["claude", "--worker", "claude:p:manager"], "invalid role"),
+        (["claude", "--worker", "claude:p"], "invalid role"),
+        (["claude", "--worker", "claude:p:developer:x"], "NAME:PROJECT:ROLE"),
+        (["claude", "--worker", "claude:dlq:developer"], "invalid project"),
+        (["claude", "--worker", "claude:a.b:developer"], "invalid project"),
+        (["claude", "--worker", "human:p:developer"], "needs no"),
+        (["claude", "--worker", "codex:p:developer"], "not an agent"),
+        (["claude", "--submitter", "Claude:p"], "invalid id"),
+        (["claude", "--observer", "tiamos", "--submitter", "tiamos:p"], "not an agent"),
+    ],
+)
+def test_bad_grants_are_refused_and_nothing_is_written(tmp_path, args, error):
+    hub = fresh_hub(tmp_path)
+    result = run(hub, *args)
+    assert result.returncode == 2 and error in result.stderr
+    assert not (hub / "auth.conf").exists() and not (hub / "roles.conf").exists()
+
+
+def test_a_tampered_roles_conf_is_refused(tmp_path):
+    hub = fresh_hub(tmp_path)
+    assert run(hub, "claude", "--worker", "claude:p:developer").returncode == 0
+    conf = digest(hub / "auth.conf")
+    with (hub / "roles.conf").open("a") as fh:
+        fh.write('worker claude p" developer\n')
+    result = run(hub, "claude")
+    assert result.returncode == 2 and "invalid project" in result.stderr
+    assert digest(hub / "auth.conf") == conf

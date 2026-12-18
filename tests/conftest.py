@@ -15,10 +15,53 @@ requires_nats = pytest.mark.skipif(
 )
 
 
+# The real home's context-peer directories, resolved before any test changes the environment. A
+# test must never resolve (let alone write) a state or config path in them: they hold the live
+# identities' replay state and credentials (issue #17).
+REAL_HOME = Path(os.path.expanduser("~")).resolve()
+_PROTECTED = (
+    Path(os.environ.get("XDG_STATE_HOME") or REAL_HOME / ".local" / "state") / "context-peer",
+    Path(os.environ.get("XDG_CONFIG_HOME") or REAL_HOME / ".config") / "context-peer",
+    REAL_HOME / ".local" / "state" / "context-peer",
+    REAL_HOME / ".config" / "context-peer",
+)
+
+
+def check_not_live(path: Path | str) -> Path:
+    """Fail the test if path is inside the real home's context-peer state or config directory."""
+    resolved = Path(path).expanduser().resolve()
+    for protected in _PROTECTED:
+        if resolved == protected.resolve() or protected.resolve() in resolved.parents:
+            pytest.fail(f"a test resolved a path in the live context-peer directory {protected}: {path}")
+    return Path(path)
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
-    """Each test gets its own local replay/rollback state."""
+    """Each test gets its own local replay/rollback state, config and home, so no test (nor a
+    subprocess it starts with the inherited environment) can touch the live identities' files."""
+    from context_peer import cli, config, state
+
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("CPEER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CPEER_CONFIG", str(tmp_path / "config" / "config.toml"))
+
+    real_state_dir, real_config_path = state.default_state_dir, config.default_config_path
+    real_init = state.LocalState.__init__
+    monkeypatch.setattr(state, "default_state_dir", lambda: check_not_live(real_state_dir()))
+    guarded_config_path = lambda: check_not_live(real_config_path())  # noqa: E731
+    monkeypatch.setattr(config, "default_config_path", guarded_config_path)
+    monkeypatch.setattr(cli, "default_config_path", guarded_config_path)
+
+    def guarded_init(self, identity, directory=None, *args, **kwargs):
+        check_not_live(directory or state.default_state_dir())  # before anything is created
+        real_init(self, identity, directory, *args, **kwargs)
+
+    monkeypatch.setattr(state.LocalState, "__init__", guarded_init)
 
 
 @pytest.fixture

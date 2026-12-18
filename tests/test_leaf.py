@@ -437,3 +437,25 @@ def test_leaf_files_are_git_ignored(hub, tmp_path, monkeypatch):
         text=True,
     )
     assert [ln for ln in check.stdout.splitlines() if ln.startswith("::")] == []
+
+
+def test_the_work_queue_stays_on_the_hub():
+    """CPEER_DONE (write-once), CPEER_TASKS (work queue with discard-new caps), its DLQ and the
+    claims keep their guarantees only on the copy that enforces them: never replicated."""
+    assert not set(leaf.NOT_REPLICATED) & {r.stream for r in leaf.REPLICAS}
+    assert {"CPEER_TASKS", "CPEER_TASKS_DLQ", "KV_CPEER_DONE", "KV_CPEER_CLAIMS"} <= set(leaf.NOT_REPLICATED)
+
+
+async def test_work_queue_commands_refuse_behind_a_leaf_and_claims_degrade():
+    from context_peer import records, tasks
+    from context_peer.claims import Claims, ClaimsUnavailable
+
+    peer = Peer(Config(agent="codex", hub_domain="hub"))
+    with pytest.raises(ConfigError, match="leaf node"):
+        await tasks.submit(peer, project="p", role="developer", issue="o/r#1")
+    with pytest.raises(ConfigError, match="leaf node"):
+        await tasks.status(peer)
+    with pytest.raises(ConfigError, match="leaf node"):
+        await records.TaskRecords(peer, "p", "developer", set())._kv()
+    with pytest.raises(ClaimsUnavailable, match="leaf node"):
+        await Claims(peer)._kv()

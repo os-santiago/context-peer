@@ -105,6 +105,19 @@ class FakePeer:
         FakePeer.calls.append(("send", kw))
         return {"id": "00000000-0000-4000-8000-000000000001", "project": "ai-sdlc", "thread": kw["thread"]}
 
+    class js:  # noqa: N801 - a hub without the claims bucket (provisioned before claims)
+        @staticmethod
+        async def key_value(bucket):
+            import nats.js.errors
+
+            raise nats.js.errors.BucketNotFoundError
+
+    def _require_writer(self, action):
+        return None
+
+    def _require_signer(self):
+        return None
+
     async def presence_set(self, status, note, project):
         FakePeer.calls.append(("presence", {"status": status, "note": note, "project": project}))
         return {"agent": "codex", "status": status}
