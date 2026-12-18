@@ -4,7 +4,7 @@ Set CPEER_TEST_AUTH_NATS_URL and CPEER_TEST_AUTH_DIR as for test_identity.py; ge
 have run with --observer tiamos (observers/tiamos.toml). Everything is throwaway material.
 
 An observer is read-only: it may send the JetStream API read requests for the context-peer streams
-(stream info, direct get, message get) and receive the replies, nothing else. The tests below send
+(stream info, direct get, message get, inbox info) and receive the replies, nothing else. The tests below send
 every allowed request the way nats-py builds it, so a permission set that drops one of them fails,
 and try every kind of write, so a permission set that grants one fails.
 """
@@ -165,13 +165,20 @@ async def test_observer_cannot_write_kv(seeded, project, subject):
     assert (await obs.js_short.stream_info(stream)).state.messages == before
 
 
+async def test_observer_reads_only_inbox_info(seeded):
+    obs, _ = seeded
+    assert {"claude", "codex"} <= {row["agent"] for row in await obs.inbox_activity()}
+    for name in ("replication", "inbox-unregistered"):
+        with pytest.raises(DENIED):
+            await obs.js_short.consumer_info(STREAM, name)
+
+
 async def test_observer_cannot_create_or_use_consumers(seeded):
     obs, _ = seeded
     js = obs.js_short
     for request in (
         js.add_consumer(STREAM, api.ConsumerConfig(durable_name="inbox-tiamos", ack_policy="explicit")),
         js.add_consumer(STREAM, api.ConsumerConfig(ack_policy="none")),  # ephemeral
-        js.consumer_info(STREAM, "inbox-claude"),
         obs.nc.request(f"$JS.API.CONSUMER.MSG.NEXT.{STREAM}.inbox-claude", b"1", timeout=2),
         js.delete_consumer(STREAM, "inbox-claude"),
         js.purge_stream(f"KV_{PRESENCE_BUCKET}"),

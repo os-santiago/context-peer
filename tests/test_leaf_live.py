@@ -340,6 +340,23 @@ async def stream_ids(peer: Peer, stream: str, filt: str) -> list[str]:
         seq = m.seq + 1
 
 
+async def test_inbox_activity_is_local_to_the_leaf(topo, project):
+    ps = await peers(topo, project, "human", "codex", "tiamos")
+
+    async def leaf_waiting():
+        rows = {r["agent"]: r["waiting"] for r in await ps["tiamos"].inbox_activity()}
+        assert set(rows) == {"codex", "aider"}
+        return rows["codex"] >= 1
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(ps["codex"].inbox(wait=6))
+            await _until(leaf_waiting, "leaf observer to see the local pull", timeout=5)
+            assert {r["agent"] for r in await ps["human"].inbox_activity()} == {"claude"}
+    finally:
+        await close(ps)
+
+
 async def test_messages_reach_every_node(topo, project):
     ps = await peers(topo, project, "claude", "codex", "aider", "gemini")
     try:

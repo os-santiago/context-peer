@@ -25,8 +25,9 @@
 #   rotating the others.
 # * Observers (./gen-auth.sh --observer tiamos): read-only identities for dashboards. They may only
 #   send read requests to the JetStream API of the context-peer streams (stream info, direct get,
-#   message get) and receive replies on _INBOX_<name>.>. No message publish, no KV write, no
-#   consumer, no inbox, and no signing key: they never sign, so they are not in trusted_keys.toml.
+#   message get, queue list, inbox info) and receive replies on _INBOX_<name>.>. No message
+#   publish, KV write, consumer creation or pulls. They have no inbox or signing key and
+#   are not in trusted_keys.toml.
 #   Their credentials are in observers/<name>.toml (user and password only).
 # * Work queue (cpeer task / cpeer worker): every agent may write signed issue claims
 #   ($KV.CPEER_CLAIMS.<project>.<issue>) and list the queue consumers. Further rights are granted
@@ -302,6 +303,13 @@ PY
   esac
 }
 
+# NATS wildcards match whole tokens only. Enumerate inboxes so replication consumers stay private.
+observer_inboxes() {
+  for identity in human $agents; do
+    printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-%s"' "$identity"
+  done
+}
+
 observer_block() {
   o="$1"; creds="observers/$o.toml"
   if [ ! -s "$creds" ]; then
@@ -339,7 +347,7 @@ observer_block() {
             "\$JS.API.DIRECT.GET.CPEER_TASKS_DLQ", "\$JS.API.DIRECT.GET.CPEER_TASKS_DLQ.>",
             "\$JS.API.DIRECT.GET.KV_CPEER_CLAIMS", "\$JS.API.DIRECT.GET.KV_CPEER_CLAIMS.>",
             "\$JS.API.STREAM.MSG.GET.CPEER_TASKS", "\$JS.API.STREAM.MSG.GET.CPEER_TASKS_DLQ",
-            "\$JS.API.STREAM.MSG.GET.KV_CPEER_CLAIMS", "\$JS.API.CONSUMER.LIST.CPEER_TASKS"
+            "\$JS.API.STREAM.MSG.GET.KV_CPEER_CLAIMS", "\$JS.API.CONSUMER.LIST.CPEER_TASKS"$(observer_inboxes)
           ]
         }
         subscribe: { allow: ["_INBOX_$o.>"] }
