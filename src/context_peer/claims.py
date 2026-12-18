@@ -34,7 +34,7 @@ from typing import Any
 import nats.errors
 import nats.js.errors as js_errors
 
-from . import envelope, textsafe
+from . import envelope, secret_guard, textsafe
 from .errors import ConfigError, ConflictError, CpeerError, ValidationError
 
 CLAIMS_BUCKET = "CPEER_CLAIMS"
@@ -49,7 +49,8 @@ ISSUE_NUMBER_MAX = 999_999_999
 _CLAIM_KEYS = {"op", "since", "ttl", "task", "instance", "note", "stolen_from"}
 _RELEASE_KEYS = {"op", "task", "instance", "note"}
 _MARKER_KEYS = {"op", "task", "outcome"}
-MARKER_OUTCOMES = ("completed", "dead-lettered", "stopped")
+_RUN_KEYS = {"op", "task", "instance"}
+MARKER_OUTCOMES = ("completed", "dead-lettered")
 
 
 class ClaimsUnavailable(ConfigError):
@@ -142,7 +143,9 @@ def _one_line(note: str | None) -> str:
     text = " ".join((note or "").split())
     if len(text) > CLAIM_NOTE_MAX:
         text = text[: CLAIM_NOTE_MAX - 1] + "…"
-    return textsafe.check(text, "claim note", multiline=False)
+    textsafe.check(text, "claim note", multiline=False)
+    secret_guard.ensure_clean(text, "claim note")  # claims are stored and shown like any document
+    return text
 
 
 def describe(doc: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -275,10 +278,13 @@ class Claims:
         note: str = "",
         steal: bool = False,
         takeover_task: str | None = None,
+        takeover_after: float = 0.0,
     ) -> dict[str, Any]:
         """Claim (or renew) an issue. Raises ClaimConflictError naming the holder and the claim's
         age if someone else holds a live claim, unless ``steal`` (the operator only) or the live
-        claim is for ``takeover_task`` (a redelivered task whose previous worker stopped)."""
+        claim is for ``takeover_task`` and has not been renewed for ``takeover_after`` seconds (a
+        redelivered task whose previous worker stopped heartbeating; a worker that is still
+        running renews well within that time, so a replayed copy never runs beside it)."""
         self.peer._require_writer("claim issues")
         me = self.peer.cfg.require_agent()
         self.peer._require_signer()
@@ -297,9 +303,11 @@ class Claims:
             if live(prev, now):
                 assert prev is not None
                 held = describe(prev, now)
+                stale = (now - _parse_ts(prev["ts"])).total_seconds() >= takeover_after
                 if self._mine(prev) and (task is None or prev["content"]["task"] in (None, task)):
                     since = prev["content"]["since"]  # a renewal keeps the claim's age
-                elif takeover_task is not None and prev["content"]["task"] == takeover_task:
+                    stolen_from = prev["content"]["stolen_from"]  # and the record of a steal
+                elif takeover_task is not None and prev["content"]["task"] == takeover_task and stale:
                     pass
                 elif steal:
                     stolen_from = prev["author"]
@@ -379,44 +387,70 @@ class Claims:
 
     # -- task markers ---------------------------------------------------------------
 
-    async def mark_task(self, project: str, task_id: str, outcome: str) -> bool:
-        """Record that a task reached a final outcome. Write-once (create): False if a marker is
-        already stored (a verified one means another worker finished it first)."""
-        if outcome not in MARKER_OUTCOMES:
-            raise ValidationError("invalid task outcome")
-        key = marker_key(project, task_id)
-        data = self.peer._sign_doc(CLAIMS_BUCKET, key, {"op": "done", "task": task_id, "outcome": outcome})
-        kv = await self._kv()
-        try:
-            await kv.update(key, data, last=0)
-        except js_errors.KeyWrongLastSequenceError:
-            return False
-        except nats.errors.TimeoutError:
-            raise CpeerError(
-                f"task marker write to {key} was not acknowledged (denied by the hub?)"
-            ) from None
-        return True
-
-    async def task_marker(self, project: str, task_id: str) -> dict[str, Any] | None:
-        """The verified final-outcome marker of a task, or None. Junk under the key is ignored."""
-        key = marker_key(project, task_id)
+    async def _task_history(self, key: str, task_id: str) -> tuple[dict[str, Any] | None, int, int]:
+        """(verified final marker or None, distinct verified run records, latest sequence)."""
         await self._kv()
-        values, _ = await self.peer._history(CLAIMS_BUCKET, key)
+        values, latest = await self.peer._history(CLAIMS_BUCKET, key)
+        marker, runs = None, set()
         for _, data in values:
             doc = self.peer._open_doc(CLAIMS_BUCKET, key, data, None)
             if doc is None:
                 continue
             c = doc["content"]
-            if (
-                isinstance(c, dict)
-                and set(c) == _MARKER_KEYS
-                and c["op"] == "done"
-                and c["task"] == task_id
-                and c["outcome"] in MARKER_OUTCOMES
-            ):
-                return {"author": doc["author"], "ts": doc["ts"], "outcome": c["outcome"]}
-            self.peer._reject("malformed task marker")
-        return None
+            if not isinstance(c, dict) or c.get("task") != task_id:
+                self.peer._reject("malformed task record")
+            elif c.get("op") == "done" and set(c) == _MARKER_KEYS and c["outcome"] in MARKER_OUTCOMES:
+                marker = marker or {"author": doc["author"], "ts": doc["ts"], "outcome": c["outcome"]}
+            elif c.get("op") == "run" and set(c) == _RUN_KEYS:
+                runs.add(doc["sig"])  # a replayed copy of the same record counts once
+            else:
+                self.peer._reject("malformed task record")
+        return marker, len(runs), latest
+
+    async def task_marker(self, project: str, task_id: str) -> dict[str, Any] | None:
+        """The verified final-outcome marker of a task, or None. Junk under the key is ignored."""
+        marker, _, _ = await self._task_history(marker_key(project, task_id), task_id)
+        return marker
+
+    async def record_run(self, project: str, task_id: str) -> int:
+        """Record that this worker starts a run of a task; returns the task's run number (verified
+        run records, this one included). Runs are counted apart from deliveries, so deferrals
+        for a claimed issue never use up a task's attempts."""
+        key = marker_key(project, task_id)
+        data = self.peer._sign_doc(
+            CLAIMS_BUCKET, key, {"op": "run", "task": task_id, "instance": self.instance}
+        )
+        kv = await self._kv()
+        try:
+            await kv.put(key, data)
+        except nats.errors.TimeoutError:
+            raise CpeerError(f"run record write to {key} was not acknowledged (denied by the hub?)") from None
+        _, runs, _ = await self._task_history(key, task_id)
+        return max(runs, 1)
+
+    async def mark_task(self, project: str, task_id: str, outcome: str) -> bool:
+        """Record that a task reached a final outcome. False if a verified marker already exists
+        (another worker finished it first). Compare-and-set against the latest entry of any kind,
+        so unsigned junk under the key never prevents the verified marker."""
+        if outcome not in MARKER_OUTCOMES:
+            raise ValidationError("invalid task outcome")
+        key = marker_key(project, task_id)
+        data = self.peer._sign_doc(CLAIMS_BUCKET, key, {"op": "done", "task": task_id, "outcome": outcome})
+        kv = await self._kv()
+        for _ in range(5):
+            marker, _, latest = await self._task_history(key, task_id)
+            if marker is not None:
+                return False
+            try:
+                await kv.update(key, data, last=latest)
+                return True
+            except js_errors.KeyWrongLastSequenceError:
+                continue  # something landed meanwhile: re-read
+            except nats.errors.TimeoutError:
+                raise CpeerError(
+                    f"task marker write to {key} was not acknowledged (denied by the hub?)"
+                ) from None
+        raise ConflictError(f"{key} changed concurrently several times; retry")
 
 
 class _Raced(Exception):

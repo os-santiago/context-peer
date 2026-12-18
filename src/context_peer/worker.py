@@ -70,17 +70,14 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
     if proc.returncode is not None:
         return
-    for sig, grace in ((signal.SIGTERM, TERMINATE_GRACE), (signal.SIGKILL, None)):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, sig)
-        if grace is None:
-            await proc.wait()
-            return
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=grace)
-            return
-        except TimeoutError:
-            continue
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE)
+    # Always: the leader may have exited on SIGTERM while a descendant ignored it.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    await proc.wait()
 
 
 async def run_command(
@@ -229,7 +226,12 @@ class Worker:
                     raise CpeerError(f"work queue fetch failed: {type(exc).__name__}; retry") from None
                 self.peer.pulls_ok += 1
                 for msg in msgs:
-                    outcome = await self.handle(msg)
+                    try:
+                        outcome = await self.handle(msg)
+                    except nats.errors.Error as exc:  # an ack, nak or term on a dropped connection
+                        raise CpeerError(
+                            f"work queue operation failed: {type(exc).__name__}; retry"
+                        ) from None
                     _log(outcome)
                     await self._presence("idle", idle_note, force=True)
                     if self.opts.once and not outcome.startswith("ignored"):
@@ -267,10 +269,10 @@ class Worker:
         label = f"task {task['id']} ({task['thread']})"
         marker = await self.claims.task_marker(self.opts.project, task["id"])
         if marker is not None:
-            await msg.ack_sync()
+            await self._ack(msg)
             return f"skipped {label}: already {marker['outcome']} by {marker['author']}"
-        if attempt > tasks.TASK_MAX_ATTEMPTS:
-            return await self._give_up(msg, seq, task, attempt, "no attempts left")
+        if attempt > tasks.TASK_MAX_DELIVERIES:
+            return await self._give_up(msg, seq, task, attempt, "no deliveries left")
         try:
             await self.claims.claim(
                 self.opts.project,
@@ -279,16 +281,27 @@ class Worker:
                 task=task["id"],
                 note=f"{self.opts.role} task",
                 takeover_task=task["id"],
+                takeover_after=self.ack_wait,
             )
         except ClaimConflictError as exc:
-            if attempt >= tasks.TASK_MAX_ATTEMPTS:
+            if attempt >= tasks.TASK_MAX_DELIVERIES:
                 return await self._give_up(msg, seq, task, attempt, f"issue claimed by {exc.claim['holder']}")
-            delay = min(self.opts.conflict_delay * 2 ** (attempt - 1), MAX_DELAY)
+            if exc.claim["task"] == task["id"]:
+                delay = self.ack_wait  # this task, still renewed: running elsewhere (or a replay)
+            else:
+                delay = min(self.opts.conflict_delay * 2 ** (attempt - 1), MAX_DELAY)
             await msg.nak(delay=delay)
             return f"deferred {label} by {delay:.0f}s: {exc}"
-        return await self._run(msg, seq, task, attempt, label)
+        # Another worker may have finished this task between the first check and the claim.
+        marker = await self.claims.task_marker(self.opts.project, task["id"])
+        if marker is not None:
+            await self._ack(msg)
+            await self._release(task)
+            return f"skipped {label}: already {marker['outcome']} by {marker['author']}"
+        return await self._run(msg, seq, task, label)
 
-    async def _run(self, msg: Any, seq: int, task: dict[str, Any], attempt: int, label: str) -> str:
+    async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str) -> str:
+        attempt = await self.claims.record_run(self.opts.project, task["id"])  # the run number
         await self._presence("working", f"{task['thread']}: {self.opts.role} task", force=True)
         payload = {
             "notice": UNTRUSTED_NOTICE,
@@ -347,12 +360,14 @@ class Worker:
             return f"stopped {label}: {why}"
         if code == 0:
             await self._mark(task, "completed")
-            await msg.ack_sync()
+            acked = await self._ack(msg)
             self.processed += 1
             await self._post(
                 task, "handoff-ready", f"completed: the command exited 0 after {took}s (attempt {attempt})"
             )
             await self._release(task)
+            if not acked:  # the marker makes the redelivery an ack-only no-op
+                raise CpeerError(f"completed {label} but the ack was not confirmed; reconnecting")
             return f"completed {label} in {took}s"
         failure = f"exit status {code}" if code is not None else why
         if attempt >= tasks.TASK_MAX_ATTEMPTS:
@@ -366,7 +381,7 @@ class Worker:
     async def _give_up(self, msg: Any, seq: int, task: dict[str, Any], attempt: int, reason: str) -> str:
         await self._dead_letter(msg, seq, reason, attempt, task)
         await self._mark(task, "dead-lettered")
-        await self._post(task, "blocked", f"dead-lettered after {attempt} attempt(s): {reason}")
+        await self._post(task, "blocked", f"dead-lettered (delivery or run {attempt}): {reason}")
         return f"dead-lettered task {task['id']} ({task['thread']}): {reason}"
 
     async def _dead_letter(
@@ -384,6 +399,16 @@ class Worker:
             task=task,
         )
         await msg.term()
+
+    async def _ack(self, msg: Any) -> bool:
+        """Ack and wait for the server's confirmation. False (logged) if it did not come: the task
+        may be redelivered, and its final-outcome marker then makes that an ack-only no-op."""
+        try:
+            await msg.ack_sync(timeout=5)
+            return True
+        except (TimeoutError, nats.errors.Error) as exc:
+            _log(f"warning: ack not confirmed ({type(exc).__name__})")
+            return False
 
     async def _mark(self, task: dict[str, Any], outcome: str) -> None:
         """Best effort: the marker only prevents re-running a finished task after a lost ack or a

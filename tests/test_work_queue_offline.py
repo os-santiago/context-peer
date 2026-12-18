@@ -407,3 +407,57 @@ def test_reconnect_backoff_resets_only_after_a_successful_pull(monkeypatch, pull
     monkeypatch.setattr(cli.time, "sleep", waits.append)
     assert cli._run_reconnecting(Config(agent="aider"), failing) == 0
     assert waits == expected
+
+
+async def test_a_descendant_that_ignores_sigterm_is_killed_with_its_group(tmp_path):
+    pidfile = tmp_path / "pids"
+    script = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    stop = asyncio.Event()
+    job = asyncio.create_task(
+        run_command(
+            [sys.executable, "-c", script, str(pidfile)],
+            b"{}",
+            env={"PATH": os.environ["PATH"]},
+            cwd=None,
+            timeout=30,
+            interval=5,
+            tick=_noop,
+            stop=stop,
+        )
+    )
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text():
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.3)  # the child has installed SIG_IGN
+    child = int(pidfile.read_text())
+    stop.set()
+    assert await job == (None, "stopped")
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        with open(f"/proc/{child}/stat") as fh:
+            if fh.read().split(")")[-1].split()[0] == "Z":
+                break
+        await asyncio.sleep(0.1)
+    else:
+        raise AssertionError("a SIGTERM-ignoring descendant survived")
+
+
+def test_a_claim_note_that_looks_like_a_secret_is_refused_before_anything_is_written(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "_with_peer", lambda *a, **k: pytest.fail("connected"))
+    argv = ["--config", str(agent_config(tmp_path)), "issue", "claim", "https://github.com/o/r/issues/1"]
+    assert cli.main([*argv, "--no-presence", "--note", "password=hunter22"]) == 1
+    assert "secret" in capsys.readouterr().err.lower()
+    with pytest.raises(Exception, match="(?i)secret"):
+        claims._one_line("token=abcdef123")

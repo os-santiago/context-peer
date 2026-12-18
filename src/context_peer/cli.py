@@ -707,6 +707,15 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     # Validate everything before sending, so a bad note cannot leave a message without its presence.
     note = None if skip_presence else check_presence_note(work.presence_note(thread, args.note, default))
 
+    if args.issue_cmd in ("claim", "release"):
+        # Checked before anything is written: the claim note is stored in the claims bucket first.
+        from . import secret_guard, textsafe
+        from .envelope import recipient_token
+
+        if args.to != "*":
+            recipient_token(args.to)
+        textsafe.check(body, "message body", multiline=True)
+        secret_guard.ensure_clean(body, "message")
     steal = getattr(args, "steal", False)
     if steal and cfg.agent != HUMAN:
         raise CpeerError(f"only the operator ('{HUMAN}') may steal a claim")

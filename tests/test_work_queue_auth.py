@@ -161,7 +161,7 @@ async def test_only_granted_identities_submit_pull_and_dead_letter(hub):
     assert (await Claims(claude).claim(PROJECT, n, ttl=60))["holder"] == "claude"
     assert await Claims(claude).release(PROJECT, n)
     info = await codex.js_short.consumer_info(tasks.TASKS_STREAM, tasks.consumer_name(PROJECT, "developer"))
-    assert info.config.max_deliver == tasks.TASK_MAX_ATTEMPTS + 1
+    assert info.config.max_deliver == tasks.TASK_MAX_DELIVERIES + 1
 
 
 async def test_observer_sees_queues_dead_letters_and_claims_and_writes_nothing(hub):

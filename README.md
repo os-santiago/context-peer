@@ -451,7 +451,9 @@ For each task, the worker:
    (`human` and each `--submitter`), its subject, the pinned repository and
    its age (3 days at most). Anything else is dead-lettered and never run;
 3. claims the issue. If someone else holds a live claim, the task is put back
-   with a growing delay (60 s, doubling, at most 15 min);
+   with a growing delay (60 s, doubling, at most 15 min). Deferrals do not use
+   up the task's attempts. After 24 deliveries (about 5 hours of deferral) the
+   task is dead-lettered;
 4. runs `--exec` with the task as JSON on stdin:
    `{"notice": ..., "task": {"id", "project", "role", "issue", "issue_number",
    "thread", "note", "from", "ts", "attempt", "worker"}}`.
@@ -464,13 +466,17 @@ For each task, the worker:
    third of the ack wait, and keeps its presence at `working`;
 6. on exit 0, records a completion marker, acks, posts a signed
    `handoff-ready` to the issue thread (to the submitter) and releases the
-   claim. On failure, it retries with a 30 s delay. After 5 attempts it
-   dead-letters the task and posts `blocked`.
+   claim. On failure, it retries with a 30 s delay. After 5 runs (counted by
+   signed run records, not by deliveries) it dead-letters the task and posts
+   `blocked`.
 
-`SIGTERM` (or Ctrl-C) stops the command's whole process group, puts the task
+`SIGTERM` (or Ctrl-C) stops the command's whole process group (SIGTERM, then
+SIGKILL for whatever is left after 10 s or once the leader exits), puts the task
 back for immediate redelivery and releases the claim. If a worker dies, its
 task is redelivered after the ack wait, and the next worker takes over the
-claim held for that same task. A task that already has a verified completion
+claim held for that same task once it has gone unrenewed for a whole ack
+wait. A copy of a task that is still running (a replay) waits instead, and
+is acked without running once the first run has finished. A task that already has a verified completion
 or dead-letter marker is acked without running again. That covers a
 redelivery after a lost ack and a replayed task. `--once` handles one task and
 exits; `--exec-timeout` (default 3600 s) bounds each run. While a task runs, a
@@ -852,8 +858,9 @@ changes, so old clients keep working throughout. On a live hub:
 
 1. **Hub permissions.** On the hub, rerun `gen-auth.sh` with the same names and
    flags as before (including `--no-legacy-subjects` if you passed it), plus
-   any `--worker` and `--submitter` grants. For example:
-   `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex antigravity --observer tiamos --worker aider:ai-sdlc:developer --submitter claude:ai-sdlc`.
+   any `--worker` and `--submitter` grants. Every name in a grant must also be
+   named as an agent. For example:
+   `CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex antigravity aider --observer tiamos --worker aider:ai-sdlc:developer --submitter claude:ai-sdlc`.
    Existing passwords and keys are kept, so `trusted_keys.toml` changes only if
    you named a new identity. Then restart the hub (`podman restart cpeer-hub`),
    or reload it (`podman kill --signal HUP cpeer-hub`).

@@ -394,7 +394,8 @@ async def test_a_task_for_an_issue_claimed_by_someone_else_waits(factory, tmp_pa
     assert await stored(factory.boss, factory.project) == 1
     await human_like.release(factory.project, 12)
     await wait_for(lambda: lines(out), timeout=30)
-    assert lines(out)[0] == task["id"] and int(lines(out)[1]) > 1
+    # Deferrals are deliveries, not runs: the task still starts as run 1 of its attempts.
+    assert lines(out) == [task["id"], "1"]
 
 
 async def test_a_replayed_finished_task_is_acked_without_running_again(factory, tmp_path):
@@ -421,7 +422,7 @@ async def test_max_deliveries_advisory_is_a_dead_letter_backstop(factory):
     sub = await factory.boss.js.pull_subscribe_bind(
         durable=tasks.consumer_name(factory.project, "auditor"), stream=tasks.TASKS_STREAM
     )
-    for _ in range(tasks.TASK_MAX_ATTEMPTS + 1):
+    for _ in range(tasks.TASK_MAX_DELIVERIES + 1):
         [msg] = await sub.fetch(1, timeout=5)
         await msg.nak()
     with pytest.raises(nats.errors.TimeoutError):  # a pull after the last attempt: the server
@@ -458,7 +459,7 @@ async def test_consumers_are_shared_pull_consumers_with_bounded_deliveries(facto
         tasks.TASKS_STREAM, tasks.consumer_name(factory.project, "developer")
     )
     assert info.config.ack_policy == api.AckPolicy.EXPLICIT
-    assert info.config.max_deliver == tasks.TASK_MAX_ATTEMPTS + 1
+    assert info.config.max_deliver == tasks.TASK_MAX_DELIVERIES + 1
     assert info.config.filter_subject == tasks.task_subject(factory.project, "developer")
     assert info.config.deliver_subject is None  # pull: no push delivery subject to abuse
     stream = await factory.boss.js.stream_info(tasks.TASKS_STREAM)
@@ -484,3 +485,30 @@ async def test_an_operator_steal_stops_the_running_command(factory, tmp_path):
     assert "claim lost" in msg["body"] and task["id"] in msg["body"]
     assert w.processed == 0
     assert (await Claims(factory.boss).get(factory.project, 15))["holder"] == "human"
+
+
+async def test_a_replayed_copy_of_a_running_task_waits_instead_of_running_beside_it(factory, tmp_path):
+    """A copy of a task that is still running (renewed claim) is deferred, never taken over, and
+    once the first run completes, the copy is acked without running."""
+    out = tmp_path / "runs"
+    task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(16))
+    raw = await factory.boss.js.get_msg(tasks.TASKS_STREAM, seq=task["seq"])
+    w1 = await factory.start("p1", record_cmd(out, 4))
+    await wait_for(lambda: lines(out))
+    await factory.boss.js.publish(tasks.task_subject(factory.project, "developer"), raw.data)
+    w2 = await factory.start("p2", record_cmd(out))
+    await wait_for(lambda: w1.processed == 1, timeout=30)
+    await wait_for(lambda: _gone(factory.boss, factory.project), timeout=30)
+    assert lines(out) == [task["id"], "1"]  # one run only
+    assert w2.processed == 0
+
+
+async def test_junk_under_a_task_marker_key_does_not_block_the_marker(factory, tmp_path):
+    out = tmp_path / "runs"
+    task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(17))
+    key = f"$KV.{CLAIMS_BUCKET}.{factory.project}.task.{task['id']}"
+    await factory.boss.js.publish(key, b'{"type":"io.nats.jetstream.api.v1.stream_info_response"}')
+    w = await factory.start("m1", record_cmd(out))
+    await wait_for(lambda: w.processed == 1)
+    marker = await Claims(factory.boss).task_marker(factory.project, task["id"])
+    assert marker["outcome"] == "completed"

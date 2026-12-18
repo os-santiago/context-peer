@@ -6,8 +6,8 @@ Hub layout (created by the operator with ``cpeer admin provision --queue PROJECT
   removed once a worker acks it;
 * one durable pull consumer ``tasks-<project>-<role>`` per project and role, shared by every worker
   of that role, so each task is delivered to one worker at a time; explicit ack, ``ack_wait`` kept
-  alive by in-progress heartbeats, ``max_deliver`` = attempts + 1 (the extra delivery only
-  dead-letters);
+  alive by in-progress heartbeats, ``max_deliver`` = TASK_MAX_DELIVERIES + 1 (the extra delivery
+  only dead-letters);
 * stream ``CPEER_TASKS_DLQ`` (limits) on ``cpeer.tasks.dlq.<project>.<role>`` for signed
   dead-letter records written by workers, plus the server's max-deliveries advisories for
   ``CPEER_TASKS`` as a backstop when no worker could write one.
@@ -43,7 +43,11 @@ DLQ_PREFIX = f"{TASK_PREFIX}.dlq"
 ROLES = ("developer", "reviewer", "auditor")
 RESERVED_PROJECTS = ("dlq",)
 TASK_ACK_WAIT = 60  # seconds without a heartbeat before a task is redelivered
-TASK_MAX_ATTEMPTS = 5  # runs per task; delivery attempts + 1 is the consumer's max_deliver
+TASK_MAX_ATTEMPTS = 5  # runs of a task (counted by signed run records, not by deliveries)
+# Deliveries per task: runs plus deferrals while someone else holds the issue (60 s doubling to
+# 15 min, so about 5 hours of deferral). The consumer's max_deliver is one more: that delivery only
+# dead-letters.
+TASK_MAX_DELIVERIES = 24
 TASK_MAX_AGE_SECONDS = 3 * 24 * 3600  # workers dead-letter older tasks (the stream keeps 7 days)
 TASKS_STREAM_MAX_AGE = 7 * 24 * 3600
 DLQ_MAX_AGE = 30 * 24 * 3600
@@ -166,7 +170,7 @@ async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK
                 deliver_policy=api.DeliverPolicy.ALL,
                 ack_policy=api.AckPolicy.EXPLICIT,
                 ack_wait=ack_wait,
-                max_deliver=TASK_MAX_ATTEMPTS + 1,
+                max_deliver=TASK_MAX_DELIVERIES + 1,
                 max_ack_pending=MAX_ACK_PENDING,
                 filter_subject=task_subject(project, role),
                 metadata={"cpeer_project": project, "cpeer_role": role},
