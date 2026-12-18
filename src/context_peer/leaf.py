@@ -321,9 +321,17 @@ def refuse_behind_leaf(cfg: Any, what: str) -> None:
         )
 
 
+def _split(url: str, message: str) -> Any:
+    try:
+        return urlsplit(url)
+    except ValueError:  # an unbalanced IPv6 bracket, for example; the URL is not echoed
+        raise ConfigError(message) from None
+
+
 def check_local_url(url: str) -> str:
     """A leaf is reached on this machine only: nats:// on a loopback address, no TLS hop."""
-    parts = urlsplit(url)
+    message = f"a leaf node URL is nats:// on a loopback address with no credentials, e.g. {LOCAL_URL}"
+    parts = _split(url, message)
     if (
         parts.scheme != "nats"
         or parts.hostname not in ("127.0.0.1", "localhost", "::1")
@@ -331,10 +339,7 @@ def check_local_url(url: str) -> str:
         or not _valid_port(parts)
         or parts.path not in ("", "/")
     ):
-        # The URL is not echoed: it may carry a password.
-        raise ConfigError(
-            f"a leaf node URL is nats:// on a loopback address with no credentials, e.g. {LOCAL_URL}"
-        )
+        raise ConfigError(message)  # the URL is not echoed: it may carry a password
     return url
 
 
@@ -643,15 +648,15 @@ class CreatedLeaf:
 
 
 def _check_hub_url(url: str) -> str:
-    parts = urlsplit(url)
+    message = f"--hub-url must look like tls://HUB:{LEAF_LISTEN_PORT}, with no credentials"
+    parts = _split(url, message)
     if (
         parts.scheme != "tls"
         or not parts.hostname
         or not _valid_port(parts, required=True)
         or "@" in parts.netloc
     ):
-        # The URL is not echoed: it may carry a password.
-        raise ConfigError(f"--hub-url must look like tls://HUB:{LEAF_LISTEN_PORT}, with no credentials")
+        raise ConfigError(message)  # the URL is not echoed: it may carry a password
     return url
 
 
@@ -1250,16 +1255,16 @@ async def status(
     domain = None
     with contextlib.suppress(Exception):
         domain = (await request("$JS.API.INFO")).get("domain")
-    feeds_unreadable: set[tuple[str, str]] = set()
+    feeds_unanswered: set[tuple[str, str]] = set()  # no answer in some reading (asked again in the next)
 
     async def feed(stream: str, consumer: str) -> dict[str, Any] | None:
-        """A feeding consumer's state; None if it does not exist or this identity may not read it."""
-        if (stream, consumer) in feeds_unreadable:
-            return None
+        """A feeding consumer's state; None if it does not exist or did not answer (denied to this
+        identity, or a transient failure: asked again in the next reading)."""
         try:
-            data = await request(f"$JS.API.CONSUMER.INFO.{stream}.{consumer}")
-        except Exception:  # noqa: BLE001 - not readable with this identity
-            feeds_unreadable.add((stream, consumer))
+            msg = await nc.request(f"$JS.API.CONSUMER.INFO.{stream}.{consumer}", b"", timeout=2)
+            data = json.loads(msg.data)
+        except Exception:  # noqa: BLE001 - judged after all readings
+            feeds_unanswered.add((stream, consumer))
             return None
         return None if "error" in data else data
 
@@ -1331,8 +1336,14 @@ async def status(
         last = readings[-1][r.stream]
         links, ok = health(r.stream)
         last_seq = (last.get("state") or {}).get("last_seq")
-        for stream, consumer in sorted(feed_readings[-1]):
+        seen = {key for f in feed_readings for key in f}
+        for stream, consumer in sorted(seen | (feeds_unanswered if seen else set())):
             if stream != r.stream:
+                continue
+            if (stream, consumer) not in feed_readings[-1]:
+                # Answered before (or other feeds answered this identity), but not in the last reading.
+                links.append((f"feed {consumer}", "UNVERIFIED: no answer in the last reading"))
+                ok = False
                 continue
             infos = [f[(stream, consumer)] for f in feed_readings if (stream, consumer) in f]
             delivered = (infos[-1].get("delivered") or {}).get("stream_seq", 0)
@@ -1352,7 +1363,7 @@ async def status(
             state, feed_ok = _feed_state(consumer, infos, last_seq)
             links.append((f"feed {consumer}", state))
             ok = ok and feed_ok
-        if feeds_unreadable and r is REPLICAS[0]:
+        if feeds_unanswered and not seen and r is REPLICAS[0]:
             links.append(
                 ("feeds", "not readable with this identity (run status as the operator or a homed agent)")
             )

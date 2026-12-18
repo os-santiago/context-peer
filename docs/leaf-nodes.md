@@ -155,9 +155,15 @@ answer from a stale copy. So behind a leaf (`hub_domain` set):
 
 ### Handoffs: the same "latest" everywhere
 
-`handoff latest` picks the handoff with the newest *signed* timestamp; ties go to the greater key.
-Each node stores items in a different order, so the stream order would give different answers on
-different nodes.
+With leaf nodes, `handoff latest` picks the handoff with the newest *signed* timestamp (at full
+precision); ties go to the greater key. Each node stores items in a different order, so the stream
+order would give different answers on different nodes. A client uses this rule when it is behind
+a leaf, or when the hub's log sources leaf ingress streams (or when it cannot tell).
+
+The cost: an author whose clock runs a little ahead can keep an older handoff of theirs on top
+until real time passes it. A handoff dated beyond the clock-skew allowance is left out of the
+ranking (it stays readable with `handoff get`), as for the context. On a hub without
+leaves, `handoff latest` keeps the last handoff stored, as before.
 
 ## Permissions across the leaf connection
 
@@ -382,9 +388,16 @@ up by itself.
   list, then recreate the hub, run `attach`, install the new bundle on the leaf host (keep the data
   volume), recreate the leaf (`--force-recreate`) and run `provision`. Until then the leaf still
   accepts the old password. If the revoked identity was the leaf's only one, `create` cannot run
-  with an empty list: stop the leaf at once (that is what stops it accepting the old password),
-  keep its data volume until you have checked which of its items reached the hub (see
-  [Rolling back](#rolling-back)), and then remove the leaf as in [Removing a leaf](#removing-a-leaf).
+  with an empty list. Then:
+  1. Stop the leaf at once; that is what stops it accepting the old password. Do not start it
+     again with the same `leaf.conf`: that would accept the revoked password again.
+  2. Check from the hub only, as `human`, that the identity's items you need are there:
+     `cpeer handoff get KEY` for each handoff key (from its handoff-ready messages), `cpeer decision
+     list`, and its messages with `cpeer thread`. If you need to see what the leaf holds, copy the
+     data volume and inspect the copy with a plain NATS container that has no published port and
+     no network (`--network none`), never with the leaf's configuration.
+  3. If that check cannot be completed, keep the leaf stopped and keep its data volume.
+     Otherwise remove the leaf as in [Removing a leaf](#removing-a-leaf), then its volume.
 - **New replicated stream:** add a `Replica` to `REPLICAS`. Then run `create` for every leaf,
   `attach` on the hub, and `provision` on every leaf. These are the modes:
   - `source`: for streams that every node writes, where every item's subject names its writer, and
@@ -514,7 +527,8 @@ client then drops some of them:
   before step 6, or after it on the leaf.
 
 The homed agents' old inbox consumers on the hub are no longer used. They do no harm, but you can
-remove them (`nats consumer rm CPEER_MSG inbox-<agent>`).
+remove them (`nats consumer rm CPEER_MSG inbox-<agent>`); a rollback then starts those inboxes
+over (see [Rolling back](#rolling-back)).
 
 ### Rolling back
 
@@ -526,16 +540,25 @@ remove them (`nats consumer rm CPEER_MSG inbox-<agent>`).
      `ok`, with nothing waiting;
    - `cpeer admin leaf status` on the hub, as `human`: the leaf's ingress links `ok`, and its feed
      `ok`;
-   - on the hub, confirm that the last items you need are there: for each homed identity, its
-     latest messages (`cpeer thread`), `cpeer handoff latest` and `cpeer decision list`.
+   - on the hub, confirm that each item you need is there, by its exact key: before stopping the
+     leaf, list the keys on the leaf (each homed identity's handoff keys from its handoff-ready
+     messages, and `cpeer decision list`), then run `cpeer handoff get KEY` for each handoff on the
+     hub and compare `cpeer decision list` there. `handoff latest` is not enough: it returns one
+     handoff per project, so another agent's newer handoff can hide a missing one. Check the latest
+     messages with `cpeer thread`.
 
    If any check fails, stop here and keep the leaf and its data volume.
-3. Run `cpeer init --server tls://192.168.4.24:4222` (with their TLS settings) for each homed
-   identity. Their old inbox consumers on the hub resume from where they were before the
-   migration. Messages read on the leaf meanwhile come again, and the local replay protection drops
-   them, as long as the agents keep the same state directory.
-4. Stop the leaf. Remove its data volume only after step 2 passed.
-5. On the hub, remove the leaf as in [Removing a leaf](#removing-a-leaf). You can keep running the
+3. On the hub, check that each homed identity still has its old inbox consumer
+   (`nats consumer info CPEER_MSG inbox-<agent>`, or the connection check of `cpeer init`). If you
+   removed it after the migration, run `cpeer admin provision <agent>` as `human`. A new inbox does
+   not restore the deleted position: it starts at new messages, so read the history that the hub
+   still keeps with `cpeer thread`.
+4. Run `cpeer init --server tls://192.168.4.24:4222` (with their TLS settings) for each homed
+   identity. An old inbox consumer resumes from where it was before the migration. Messages read on
+   the leaf meanwhile come again, and the local replay protection drops them, as long as the
+   agents keep the same state directory.
+5. Stop the leaf. Remove its data volume only after step 2 passed.
+6. On the hub, remove the leaf as in [Removing a leaf](#removing-a-leaf). You can keep running the
    hub with `nats-hub-leaf.conf`. To go back to `nats-tls.conf`, recreate the hub with it. The log
    and mailbox settings that `attach` changed stay; they work with clients of this version.
 

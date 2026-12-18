@@ -1318,15 +1318,36 @@ class Peer:
             raise NotFoundError("the handoff under that key failed verification")
         return found[1]["content"]
 
+    async def _log_replicated(self) -> bool:
+        """Whether the log is replicated across leaf nodes: this client is behind a leaf, or the
+        hub's log sources leaf ingress streams. Unknown (not readable) counts as replicated."""
+        if self.cfg.hub_domain:
+            return True
+        try:
+            info = await self.js.stream_info(f"KV_{LOG_BUCKET}")
+        except Exception:  # noqa: BLE001 - signed time gives the same answer on every node
+            return True
+        return bool(info.config.sources)
+
     async def handoff_latest(self, project: str) -> tuple[str, str]:
-        """The verified handoff with the newest signed timestamp; ties go to the greater key. The
-        choice depends only on signed data, so every node (hub or leaf) picks the same one."""
+        """The latest verified handoff.
+
+        On a hub without leaf nodes: the last one stored, as the hub received them, so an author
+        whose clock runs ahead cannot pin an old handoff as the latest. With leaf nodes every node
+        stores items in its own order, so the choice uses only signed data: the newest signed
+        timestamp (full precision), ties to the greater key, the same on every node."""
         entries = await self._log_entries(project, "handoff")
         if not entries:
             raise NotFoundError(f"no verified handoff for project {project!r}")
+        if not await self._log_replicated():
+            _, key, doc = max(entries, key=lambda e: e[0])
+            return key, doc["content"]
         ranked = []
         for entry in entries:  # a signed but impossible timestamp drops that entry, never the read
             when = self._guard(_parse_ts, entry[2]["ts"])
+            if when is not None and not self._fresh(entry[2]["ts"], math.inf):
+                self._reject("future timestamp")  # dated ahead of now: it would stay on top
+                continue
             if when is not None:
                 # Full precision: a timestamp may carry nanoseconds, datetime keeps microseconds.
                 frac = entry[2]["ts"].rstrip("Z").partition(".")[2]

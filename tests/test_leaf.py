@@ -377,7 +377,11 @@ async def test_status_reports_ingress_an_observer_cannot_read_without_failing():
 def hub(tmp_path):
     """A throwaway hub directory: a copy of deploy/ with gen-auth.sh and gen-tls.sh run."""
     hub = tmp_path / "deploy"
-    shutil.copytree(DEPLOY, hub, ignore=shutil.ignore_patterns("*.pem", "auth.conf", "secrets", "leaves"))
+    # Never copy a local deployment's material (grants, identities, leaf records).
+    ignore = shutil.ignore_patterns(
+        "*.pem", "auth.conf", "secrets", "leaves", "human", "observers", "roles.conf"
+    )
+    shutil.copytree(DEPLOY, hub, ignore=ignore)
     env = {k: v for k, v in os.environ.items() if k != "CPEER_HUMAN_DIR"}
     for args in (
         ["./gen-auth.sh", "claude", "codex", "aider", "--observer", "tiamos"],
@@ -986,3 +990,79 @@ async def test_status_waits_longer_than_a_heartbeat_between_readings(monkeypatch
     monkeypatch.setattr(leaf.asyncio, "sleep", sleep)
     await leaf.status(NC())
     assert slept and min(slept) > leaf.HEARTBEAT_SECONDS
+
+
+def test_url_checks_turn_parse_errors_into_config_errors():
+    with pytest.raises(ConfigError):
+        leaf.check_local_url("nats://[::1:4222")
+    with pytest.raises(ConfigError):
+        leaf._check_hub_url("tls://[2001:db8::1:7422")
+
+
+async def test_handoff_latest_follows_the_topology(monkeypatch):
+    """Without leaves: the last stored wins (a clock running ahead cannot pin an old handoff). With
+    leaves: the newest signed time, the same on every node."""
+    p = Peer(Config(agent="codex"))
+    ahead = ("p.handoff.a.codex", {"ts": "2026-12-18T00:00:02Z", "content": "older, clock ahead"})
+    later = ("p.handoff.b.claude", {"ts": "2026-12-18T00:00:01Z", "content": "stored later"})
+
+    async def entries(project, kind):
+        return [(1, ahead[0], ahead[1]), (2, later[0], later[1])]
+
+    sources: list = []
+
+    class JS:
+        async def stream_info(self, name):
+            assert name == "KV_CPEER_LOG"
+            return type("I", (), {"config": api.StreamConfig(name=name, sources=sources or None)})()
+
+    monkeypatch.setattr(p, "_log_entries", entries)
+    p.js = JS()
+    assert (await p.handoff_latest("p"))[1] == "stored later"
+    sources.append(api.StreamSource(name="IN_leaf-a_KV_CPEER_LOG"))
+    assert (await p.handoff_latest("p"))[1] == "older, clock ahead"
+    future = ("p.handoff.c.codex", {"ts": "2099-01-01T00:00:00Z", "content": "far future"})
+
+    async def with_future(project, kind):
+        return [*(await entries(project, kind)), (3, future[0], future[1])]
+
+    monkeypatch.setattr(p, "_log_entries", with_future)
+    assert (await p.handoff_latest("p"))[1] == "older, clock ahead"  # beyond the skew: not ranked
+
+
+async def test_status_reports_a_feed_that_stopped_answering():
+    """A transient failure is asked again; a feed that answered before but not in the last reading
+    is a problem, not a silent omission."""
+
+    def reply(body):
+        return type("M", (), {"data": json.dumps(body).encode()})()
+
+    class FakeNC:
+        consumer_calls = 0
+
+        async def request(self, subject, payload, timeout):
+            if subject == "$JS.API.INFO":
+                return reply({"domain": "leaf-a"})
+            if ".CONSUMER.INFO." in subject:
+                if subject.endswith("CPEER_MSG.repl-leaf-a-up"):
+                    self.consumer_calls += 1
+                    if self.consumer_calls == 2:
+                        raise TimeoutError
+                return reply(
+                    {
+                        "num_pending": 0,
+                        "num_ack_pending": 0,
+                        "ack_floor": {"stream_seq": 5},
+                        "delivered": {"stream_seq": 5},
+                    }
+                )
+            src = {"name": "x", "lag": 0, "active": 1, "external": {"api": "$JS.hub.API"}}
+            return reply({"state": {"messages": 1, "last_seq": 9}, "sources": [src]})
+
+    nc = FakeNC()
+    _, report = await leaf.status(nc, samples=2, interval=0)
+    msg = report[0]
+    assert not msg.ok and ("feed repl-leaf-a-up", "UNVERIFIED: no answer in the last reading") in msg.links
+    nc.consumer_calls = 1  # fails in the first reading only: asked again, and ok
+    _, report = await leaf.status(nc, samples=2, interval=0)
+    assert report[0].ok, report[0].links
