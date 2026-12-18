@@ -1,0 +1,63 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from nats.js import errors
+
+from context_peer import cli, envelope, signing
+from context_peer.client import PRESENCE_TTL_SECONDS, Peer
+from context_peer.config import Config
+
+
+async def test_presence_coalesces_verified_writes(monkeypatch):
+    peer = Peer(Config(agent="alice", project="p"))
+    peer.signer, _ = signing.Signer.generate("alice")
+    peer.trust = Mock()
+    peer.trust.verify.return_value = True
+    kv = AsyncMock()
+    peer.js = AsyncMock()
+    peer.js.key_value.return_value = kv
+    kv.get.side_effect = errors.KeyNotFoundError()
+    first = await peer.presence_set("idle")
+    kv.get.side_effect = None
+    kv.get.return_value = SimpleNamespace(value=kv.put.await_args.args[1])
+    assert await peer.presence_set("idle") == first
+    assert kv.put.await_count == 1
+    await peer.presence_set("working")
+    await peer.presence_set("idle", "new")
+    await peer.presence_set("idle", project="other")
+    assert kv.put.await_count == 4
+    peer.trust.verify.return_value = False
+    await peer.presence_set("idle")
+    assert kv.put.await_count == 5
+    peer.trust.verify.return_value = True
+    old = datetime.now(UTC) - timedelta(seconds=PRESENCE_TTL_SECONDS / 3)
+    monkeypatch.setattr(envelope, "utc_now", lambda: old.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    kv.get.return_value.value = peer._sign_doc(
+        "CPEER_PRESENCE", "alice", {"status": "idle", "note": "", "project": "p"}
+    )
+    await peer.presence_set("idle")
+    assert kv.put.await_count == 6
+    kv.get.return_value.value = b"{"
+    await peer.presence_set("idle")
+    assert kv.put.await_count == 7
+
+
+def test_wait_uses_one_listener(monkeypatch):
+    calls = []
+
+    async def session(cfg, fn):
+        calls.append("connect")
+        return await fn(SimpleNamespace(listen=listen, mark_notified=Mock()))
+
+    async def listen():
+        calls.append("pull")
+        await asyncio.sleep(0)
+        yield [{"id": "one"}]
+        raise AssertionError("second batch requested")
+
+    monkeypatch.setattr(cli, "_with_peer", session)
+    monkeypatch.setattr(cli, "load", lambda path: Config(agent="alice"))
+    assert cli.main(["wait", "--json", "--timeout", "1"]) == 0
+    assert calls == ["connect", "pull"]

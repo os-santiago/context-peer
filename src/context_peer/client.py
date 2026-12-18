@@ -296,6 +296,7 @@ class Peer:
         self.more_pending = False
         self._format: str | None = None
         self._inbox_filters: list[str] | None = None
+        self._presence_lock = asyncio.Lock()
         self._observations = {key: _Observation() for key in ("presence", "messages")}
         self._observe_locks = {key: asyncio.Lock() for key in self._observations}
         self.pulls_ok = 0  # successful pulls on this connection (reconnect backoff resets only then)
@@ -1399,13 +1400,26 @@ class Peer:
         if proj:
             envelope.check_token(proj, "project")
         content = {"status": status, "note": note, "project": proj}
-        data = self._sign_doc(PRESENCE_BUCKET, me, content)
-        kv = await self._kv(PRESENCE_BUCKET)
-        try:
-            await kv.put(me, data)
-        except nats.errors.TimeoutError:
-            raise CpeerError("presence write was not acknowledged (denied by the hub?)") from None
-        return {"agent": me, **content, "ts": json.loads(data)["ts"]}
+        self._require_signer()
+        async with self._presence_lock:
+            kv = await self._kv(PRESENCE_BUCKET)
+            # Consult the current signed value across CLI invocations and hub restarts.
+            try:
+                current = await kv.get(me)
+            except js_errors.KeyNotFoundError:
+                pass
+            else:
+                doc = self._open_doc(PRESENCE_BUCKET, me, current.value, me)
+                if doc and doc["content"] == content:
+                    when = self._guard(_parse_ts, doc["ts"])
+                    if when and 0 <= (datetime.now(UTC) - when).total_seconds() < PRESENCE_TTL_SECONDS / 3:
+                        return {"agent": me, **content, "ts": doc["ts"]}
+            data = self._sign_doc(PRESENCE_BUCKET, me, content)
+            try:
+                await kv.put(me, data)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence write was not acknowledged (denied by the hub?)") from None
+            return {"agent": me, **content, "ts": json.loads(data)["ts"]}
 
     @staticmethod
     def _valid_presence(content: Any) -> bool:

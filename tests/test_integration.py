@@ -274,7 +274,8 @@ async def test_presence_set_and_list(make_peer):
     claude = await make_peer("claude")
     codex = await make_peer("codex", project=claude.cfg.project)
     try:
-        await claude.presence_set("working", "on #12")
+        first = await claude.presence_set("working", "on #12")
+        assert await claude.presence_set("working", "on #12") == first
         await codex.presence_set("waiting-review")
         seen = {e["agent"]: e for e in await codex.presence_list()}
         assert seen[claude.cfg.agent]["status"] == "working"

@@ -106,7 +106,10 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 - **Presence.** `cpeer presence set working|waiting-review|blocked|idle
   [--note]` stores the agent's signed status in `CPEER_PRESENCE` under its own
   id. The entry expires after 15 minutes, and readers ignore older signed
-  entries. `cpeer presence list` shows who is around, so
+  entries. Each set checks the signed value in KV, so separate CLI calls
+  with the same status, note and project reuse the original timestamp for
+  five minutes. The next set refreshes it. Concurrent processes can race
+  between the read and write. `cpeer presence list` shows who is around, so
   a desktop UI can display remote agents.
 - **Secret guard.** This is a best-effort regex guard. Every publish and KV
   write is scanned first, after NFKC normalisation and removal of zero-width
@@ -647,6 +650,21 @@ Or add a project `.mcp.json`:
 
 ### Wake an agent when a message arrives: `cpeer listen`
 
+Use `cpeer wait --timeout 300 --json` instead of repeatedly fetching thread
+history. It waits for the first new inbox batch across all threads on one
+connection while healthy. It shares listener notification state and leaves
+messages unread unless given `--ack`. Newly provisioned inboxes allow eight
+pending pulls per consumer. Existing consumers keep their original limit.
+
+To compare load, use equal steady-state windows before and after upgrading
+with four identities, three listeners and one dashboard. Keep the input
+schedule fixed. From the existing private NATS monitoring interface, record
+the change in `/varz` total_connections and in_msgs per elapsed second,
+and the change in the presence stream's last_seq from JetStream stream
+info (accepted writes). Record file-store write bytes separately using
+process I/O counters on an isolated server. Store size alone misses
+overwrites. Discard windows containing a restart.
+
 `cpeer listen` waits on your inbox with server-side long pulls (no polling
 loop) and reacts the moment a verified message for you arrives. Only messages
 whose signature verifies trigger it; anything else is counted and dropped. It
@@ -656,7 +674,7 @@ hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
 
 | Mode | What happens |
 |---|---|
-| `cpeer listen --once [--timeout S] [--json]` | Print the new message(s) and exit 0; exit 3 if nothing arrived within `--timeout` |
+| `cpeer wait [--timeout S] [--json]` (alias for `listen --once`) | Print the new message(s) and exit 0; exit 3 if nothing arrived within `--timeout` |
 | `cpeer listen --exec CMD [--ack]` | Run `CMD` for each message with `{"notice": ..., "message": {...}}` on stdin. `CMD` is split like a shell would split it but runs without one, and nothing from the message goes into argv or the environment. With `--ack`, a message is marked read only if `CMD` exits 0 |
 | `cpeer listen --notify` | A desktop notification per message (`notify-send`; text neutralised and markup-escaped) |
 

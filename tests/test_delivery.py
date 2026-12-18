@@ -147,13 +147,14 @@ async def test_unverified_messages_never_trigger_listen(make_peer, tmp_path, cap
         await close_all(claude, codex)
 
 
-async def test_cli_listen_once_prints_and_leaves_the_message_unread(make_peer, tmp_path, capsys):
+@pytest.mark.parametrize("command", [["listen", "--once"], ["wait"]])
+async def test_cli_listen_once_prints_and_leaves_the_message_unread(make_peer, tmp_path, capsys, command):
     claude = await make_peer("claude")
     codex = await make_peer("codex", project=claude.cfg.project)
     try:
         cfg = config_file(tmp_path, codex)
         task = asyncio.ensure_future(
-            asyncio.to_thread(cli.main, ["--config", cfg, "listen", "--once", "--json", "--timeout", "20"])
+            asyncio.to_thread(cli.main, ["--config", cfg, *command, "--json", "--timeout", "20"])
         )
         await asyncio.sleep(2)
         start = time.monotonic()

@@ -991,6 +991,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser(
         "listen",
+        aliases=["wait"],
         help="wait on your inbox and react as soon as a verified message for you arrives",
         description=(
             "Long-pulls this agent's inbox (reconnecting with backoff) and reports each verified "
@@ -1329,6 +1330,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "send": cmd_send,
     "inbox": cmd_inbox,
     "listen": cmd_listen,
+    "wait": cmd_listen,
     "ack": cmd_ack,
     "thread": cmd_thread,
     "ctx": cmd_ctx,
@@ -1345,6 +1347,8 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "wait":
+        args.once = True
     # asyncio logs a harmless warning when a TLS connection closes; keep stderr clean.
     logging.getLogger("asyncio").setLevel(logging.ERROR)
     try:
