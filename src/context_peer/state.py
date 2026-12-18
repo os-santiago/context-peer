@@ -22,12 +22,14 @@ import functools
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, TypeVar
 
 from .errors import StateError
 
+INBOX_MAX_DELIVER = 5
 HUMAN = "human"
 T = TypeVar("T")
 
@@ -44,6 +46,8 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (status) WHERE status = 'unread';
 CREATE TABLE IF NOT EXISTS ctx_hwm (key TEXT PRIMARY KEY, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS exec_claims (id TEXT PRIMARY KEY, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS exec_done (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS tasks_done (id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ts REAL NOT NULL);
 """
@@ -95,6 +99,12 @@ class LocalState:
         self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        # Serialize upgrades by listeners starting together. Preserve existing leases.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if "owner" not in {r[1] for r in self.db.execute("PRAGMA table_info(exec_claims)")}:
+                self.db.execute("ALTER TABLE exec_claims ADD COLUMN owner TEXT")
+                self.db.execute("ALTER TABLE exec_claims ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
         self.db.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('floor', ?)", (time.time(),))
         self._last_prune = 0.0
 
@@ -227,13 +237,72 @@ class LocalState:
             (msg_id,),
         )
         self.db.execute("DELETE FROM notified WHERE id = ?", (msg_id,))
+        self.db.execute("DELETE FROM exec_claims WHERE id = ?", (msg_id,))
+        self.db.execute("DELETE FROM exec_done WHERE id = ?", (msg_id,))
         return cur.rowcount == 1
 
     @_db_errors
-    def notified(self) -> set[str]:
-        """Ids of unread messages that 'cpeer listen' already reported (it reports each once; the
-        message stays unread until acked)."""
-        return {row[0] for row in self.db.execute("SELECT id FROM notified")}
+    def claim_exec(self, msg_id: str, timeout: float) -> str | None:
+        owner = uuid.uuid4().hex
+        now = time.time()
+        cur = self.db.execute(
+            "INSERT INTO exec_claims(id, expires, owner) "
+            "SELECT id, ?, ? FROM messages WHERE id = ? AND status = 'unread' "
+            "AND NOT EXISTS (SELECT 1 FROM exec_done WHERE id = messages.id) "
+            "ON CONFLICT(id) DO UPDATE SET expires = excluded.expires, owner = excluded.owner, "
+            "attempts = attempts + 1 WHERE expires <= ? AND attempts < ?",
+            (now + timeout + 30, owner, msg_id, now, INBOX_MAX_DELIVER),
+        )
+        return owner if cur.rowcount else None
+
+    @_db_errors
+    def renew_exec(self, msg_id: str, owner: str, timeout: float) -> bool:
+        now = time.time()
+        return (
+            self.db.execute(
+                "UPDATE exec_claims SET expires = ? WHERE id = ? AND owner = ? AND expires > ? "
+                "AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND status = 'unread')",
+                (now + timeout + 30, msg_id, owner, now, msg_id),
+            ).rowcount
+            == 1
+        )
+
+    @contextlib.contextmanager
+    def exec_launch(self, msg_id: str, owner: str, timeout: float) -> Iterator[bool]:
+        """Exclude takeover from the final lease check through spawn only."""
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield self.renew_exec(msg_id, owner, timeout)
+        except sqlite3.Error as exc:
+            raise StateError(f"cannot reserve handler launch for {msg_id}: {type(exc).__name__}") from exc
+
+    @_db_errors
+    def complete_exec(self, msg_id: str, owner: str, ack: bool) -> bool:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute(
+                "DELETE FROM exec_claims WHERE id = ? AND owner = ? AND expires > ?",
+                (msg_id, owner, time.time()),
+            ).rowcount:
+                return False
+            if ack:
+                return self.mark_read(msg_id)
+            self.db.execute("INSERT INTO exec_done VALUES (?)", (msg_id,))
+            return True
+
+    @_db_errors
+    def notified(self, *, executing: bool = False) -> set[str]:
+        if not executing:
+            return {row[0] for row in self.db.execute("SELECT id FROM notified")}
+        return {
+            row[0]
+            for row in self.db.execute(
+                "SELECT id FROM exec_done UNION SELECT id FROM exec_claims "
+                "WHERE expires > ? OR attempts >= ?",
+                (time.time(), INBOX_MAX_DELIVER),
+            )
+        }
 
     @_db_errors
     def mark_notified(self, ids: list[str]) -> None:
