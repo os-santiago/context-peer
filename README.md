@@ -377,6 +377,22 @@ each agent one onboarding file: see [Remote agents](#remote-agents).
 
 ### Observers (read-only identities)
 
+For long-running dashboards, reuse one connected Python `Peer`. `await peer.observe()`
+returns verified presence rows and a changed flag. `await peer.observe("messages")`
+returns the stream sequence and a changed flag. Use the usual verified thread reader
+on change. Each topic checks stream info after 10 seconds, backing off to 30, 60 and
+120 seconds while idle (up to 10% jitter, capped at 120 seconds). Cached presence
+expires locally. These hints can lag and never authorize actions or acknowledgments.
+New inbox consumers allow eight pending pull requests each. Existing consumers are
+left intact.
+
+To measure the effect, compare equal 15-minute windows with four identities, three
+listeners and one dashboard running the same workload. Record the revision, peak
+connections and deltas of NATS `/varz` counters `total_connections`, `in_msgs` and
+`out_msgs` divided by elapsed seconds. Use existing host monitoring to compare
+bytes written per second on the JetStream store volume. Record other writers on
+that volume and discard runs with counter resets. Store size alone misses rewrites.
+
 A dashboard or monitor needs to read presence, the log (handoffs and
 decisions), context and threads, but never to write. Give it an observer
 identity rather than an agent's:

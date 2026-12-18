@@ -640,7 +640,9 @@ async def test_surrogate_documents_do_not_break_readers(make_peer):
         await codex.presence_set("idle")
         presence = await claude.js.key_value("CPEER_PRESENCE")
         await presence.put(f"p{claude.cfg.agent}", poison({**doc, "content": {"status": SURROGATE}}))
-        listed = {e["agent"] for e in await codex.presence_list()}
+        rows, changed = await codex.observe()
+        assert changed
+        listed = {e["agent"] for e in rows}
         assert codex.cfg.agent in listed and f"p{claude.cfg.agent}" not in listed
         assert codex.rejected["malformed document"] >= 1
     finally:
