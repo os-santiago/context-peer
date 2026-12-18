@@ -1,3 +1,4 @@
+import sqlite3
 import time
 
 import pytest
@@ -215,3 +216,23 @@ def test_a_failed_write_reports_the_original_error(tmp_path, operation, auto_rol
     assert not real.in_transaction
     st.db = real
     assert st.seen("old") and not st.seen("new")
+
+
+def test_upgrade_preserves_legacy_exec_lease(tmp_path):
+    db = sqlite3.connect(tmp_path / "codex.sqlite3")
+    with db:
+        db.execute("CREATE TABLE exec_claims (id TEXT PRIMARY KEY, expires REAL NOT NULL)")
+        db.execute("INSERT INTO exec_claims VALUES ('a', ?)", (time.time() + 60,))
+    db.close()
+    st = state.LocalState("codex", tmp_path)
+    st.add_unread("a", "claude", time.time(), "s", MSG)
+    assert not st.claim_exec("a", 1)
+    st.db.execute("UPDATE exec_claims SET expires=0")
+    owner = st.claim_exec("a", 1)
+    assert owner
+    st.close()
+    again = state.LocalState("codex", tmp_path)
+    assert again.complete_exec("a", owner, False)
+    assert "a" in again.notified(executing=True)
+    assert "a" not in again.notified()
+    again.close()

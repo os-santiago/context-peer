@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import shlex
@@ -13,11 +14,12 @@ import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from . import __version__, bundle, handoff, leaf, tlsinfo
-from .claims import CLAIM_TTL_DEFAULT
+from .claims import CLAIM_TTL_DEFAULT, new_instance
 from .client import (
     HUMAN,
     MAX_WAIT_SECONDS,
@@ -29,7 +31,8 @@ from .client import (
 )
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES, VERDICTS, check_agent
-from .errors import ConfigError, CpeerError
+from .errors import ConfigError, CpeerError, StateError
+from .state import LocalState
 from .tasks import ROLES
 from .textsafe import neutralize, neutralize_obj
 
@@ -338,6 +341,7 @@ def cmd_inbox(args: argparse.Namespace, cfg: Config) -> int:
 
 LISTEN_BACKOFF_MAX = 60.0
 EXEC_TIMEOUT_SECONDS = 300
+EXEC_SPAWN_TIMEOUT = 5
 
 
 class _ListenTimeout(Exception):
@@ -360,11 +364,27 @@ def _notify(notify_send: str, env: dict[str, Any]) -> None:
         print(f"warning: notify-send failed: {type(exc).__name__}", file=sys.stderr)
 
 
-async def _exec(argv: list[str], env: dict[str, Any], timeout: float) -> int:
+async def _exec(
+    argv: list[str], env: dict[str, Any], timeout: float, state: LocalState, owner: str
+) -> int | None:
     """Run the handler with the verified message as JSON on stdin. Message content never reaches
     argv, the environment or a shell."""
     payload = json.dumps({"notice": UNTRUSTED_NOTICE, "message": env}, ensure_ascii=False).encode() + b"\n"
-    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+    proc = None
+    try:
+        with state.exec_launch(env["id"], owner, timeout) as current:
+            if not current:
+                return None
+            async with asyncio.timeout(EXEC_SPAWN_TIMEOUT):
+                proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+    except (OSError, TimeoutError, StateError) as exc:
+        # Committing the launch transaction can fail after the child starts.
+        if proc is not None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        print(f"warning: --exec spawn failed for {env['id']}: {type(exc).__name__}", file=sys.stderr)
+        return -1
     try:
         await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
     except TimeoutError:
@@ -380,6 +400,9 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
     argv = shlex.split(args.exec) if args.exec else None
     if argv is not None and (not argv or shutil.which(argv[0]) is None):
         raise CpeerError(f"--exec: command not found: {argv[0] if argv else '(empty)'}")
+    if argv and (not math.isfinite(args.exec_timeout) or args.exec_timeout <= 0):
+        raise CpeerError("--exec-timeout must be finite and positive")
+    instance = new_instance() if argv else None
     notify_send = shutil.which("notify-send") if args.notify else None
     if args.notify and notify_send is None:
         print("warning: notify-send not found; --notify is ignored", file=sys.stderr)
@@ -396,23 +419,35 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                 _print_messages(batch, False, "")
                 sys.stdout.flush()
         for env in batch:
+            if argv:
+                assert peer.state is not None
+                owner = peer.state.claim_exec(env["id"], args.exec_timeout)
+                if not owner:
+                    continue
+                print(f"listener {instance} executing {env['id']}", file=sys.stderr, flush=True)
             if notify_send:
                 await asyncio.to_thread(_notify, notify_send, env)
-            ok = True
             if argv:
-                code = await _exec(argv, env, args.exec_timeout)
-                ok = code == 0
-                if not ok:
+                if not peer.state.renew_exec(env["id"], owner, args.exec_timeout):
+                    continue
+                code = await _exec(argv, env, args.exec_timeout, peer.state, owner)
+                if code is None:
+                    continue
+                if code == 0:
+                    if not peer.state.complete_exec(env["id"], owner, args.ack):
+                        print(f"warning: lost lease for {env['id']}; completion ignored", file=sys.stderr)
+                else:
                     print(
                         f"warning: --exec handler exited {code} for {env['id']}; not acked", file=sys.stderr
                     )
-            if args.ack and ok:
+            elif args.ack:
                 await peer.ack(env["id"])
-        peer.mark_notified(batch)
+            else:
+                peer.mark_notified([env])
 
     async def session(peer: Peer) -> int:
         print(f"listening as {cfg.agent} on {cfg.server}", file=sys.stderr, flush=True)
-        stream = peer.listen()
+        stream = peer.listen(executing=bool(argv))
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
@@ -484,7 +519,6 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
     import signal
 
     from . import tasks, work, worker
-    from .claims import new_instance
 
     project = tasks.check_project(cfg.resolve_project(args.project))
     tasks.check_role(args.role)

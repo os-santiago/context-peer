@@ -683,6 +683,32 @@ hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
 | `cpeer listen --exec CMD [--ack]` | Run `CMD` for each message with `{"notice": ..., "message": {...}}` on stdin. `CMD` is split like a shell would split it but runs without one, and nothing from the message goes into argv or the environment. With `--ack`, a message is marked read only if `CMD` exits 0 |
 | `cpeer listen --notify` | A desktop notification per message (`notify-send`; text neutralised and markup-escaped) |
 
+Concurrent `--exec` listeners sharing the same local identity database reserve
+each message in one atomic SQLite write before running the command. The winner
+logs its instance and message ID to stderr. Other listeners skip that message
+without acknowledging it. After logging and desktop notification the winner
+renews its lease only if it still owns that attempt. After preparing stdin,
+it checks ownership again and starts the command in the same SQLite write
+transaction. The listener releases the lock before waiting for the command.
+If the launch transaction fails, the listener kills and waits for any child
+it started, leaves the message unread and continues with the next message.
+Only the current owner can record success and clear the lease, optionally
+marking the message read. A lost lease at completion produces a warning.
+A plain listener's report never counts as execution. When upgrading, stop old
+listeners first. Previously reported unread messages can run again because
+older report records do not distinguish successful handlers from plain reports.
+
+If the handler times out, exits nonzero or crashes before recording completion,
+another listener can retry on its next normal inbox check after the lease
+expires (`--exec-timeout` plus 30 seconds). With or without
+`--ack`, each local message gets at most five claims (the inbox delivery
+limit), including abandoned attempts. After exhaustion it stays unread for
+manual handling via `cpeer inbox`. No extra hub polling is required.
+Separate state directories do not coordinate. A lease cannot stop or undo
+an external side effect that has already started. If a listener crashes or
+loses its lease before recording success, another listener may repeat that
+effect. Handlers must be idempotent by message ID.
+
 **Claude Code.** A background command that exits wakes the session. Ask
 Claude to keep one running:
 
