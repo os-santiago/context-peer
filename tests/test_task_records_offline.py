@@ -12,7 +12,7 @@ import uuid
 import nats.js.errors as js_errors
 import pytest
 
-from context_peer import records, tasks, worker
+from context_peer import records, rest, tasks, worker
 from context_peer.state import LocalState
 
 from .test_work_queue_offline import REPO, signed, task_bytes  # noqa: F401 - fixture
@@ -172,7 +172,8 @@ def harness(hub, tmp_path, monkeypatch):
     async def post(task, msg_type, text):
         log.append(f"post {msg_type}")
 
-    async def ran(msg, seq, task, label):
+    async def ran(msg, seq, task, label, permit):
+        assert permit == rest.Permit()
         log.append("run")
         return "ran"
 
@@ -281,7 +282,8 @@ def run_harness(harness, monkeypatch):
     monkeypatch.setattr(w, "_run", worker.Worker._run.__get__(w))
     verified = tasks.verify_task(w.peer, task, "cpeer.tasks.p.developer", submitters={"boss"}, pinned=REPO)[0]
 
-    async def fake_command(*a, **k):
+    async def fake_command(argv, payload, *, output, **kwargs):
+        assert isinstance(output, bytearray)
         log.append("command")
         return 0, "exited"
 
@@ -298,7 +300,7 @@ async def test_an_exhausted_run_budget_dead_letters_without_running(run_harness)
     for _ in range(tasks.TASK_MAX_ATTEMPTS):  # five runs stopped by SIGTERM: no outcome
         await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
     msg = FakeMsg(task)
-    out = await w._run(msg, 7, verified, "t")
+    out = await w._run(msg, 7, verified, "t", rest.Permit())
     assert out.startswith("dead-lettered") and "command" not in log and msg.calls == ["term"]
     assert (await w.records.outcome(TASK_ID))[1]["outcome"] == "dead-lettered"
 
@@ -311,7 +313,7 @@ async def test_an_unconfirmed_run_record_defers_instead_of_dead_lettering(run_ha
 
     monkeypatch.setattr(w.records, "record_run", unconfirmed)
     msg = FakeMsg(task)
-    out = await w._run(msg, 7, verified, "t")
+    out = await w._run(msg, 7, verified, "t", rest.Permit())
     assert out.startswith("deferred") and msg.calls == ["nak"] and "release" in log
     assert "command" not in log and (await w.records.outcome(TASK_ID))[0] == "none"
 
@@ -325,7 +327,7 @@ async def test_a_completed_run_whose_outcome_the_hub_refuses_is_not_acked(run_ha
     monkeypatch.setattr(w.records, "mark", refused)
     msg = FakeMsg(task)
     with pytest.raises(worker.CpeerError, match="did not store its outcome"):
-        await w._run(msg, 7, verified, "t")
+        await w._run(msg, 7, verified, "t", rest.Permit())
     assert msg.calls == [] and "release" not in log  # unacked, claim kept
     assert w.peer.state.task_done(TASK_ID) == "completed"
 
@@ -491,5 +493,5 @@ async def test_an_outcome_the_hub_does_not_hold_is_never_taken_as_stored(run_har
         assert await w._publish_outcome({"id": TASK_ID}, "completed") is False
     msg = FakeMsg(task)
     with pytest.raises(worker.CpeerError, match="did not store its outcome"):
-        await w._run(msg, 7, verified, "t")
+        await w._run(msg, 7, verified, "t", rest.Permit())
     assert msg.calls == []
