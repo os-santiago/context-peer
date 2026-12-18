@@ -51,7 +51,8 @@ def test_wait_uses_one_listener(monkeypatch):
         calls.append("connect")
         return await fn(SimpleNamespace(listen=listen, mark_notified=Mock()))
 
-    async def listen():
+    async def listen(*, executing=False):
+        assert not executing
         calls.append("pull")
         await asyncio.sleep(0)
         yield [{"id": "one"}]
