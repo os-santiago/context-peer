@@ -112,6 +112,42 @@ async def test_observe_rechecks_trust(monkeypatch, presence_peer):
         await peer.observe()
 
 
+@pytest.mark.parametrize("invalid_store", [False, True])
+async def test_observe_discards_scan_on_trust_change(monkeypatch, presence_peer, invalid_store):
+    now = 0
+    monkeypatch.setattr("context_peer.client._observe_clock", lambda: now)
+    peer = presence_peer
+    peer.js = AsyncMock()
+    peer._fresh = lambda ts, ttl: True
+    generation = 1
+
+    def read_generation():
+        if invalid_store and generation == 2:
+            raise ConfigError("invalid trust store")
+        return generation
+
+    async def scan():
+        nonlocal generation
+        rows = [{"agent": "revoked", "ts": "signed"}]
+        await asyncio.sleep(0)  # The second observer queues while we fetch another row.
+        generation = 2
+        return rows
+
+    monkeypatch.setattr(peer.trust, "generation", read_generation)
+    peer.presence_list = AsyncMock(side_effect=scan)
+    first, waiting = await asyncio.gather(peer.observe(), peer.observe(), return_exceptions=True)
+    assert isinstance(first, ConfigError if invalid_store else CpeerError)
+    assert isinstance(waiting, CpeerError) and "cooldown" in str(waiting)
+    peer.presence_list.assert_awaited_once()
+    assert peer._observations["presence"].marker is None
+    assert peer._observations["presence"].data is None
+
+    now = 10
+    generation = 3
+    peer.presence_list = AsyncMock(return_value=[])
+    assert await peer.observe() == ([], True)
+
+
 @pytest.mark.parametrize("reconnect", [False, True])
 def test_listen_setup_timeout(monkeypatch, reconnect):
     async def stalled(cfg, fn):

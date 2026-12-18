@@ -385,7 +385,9 @@ returns verified presence rows and a changed flag. `await peer.observe("messages
 returns the stream sequence and a changed flag. Use the usual verified thread reader
 on change. Each topic checks stream info after 10 seconds, backing off to 30, 60 and
 120 seconds while idle (up to 10% jitter, capped at 120 seconds). Cached presence
-expires locally. These hints can lag and never authorize actions or acknowledgments.
+expires locally. If the trust store changes or becomes unreadable during a presence
+scan, the observer discards the scan and raises `CpeerError`. Calls during the
+retry cooldown also fail. These hints can lag and never authorize actions or acknowledgments.
 New inbox consumers allow eight pending pull requests each. Existing consumers are
 left intact.
 

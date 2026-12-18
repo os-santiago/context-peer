@@ -1461,7 +1461,13 @@ class Peer:
                 marker = (info.created, info.state.last_seq, info.state.messages, generation)
                 changed = marker != previous
                 if changed:
-                    cache.data = await self.presence_list() if topic == "presence" else info.state.last_seq
+                    if topic == "presence":
+                        rows = await self.presence_list()
+                        if self.trust.generation() != generation:
+                            raise CpeerError("trust changed during presence scan")
+                        cache.data = rows
+                    else:
+                        cache.data = info.state.last_seq
                     cache.delay = 10
                 else:
                     cache.delay = min(120, max(30, cache.delay * 2))
