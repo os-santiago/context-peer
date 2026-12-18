@@ -19,3 +19,5 @@ deploy/auth.conf
 deploy/tls/server.sans
 deploy/pki/
 *.cpeer-bundle.tar
+deploy/leaves/
+*.cpeer-leaf.tar

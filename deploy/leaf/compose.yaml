@@ -1,0 +1,23 @@
+# context-peer leaf node (docs/leaf-nodes.md). Works with `podman-compose up -d` and
+# `docker compose up -d`, run where the leaf bundle (cpeer admin leaf create) was extracted.
+# Afterwards provision it once: cpeer admin leaf provision --leaf-dir .
+#
+# Both ports bind to 127.0.0.1: only this machine's agents use the leaf. The leaf itself connects
+# out to the hub's leafnode port (7422) over mTLS; nothing on this machine accepts remote clients.
+services:
+  leaf:
+    image: docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
+    container_name: cpeer-leaf
+    command: ["-c", "/etc/nats/nats-leaf.conf"]
+    ports:
+      - "127.0.0.1:${CPEER_LEAF_CLIENT_PORT:-4222}:4222"
+      - "127.0.0.1:${CPEER_LEAF_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ./nats-leaf.conf:/etc/nats/nats-leaf.conf:ro,z
+      - ./leaf.conf:/etc/nats/leaf.conf:ro,z
+      - ./tls:/etc/nats/tls:ro,z
+      - cpeer-leaf-data:/data
+    restart: unless-stopped
+
+volumes:
+  cpeer-leaf-data:

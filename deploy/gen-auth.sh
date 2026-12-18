@@ -251,6 +251,15 @@ HUMAN_EXTRA=',
             "$JS.API.CONSUMER.DELETE.CPEER_MSG.*",
             "$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"'
 
+# Leaf nodes (cpeer admin leaf create): leaves/NAME.conf holds the leaf identity's user block and
+# leaves/NAME.operator the operator's extra permissions for that leaf (docs/leaf-nodes.md).
+LEAF_EXTRA=""
+for f in leaves/*.operator; do
+  [ -e "$f" ] || continue
+  valid_id "$(basename "$f" .operator)" || { echo "unexpected file name: $f" >&2; exit 1; }
+  LEAF_EXTRA="$LEAF_EXTRA$(cat "$f")"
+done
+
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp" "$trusted"' EXIT
 {
@@ -258,12 +267,17 @@ trap 'rm -f "$tmp" "$trusted"' EXIT
   echo "# user's client credentials file. Keep this file private and never commit it."
   echo "authorization {"
   echo "  users = ["
-  user_block human "$HUMAN_DIR/human.toml" "$HUMAN_EXTRA"
+  user_block human "$HUMAN_DIR/human.toml" "$HUMAN_EXTRA$LEAF_EXTRA"
   for a in $agents; do
     user_block "$a" "secrets/$a.toml" ""
   done
   for o in $observers; do
     observer_block "$o"
+  done
+  for f in leaves/*.conf; do
+    [ -e "$f" ] || continue
+    valid_id "$(basename "$f" .conf)" || { echo "unexpected file name: $f" >&2; exit 1; }
+    cat "$f"
   done
   echo "  ]"
   echo "}"

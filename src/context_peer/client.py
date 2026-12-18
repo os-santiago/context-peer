@@ -44,8 +44,9 @@ import nats
 import nats.errors
 import nats.js.errors as js_errors
 from nats.js import api
+from nats.js.kv import KeyValue
 
-from . import envelope, handoff, secret_guard, signing, textsafe, tlsinfo
+from . import envelope, handoff, leaf, secret_guard, signing, textsafe, tlsinfo
 from .config import Config, load_credentials
 from .errors import (
     ConfigError,
@@ -612,11 +613,17 @@ class Peer:
         self._joined = _as_utc(joined) if joined else _as_utc(info.created)
         self._inbox_filters = _filters_of(info.config)
 
-    async def _kv(self, bucket: str) -> Any:
+    async def _kv(self, bucket: str, *, write: bool = False) -> Any:
         try:
-            return await self.js.key_value(bucket)
+            kv = await self.js.key_value(bucket)
         except js_errors.BucketNotFoundError:
             raise _not_provisioned(f"bucket {bucket}") from None
+        if write and self.cfg.hub_domain and bucket in leaf.HUB_WRITTEN_BUCKETS:
+            # Behind a leaf node this bucket is a read-only mirror; writes go to the hub through
+            # its JetStream domain ($JS.<domain>.API.$KV.<bucket>.<key>), so CAS stays exact.
+            hub_js = self.nc.jetstream(domain=self.cfg.hub_domain, timeout=10)
+            kv = KeyValue(name=bucket, stream=f"KV_{bucket}", pre=f"$KV.{bucket}.", js=hub_js, direct=True)
+        return kv
 
     # -- mailbox ------------------------------------------------------------------
 
@@ -1089,7 +1096,7 @@ class Peer:
                     f"{full}: the current value is signed later than your clock says it is now; "
                     "check this machine's clock (NTP) and retry"
                 )
-        kv = await self._kv(CTX_BUCKET)
+        kv = await self._kv(CTX_BUCKET, write=True)
         if not expected_revision and doc is not None:
             raise ConflictError(
                 f"{full} already exists; read it with 'ctx get' and pass its revision "
@@ -1108,7 +1115,12 @@ class Peer:
             return int(await kv.update(full, data, last=latest))
         except js_errors.KeyWrongLastSequenceError:
             raise ConflictError(f"{full} changed concurrently; read it again and merge") from None
-        except nats.errors.TimeoutError:
+        except (nats.errors.TimeoutError, nats.errors.NoRespondersError, js_errors.NoStreamResponseError):
+            if self.cfg.hub_domain:  # behind a leaf node, the write needs the link to the hub
+                raise CpeerError(
+                    f"write to {full} was not acknowledged: the hub is unreachable from this leaf node "
+                    "(context writes need the hub), or it denied the write"
+                ) from None
             raise CpeerError(f"write to {full} was not acknowledged (denied by the hub?)") from None
 
     @staticmethod

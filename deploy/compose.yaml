@@ -9,6 +9,8 @@
 # Never bind 0.0.0.0 on a host reachable from the internet without TLS.
 # For remote agents, enable mTLS:  ./gen-tls.sh --ip HUB_IP claude codex
 #   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP podman-compose up -d
+# To accept leaf nodes (docs/leaf-nodes.md), use nats-hub-leaf.conf and publish the leafnode port:
+#   CPEER_NATS_CONF=nats-hub-leaf.conf CPEER_BIND=HUB_IP CPEER_LEAF_BIND=HUB_IP podman-compose up -d
 services:
   nats:
     image: docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
@@ -18,9 +20,12 @@ services:
     ports:
       - "${CPEER_BIND:-127.0.0.1}:${CPEER_PORT:-4222}:4222"
       - "127.0.0.1:${CPEER_MONITOR_PORT:-8222}:8222"
+      # Leafnode port: listens only with nats-hub-leaf.conf. 127.0.0.1 unless CPEER_LEAF_BIND is set.
+      - "${CPEER_LEAF_BIND:-127.0.0.1}:${CPEER_LEAF_PORT:-7422}:7422"
     volumes:
       - ./nats.conf:/etc/nats/nats.conf:ro,z
       - ./nats-tls.conf:/etc/nats/nats-tls.conf:ro,z
+      - ./nats-hub-leaf.conf:/etc/nats/nats-hub-leaf.conf:ro,z
       - ./auth.conf:/etc/nats/auth.conf:ro,z
       - ./tls:/etc/nats/tls:ro,z
       - cpeer-data:/data
