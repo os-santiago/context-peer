@@ -554,3 +554,21 @@ async def test_provisioning_one_project_keeps_the_projects_the_queue_already_ser
     assert cfg.max_bytes >= len(subjects) * tasks.TASKS_PER_SUBJECT * tasks.QUEUE_MSG_MAX
     assert tasks.advisory_subject("a", "developer") in updated[tasks.DLQ_STREAM].subjects
     assert set(created) == {tasks.consumer_name("b", r) for r in tasks.ROLES}  # a has its own already
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "256", "1.5", "bad"])
+def test_invalid_permanent_exit(value, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["worker", "--role", "developer", "--exec", "true", "--permanent-exit", value])
+    assert exc.value.code == 2
+    assert "--permanent-exit" in capsys.readouterr().err
+
+
+def test_permanent_exit_is_repeatable():
+    parser = cli.build_parser()
+    args = ["worker", "--role", "developer", "--exec", "true"]
+    assert parser.parse_args(args).permanent_exit == []
+    assert parser.parse_args(args + ["--permanent-exit", "1", "--permanent-exit", "255"]).permanent_exit == [
+        1,
+        255,
+    ]

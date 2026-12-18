@@ -200,6 +200,7 @@ class WorkerOptions:
     retry_delay: float = RETRY_DELAY
     pull_seconds: float = PULL_SECONDS
     exec_user: ExecUser | None = None
+    permanent_exit: set[int] = field(default_factory=set)
 
 
 def _log(text: str) -> None:
@@ -493,7 +494,11 @@ class Worker:
             # redelivery then finds the issue claimed (by the operator, or done) and is handled.
             await self._post(task, "blocked", f"stopped after {took}s: {why}")
             return f"stopped {label}: {why}"
-        outcome, until = rest.classify(self.peer.cfg, code, output)
+        explicit = why == "exited" and code is not None and code > 0 and code in self.opts.permanent_exit
+        if explicit:
+            outcome, until = "permanent", None
+        else:
+            outcome, until = rest.classify(self.peer.cfg, code, output)
         rest.update(self.peer, outcome, until, probe=permit)
         if outcome == "usage-limit":
             await self._release(task)
@@ -516,6 +521,8 @@ class Worker:
                 raise CpeerError(f"completed {label} but the ack was not confirmed; reconnecting")
             return f"completed {label} in {took}s"
         failure = f"exit status {code}" if code is not None else why
+        if explicit:
+            failure = f"permanent {failure}"
         if outcome == "permanent" or attempt >= tasks.TASK_MAX_ATTEMPTS:
             result = await self._give_up(msg, seq, task, attempt, f"last attempt failed: {failure}")
             await self._release(task)

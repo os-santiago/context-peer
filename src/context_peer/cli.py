@@ -607,6 +607,7 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
         workers={cfg.agent, *args.peer_worker},
         env=worker.build_env(args.env),
         cwd=str(Path(args.workdir).expanduser()) if args.workdir else None,
+        permanent_exit=set(args.permanent_exit),
         exec_timeout=args.exec_timeout,
         once=args.once,
         exec_user=worker.resolve_exec_user(args.exec_user) if args.exec_user else None,
@@ -647,6 +648,13 @@ def _issue_url(value: str, repo: str | None) -> str:
             raise ConfigError("a bare issue number needs a pinned repository (cpeer issue pin) or --repo")
         return f"https://github.com/{repo}/issues/{int(value)}"
     return value
+
+
+def _exit_code(value: str) -> int:
+    code = int(value)
+    if not 1 <= code <= 255:
+        raise argparse.ArgumentTypeError("must be between 1 and 255")
+    return code
 
 
 def _positive_int(value: str) -> int:
@@ -1428,6 +1436,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=3600,
         help="seconds per run before CMD is stopped (default 3600)",
+    )
+    s.add_argument(
+        "--permanent-exit",
+        metavar="CODE",
+        type=_exit_code,
+        action="append",
+        default=[],
+        help="dead-letter immediately when CMD exits with CODE (1..255, repeatable)",
     )
     s.add_argument("--once", action="store_true", help="exit after handling one task")
 

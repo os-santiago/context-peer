@@ -506,6 +506,11 @@ For each task, the worker:
 6. on exit 0, records the outcome (in its local state and in `CPEER_DONE`), acks, posts a signed
    `handoff-ready` to the issue thread (to the submitter) and releases the
    claim. Transient failures retry after 30 s, doubling up to 15 minutes.
+   Use `--permanent-exit 3 --permanent-exit 4` to dead-letter immediately on
+   either exit code and report the permanent failure in a `blocked` message.
+   Each flag accepts one code from 1 to 255 and takes precedence over usage-limit
+   detection. Without the flag, the configured rules still apply (permanent
+   codes 64 and 78 by default). Signals and timeouts never match the flag.
    After 5 runs (counted by
    signed run records, not by deliveries) it dead-letters the task and posts
    `blocked`.
@@ -686,7 +691,9 @@ with a lowercase letter and contains up to 12 lowercase letters, digits or
 hyphens. This label is public in signed presence. Never use a login, account
 ID or secret. Omitting it scopes rest to the individual identity.
 
-* A usage limit takes priority over a permanent code. The listener releases
+* A usage limit takes priority over `permanent_codes` in the configuration.
+  An explicit worker `--permanent-exit` match takes priority over both.
+  The listener releases
   its own lease immediately, leaving the message unread and eligible for
   another attempt within the five-execution limit. Only claims released before
   launch refund an attempt. The worker releases its issue claim and returns the task
