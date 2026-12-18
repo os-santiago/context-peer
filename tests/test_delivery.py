@@ -323,3 +323,49 @@ async def test_an_unknown_subject_format_is_refused(make_peer, legacy_hub):
     finally:
         await js.delete_stream(legacy_hub)
         await nc.close()
+
+
+async def test_listen_keeps_reporting_past_a_full_batch_of_unacked_messages(make_peer):
+    """More than one batch of unread, unacked messages: the rest follow at once (no long pull in
+    between), and a later arrival is still reported, also after a restart."""
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        for i in range(105):
+            await claude.send(to=codex.cfg.agent, thread=f"b{i}", type="note", body=f"m{i}")
+        assert len(await codex.inbox(limit=200)) == 105  # stored locally, none acked
+        stream = codex.listen()
+        first = await asyncio.wait_for(anext(stream), timeout=5)
+        codex.mark_notified(first)
+        start = time.monotonic()
+        rest = await asyncio.wait_for(anext(stream), timeout=5)
+        assert time.monotonic() - start < 2.0
+        codex.mark_notified(rest)
+        assert len(first) == 100 and len(rest) == 5
+        await stream.aclose()
+        await codex.close()
+        name = codex.cfg.agent
+        codex = await make_peer(name, project=claude.cfg.project, exact=True)  # same agent, same state
+        stream = codex.listen()
+        waiter = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(1)
+        assert not waiter.done()  # the 105 stay unread but are not reported again
+        late = await claude.send(to=codex.cfg.agent, thread="late", type="note", body="new one")
+        assert [m["id"] for m in await asyncio.wait_for(waiter, timeout=5)] == [late["id"]]
+        await stream.aclose()
+    finally:
+        await close_all(claude, codex)
+
+
+async def test_inbox_wait_returns_as_soon_as_a_message_arrives(make_peer):
+    claude = await make_peer("claude")
+    codex = await make_peer("codex", project=claude.cfg.project)
+    try:
+        waiter = asyncio.ensure_future(codex.inbox(wait=20))
+        await asyncio.sleep(1.5)
+        start = time.monotonic()
+        sent = await claude.send(to=codex.cfg.agent, thread="t", type="note", body="now")
+        assert [m["id"] for m in await asyncio.wait_for(waiter, timeout=20)] == [sent["id"]]
+        assert time.monotonic() - start < 1.0
+    finally:
+        await close_all(claude, codex)

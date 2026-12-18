@@ -481,7 +481,13 @@ class Peer:
             raise ConfigError("run 'cpeer admin migrate' first, then '--finish' after the transition window")
         target = FORMAT_V2 if finish or current == FORMAT_V2 else FORMAT_TRANSITION
         result: dict[str, str] = {}
-        infos = await self._admin(self.js.consumers_info(STREAM), "the inbox consumers")
+        # Every page first (the server returns at most 256 consumers per request), so no inbox is
+        # left behind when the format switches.
+        infos: list[Any] = []
+        while page := await self._admin(
+            self.js.consumers_info(STREAM, offset=len(infos)), "the inbox consumers"
+        ):
+            infos.extend(page)
         for info in sorted(infos, key=lambda i: i.name):
             name = info.name
             agent = name.removeprefix("inbox-")
@@ -804,13 +810,15 @@ class Peer:
             return False
         return md.stream == STREAM and md.consumer == inbox_consumer_name(self.cfg.require_agent())
 
-    async def _pull_once(self, sub: Any, timeout: float) -> tuple[int, list[dict[str, Any]]]:
+    async def _pull_once(
+        self, sub: Any, timeout: float, batch: int = FETCH_BATCH
+    ) -> tuple[int, list[dict[str, Any]]]:
         """Fetch one batch and move verified messages for this agent into the local unread set.
         Every delivery is acknowledged once looked at, accepted or not, so a poison message is never
         redelivered. The fetch is a long pull: it returns as soon as a message arrives, or after
         ``timeout``. Returns (fetched, envelopes added)."""
         try:
-            msgs = await sub.fetch(batch=FETCH_BATCH, timeout=timeout)
+            msgs = await sub.fetch(batch=batch, timeout=timeout)
         except nats.errors.TimeoutError:
             return 0, []
         except nats.errors.Error as exc:
@@ -859,13 +867,16 @@ class Peer:
             return False
         return self._joined is None or _parse_ts(env["ts"]) >= self._joined
 
-    async def unread(self, limit: int = 50) -> list[dict[str, Any]]:
+    async def unread(self, limit: int = 50, exclude: set[str] | None = None) -> list[dict[str, Any]]:
         """Unread messages from the local store, verified again on every read. An entry that no
-        longer verifies (for example after a key rotation) is skipped and counted, never deleted."""
+        longer verifies (for example after a key rotation) is skipped and counted, never deleted.
+        Ids in ``exclude`` are skipped before the limit applies."""
         self.cfg.require_agent()
         assert self.state is not None
         out = []
         for msg_id, subject, data in self.state.unread():
+            if exclude and msg_id in exclude:
+                continue
             env = self._check_msg(data, subject, fresh=False)
             if env is None or env["id"] != msg_id:
                 continue
@@ -908,7 +919,8 @@ class Peer:
             messages = await self.unread(limit)
             while not messages and not self.more_pending and time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
-                fetched, added = await self._pull_once(sub, timeout=max(0.1, min(remaining, 30)))
+                # One message per long pull: a full batch would wait for the batch to fill.
+                fetched, added = await self._pull_once(sub, timeout=max(0.1, min(remaining, 30)), batch=1)
                 processed += fetched
                 if added:
                     messages = await self.unread(limit)
@@ -939,16 +951,21 @@ class Peer:
         except nats.errors.Error as exc:
             raise CpeerError(f"cannot open inbox: {type(exc).__name__}") from None
         try:
-            timeout = 0.5  # first pass: take what is already waiting, then block
             while True:
                 if self.nc is None or self.nc.is_closed:
                     raise CpeerError("connection to the hub lost")
-                fetched, _ = await self._pull_once(sub, timeout=timeout)
-                timeout = 0.5 if fetched >= FETCH_BATCH else LISTEN_PULL_SECONDS
-                notified = self.state.notified()
-                fresh = [env for env in await self.unread(limit) if env["id"] not in notified]
+                # Local messages not reported yet go first, batch by batch (the caller marks each
+                # batch notified); then whatever already waits on the hub (a short drain).
+                fresh = await self.unread(limit, exclude=self.state.notified())
                 if fresh:
                     yield fresh
+                    continue
+                fetched, _ = await self._pull_once(sub, timeout=0.5)
+                if fetched:
+                    continue
+                # Nothing anywhere: block on a long pull for ONE message. A larger batch would make
+                # the client wait for the batch to fill (until the pull expires) once one arrived.
+                await self._pull_once(sub, timeout=LISTEN_PULL_SECONDS, batch=1)
         finally:
             with contextlib.suppress(nats.errors.Error):
                 await sub.unsubscribe()
