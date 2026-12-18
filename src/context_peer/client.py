@@ -1474,6 +1474,16 @@ class Peer:
                 cache.marker = marker
                 jitter = random.uniform(0, cache.delay / 10)  # noqa: S311 - polling jitter
                 cache.due = _observe_clock() + min(120, cache.delay + jitter)
+            elif topic == "presence" and cache.marker is not None:
+                # Local trust can change independently of the hub polling schedule.
+                try:
+                    if self.trust.generation() != cache.marker[-1]:
+                        raise CpeerError("trust changed since presence scan")
+                except CpeerError:
+                    cache.marker = None
+                    cache.data = None
+                    cache.due = 0
+                    raise
             if cache.marker is None:
                 raise CpeerError("observation unavailable during retry cooldown")
             if topic == "messages":

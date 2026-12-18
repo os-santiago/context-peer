@@ -112,6 +112,41 @@ async def test_observe_rechecks_trust(monkeypatch, presence_peer):
         await peer.observe()
 
 
+@pytest.mark.parametrize("event", ["revoke", "add", "read_error"])
+async def test_warm_presence_rechecks_trust(monkeypatch, presence_peer, event):
+    now = 0
+    monkeypatch.setattr("context_peer.client._observe_clock", lambda: now)
+    peer = presence_peer
+    peer.js = AsyncMock()
+    peer._fresh = lambda ts, ttl: True
+    row = {"agent": "peer", "ts": "signed"}
+    pin = 'peer = "ed25519:' + "A" * 43 + '="'
+
+    async def rows():
+        return [row] if "peer" in peer.trust.identities() else []
+
+    peer.presence_list = AsyncMock(side_effect=rows)
+    peer.trust.path.write_text("" if event == "add" else pin)
+    assert await peer.observe() == ([] if event == "add" else [row], True)
+
+    now = 1
+    if event == "read_error":
+        peer.trust.path.rename(peer.trust.path.with_suffix(".missing"))
+    else:
+        peer.trust.path.write_text(pin if event == "add" else "")
+    with pytest.raises(ConfigError if event == "read_error" else CpeerError):
+        await peer.observe()
+    peer.js.stream_info.assert_awaited_once()
+    peer.presence_list.assert_awaited_once()
+
+    if event == "read_error":
+        peer.trust.path.with_suffix(".missing").rename(peer.trust.path)
+    expected = [] if event == "revoke" else [row]
+    assert await peer.observe() == (expected, True)
+    assert await peer.observe() == (expected, False)
+    assert peer.js.stream_info.await_count == peer.presence_list.await_count == 2
+
+
 @pytest.mark.parametrize("invalid_store", [False, True])
 async def test_observe_discards_scan_on_trust_change(monkeypatch, presence_peer, invalid_store):
     now = 0
