@@ -14,6 +14,7 @@ import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from .client import (
 )
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES, VERDICTS, check_agent
-from .errors import ConfigError, CpeerError
+from .errors import ConfigError, CpeerError, StateError
 from .state import LocalState
 from .tasks import ROLES
 from .textsafe import neutralize, neutralize_obj
@@ -369,13 +370,19 @@ async def _exec(
     """Run the handler with the verified message as JSON on stdin. Message content never reaches
     argv, the environment or a shell."""
     payload = json.dumps({"notice": UNTRUSTED_NOTICE, "message": env}, ensure_ascii=False).encode() + b"\n"
+    proc = None
     try:
         with state.exec_launch(env["id"], owner, timeout) as current:
             if not current:
                 return None
             async with asyncio.timeout(EXEC_SPAWN_TIMEOUT):
                 proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
-    except (OSError, TimeoutError) as exc:
+    except (OSError, TimeoutError, StateError) as exc:
+        # Committing the launch transaction can fail after the child starts.
+        if proc is not None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
         print(f"warning: --exec spawn failed for {env['id']}: {type(exc).__name__}", file=sys.stderr)
         return -1
     try:

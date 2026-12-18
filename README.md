@@ -651,6 +651,8 @@ without acknowledging it. After logging and desktop notification the winner
 renews its lease only if it still owns that attempt. After preparing stdin,
 it checks ownership again and starts the command in the same SQLite write
 transaction. The listener releases the lock before waiting for the command.
+If the launch transaction fails, the listener kills and waits for any child
+it started, leaves the message unread and continues with the next message.
 Only the current owner can record success and clear the lease, optionally
 marking the message read. A lost lease at completion produces a warning.
 A plain listener's report never counts as execution. When upgrading, stop old

@@ -90,3 +90,73 @@ async def test_spawn_failure_holds_write_lock_then_rolls_back(tmp_path, monkeypa
         assert "spawn failed" in capsys.readouterr().err
         assert not state.db.in_transaction
         assert state.db.execute("SELECT expires FROM exec_claims").fetchone() == expiry
+
+
+async def test_launch_lock_timeout_fails_without_spawning(tmp_path, monkeypatch, capsys):
+    import asyncio
+    import sqlite3
+    import time
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+
+    from context_peer.state import LocalState
+
+    with closing(LocalState("codex", tmp_path)) as state:
+        state.add_unread("a", "claude", time.time(), "s", b"{}")
+        owner = state.claim_exec("a", 1)
+        state.db.execute("PRAGMA busy_timeout = 0")
+        spawn = AsyncMock()
+        spawn.return_value.returncode = 0
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        with closing(sqlite3.connect(state.path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            assert await cli._exec(["handler"], {"id": "a"}, 1, state, owner) == -1
+        spawn.assert_not_called()
+        assert "spawn failed for a: StateError" in capsys.readouterr().err
+        assert not state.db.in_transaction
+        state.add_unread("b", "claude", time.time(), "s", b"{}")
+        assert await cli._exec(["handler"], {"id": "b"}, 1, state, state.claim_exec("b", 1)) == 0
+        spawn.assert_awaited_once()
+
+
+async def test_launch_commit_failure_reaps_child_before_return(tmp_path, monkeypatch, capsys):
+    import asyncio
+    import signal
+    import sqlite3
+    import sys
+    import time
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+
+    from context_peer.state import LocalState
+
+    def deny_commit(action, arg, *_):
+        if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    spawn = asyncio.create_subprocess_exec
+    child = None
+
+    async def capture_child(*args, **kwargs):
+        nonlocal child
+        child = await spawn(*args, **kwargs)
+        child.wait = AsyncMock(wraps=child.wait)
+        return child
+
+    with closing(LocalState("codex", tmp_path)) as state:
+        state.add_unread("a", "claude", time.time(), "s", b"{}")
+        owner = state.claim_exec("a", 1)
+        state.db.set_authorizer(deny_commit)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_child)
+        try:
+            argv = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+            assert await cli._exec(argv, {"id": "a"}, 1, state, owner) == -1
+            assert "spawn failed for a: StateError" in capsys.readouterr().err
+            child.wait.assert_awaited_once()
+            assert child.returncode == -signal.SIGKILL
+            assert not state.db.in_transaction
+        finally:
+            if child is not None and child.returncode is None:
+                child.kill()
+                await child.wait()
