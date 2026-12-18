@@ -14,8 +14,8 @@ from .errors import CpeerError, StateError
 
 RESET = re.compile(
     r"(?:try again at|resets? (?:at )?|retry at)\s*"
-    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?(?![\w:+-]|\.\d)|"
-    r"\d{1,2}:\d\d(?:\s?[ap]m)?)",
+    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:\d\d)?|"
+    r"\d{1,2}:\d\d(?:\s?[ap]m)?)(?![\w:+-]|[.,]\d)",
     re.I,
 )
 
@@ -144,7 +144,7 @@ def update(peer, outcome, until=None, *, probe: Permit | None = None):
             return
         failures = 0
         if outcome != "manual":
-            if probe and probe.generation is not None and not owns:
+            if probe and probe.generation != (row[1] if row else None):
                 return
             if active or (outcome != "usage-limit" and not owns):
                 return

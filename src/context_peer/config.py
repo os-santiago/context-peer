@@ -74,12 +74,13 @@ class Config:
             "HTTP 429",
             "HTTP/1.1 429",
             "HTTP/2 429",
-            "rate limit",
-            "usage limit",
+            "API rate limit",
+            "provider rate limit",
+            "API usage limit",
+            "provider usage limit",
             "API quota",
             "plan quota",
             "RESOURCE_EXHAUSTED",
-            "try again at",
         ]
     )
     source: str = field(default="defaults", compare=False)

@@ -673,8 +673,9 @@ cooldown_seconds = 900
 usage_limit_codes = []
 permanent_codes = [64, 78]
 usage_limit_patterns = [
-  "HTTP 429", "HTTP/1.1 429", "HTTP/2 429", "rate limit",
-  "usage limit", "API quota", "plan quota", "RESOURCE_EXHAUSTED", "try again at"
+  "HTTP 429", "HTTP/1.1 429", "HTTP/2 429",
+  "API rate limit", "provider rate limit", "API usage limit", "provider usage limit",
+  "API quota", "plan quota", "RESOURCE_EXHAUSTED"
 ]
 ```
 
@@ -691,9 +692,11 @@ ID or secret. Omitting it scopes rest to the individual identity.
   launch refund an attempt. The worker releases its issue claim and returns the task
   to the queue without a completion marker. The signed run still counts
   toward the five-run safety limit. A named inbox stays with its recipient.
-* The wrappers parse a reset following `try again at`, `retry at` or `resets at`.
+* By default a retry hint alone never triggers rest. After detecting a usage
+  limit, the wrappers parse a reset following `try again at`, `retry at` or `resets at`.
   A clock such as `15:40` means the next occurrence in UTC. An ISO date and
-  time may include fractional seconds and an offset. Automatic cooldowns
+  time may include fractional seconds and an offset. Clock-only hints with
+  seconds or offsets are ignored. Automatic cooldowns
   are capped at 24 hours, even with a later provider reset. Manual deadlines
   set with `cpeer rest --until` may extend beyond that cap. Without a usable
   reset the initial cooldown is 15 minutes by default (configurable from 1 to 86400 seconds).

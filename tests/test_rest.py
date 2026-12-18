@@ -51,6 +51,7 @@ def test_custom_config(tmp_path):
     assert load(path) == cfg
     assert rest.classify(cfg, 1, b"DAILY CAP")[0] == "usage-limit"
     assert rest.classify(cfg, 1, b"quota")[0] == "transient"
+    assert rest.classify(Config(usage_limit_patterns=["usage limit"]), 64, b"usage limit")[0] == "usage-limit"
 
 
 @pytest.mark.parametrize(
@@ -82,7 +83,7 @@ async def test_shared_rest_probe_backoff_and_clear(tmp_path, monkeypatch):
         )
 
     a, b, c = peer("a", "openai"), peer("b", "openai"), peer("c", "google")
-    rest.update(a, *rest.classify(a.cfg, 1, b"usage limit ... try again at 15:40"))
+    rest.update(a, *rest.classify(a.cfg, 1, b"API usage limit ... try again at 15:40"))
     assert rest.current(b) == {"reason": "usage-limit", "until": "2026-12-18T15:40:00Z"}
     assert not rest.current(c)
 
@@ -171,6 +172,9 @@ async def test_worker_makes_no_fetch_until_expiry(tmp_path, monkeypatch):
         ("resets at 5:30 PM", "2026-12-18T17:30:00Z"),
         ("retry at 2026-12-18T15:40:00-03:00", "2026-12-18T18:40:00Z"),
         ("try again at 25:60", None),
+        ("retry at 2026-12-18T17:00:00,500-03:00", "2026-12-18T20:00:00.500000Z"),
+        ("retry at 17:00:00.500-03:00", None),
+        ("retry at 17:00:00,500-03:00", None),
     ],
 )
 def test_reset_time(hint, expected):
@@ -223,6 +227,10 @@ def test_fractional_offset():
     "message",
     [
         b"disk quota exceeded",
+        b"EDQUOT: disk quota exceeded; try again at 19:00",
+        b"ENOSPC: try again at 19:00",
+        b"filesystem usage limit exceeded",
+        b"OOM: try again at 19:00",
         b"EDQUOT: user quota",
         b"filesystem quota exceeded",
         b"quota report",
@@ -285,5 +293,22 @@ def test_probe_cannot_clear_replaced_generation(tmp_path, monkeypatch):
     with rest.probe(peer) as owner, rest.probe(peer) as other:
         assert owner and not other
         rest.update(peer, "ok", probe=owner)
+    with rest.probe(peer) as first, rest.probe(peer) as second:
+        assert first and second
+
+
+def test_late_limit_cannot_replace_expired_row_owned_by_probe(tmp_path, monkeypatch):
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+    peer = SimpleNamespace(cfg=Config(account="openai"), state=SimpleNamespace(dir=tmp_path))
+    with rest.probe(peer) as a:
+        with rest.probe(peer) as b:
+            rest.update(peer, "usage-limit", probe=b)
+        at += timedelta(minutes=16)
+        with rest.probe(peer) as c:
+            assert c and c.generation is not None
+            rest.update(peer, "usage-limit", probe=a)
+            rest.update(peer, "ok", probe=c)
+    assert not rest.current(peer)
     with rest.probe(peer) as first, rest.probe(peer) as second:
         assert first and second

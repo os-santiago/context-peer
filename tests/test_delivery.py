@@ -618,7 +618,7 @@ async def test_limit_releases_listener_and_gates_pulls(make_peer, tmp_path, monk
             return await asyncio.to_thread(cli.main, ["--config", cfg, *args])
 
         sent = await sender.send(to=agent.cfg.agent, thread="test", type="note", body="test")
-        script = "import sys;sys.stderr.write('usage limit ... try again at 15:40');sys.exit(1)"
+        script = "import sys;sys.stderr.write('API usage limit ... try again at 15:40');sys.exit(1)"
         cmd = f'{sys.executable} -c "{script}"'
         args = ["listen", "--once", "--ack", "--exec"]
         assert await run(*args, cmd) == 0
