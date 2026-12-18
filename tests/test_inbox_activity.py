@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -44,7 +45,19 @@ def reply(name, **overrides):
         reply("inbox-a", stream_name="OTHER"),
         reply("inbox-a", num_waiting=True),
         reply("inbox-a", num_pending=-1),
-        reply("inbox-a", delivered={"last_active": "yesterday"}),
+        *[
+            reply("inbox-a", delivered={"last_active": timestamp})
+            for timestamp in (
+                "yesterday",
+                "2026-12-18\n11:00:00Z",
+                "2026-12-18T11:00:00+00:99",
+                "2026-12-18T11:00:00-24:00",
+                "2026-12-18T11:00:00." + "1" * 5000 + "Z",
+                "2026-12-18T11:00:00.1234567890Z",
+                "2026-02-29T11:00:00Z",
+                "2026-12-18T11:00:00",
+            )
+        ],
     ],
 )
 async def test_snapshot_rejects_bad_metadata_and_continues(bad):
@@ -126,3 +139,26 @@ async def test_activity_tracks_cli_long_pull(make_peer, keyring):
                 await asyncio.wait_for(proc.wait(), 3)
     finally:
         await dashboard.close()
+
+
+@pytest.mark.parametrize(
+    "active", [None, "2024-02-29T23:59:59.123456789-03:30", "2026-01-01T00:00:00.1+00:00"]
+)
+async def test_snapshot_preserves_delivery_time(active):
+    peer = observer("a")
+    peer.nc.request.return_value = reply("inbox-a", delivered={"last_active": active})
+    assert (await peer.inbox_activity())[0]["last_active"] == active
+
+
+def test_observer_upgrade_preserves_hardening_and_remounts():
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    upgrade = readme.split("**Upgrade existing hubs.**", 1)[1].split("### Work queue", 1)[0]
+    assert (
+        "CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh claude codex --observer tiamos --no-legacy-subjects"
+        in upgrade
+    )
+    assert "podman restart cpeer-hub" in upgrade
+    assert "cpeer-data" in upgrade
+    assert "HUP" in upgrade
+    assert "inbox_activity()" in upgrade
+    assert "restart" in upgrade.split("To roll back", 1)[1]

@@ -99,6 +99,10 @@ ACTIVITY_TIMEOUT = 5.0  # total budget for a dashboard snapshot
 LISTEN_PULL_SECONDS = 30.0  # one long pull; returns as soon as a message arrives
 
 CTX_KEYS = ("context", "environment")
+ACTIVITY_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 KEY_TS_RE = r"[0-9]{8}T[0-9]{9}Z"
 
@@ -723,8 +727,10 @@ class Peer:
         if any(type(count) is not int or count < 0 for count in (waiting, pending)):
             raise ValueError("invalid consumer counters")
         active = info["delivered"].get("last_active")
-        if active is not None and datetime.fromisoformat(active).tzinfo is None:
-            raise ValueError("invalid last delivery time")
+        if active is not None:
+            if not isinstance(active, str) or not ACTIVITY_TIME_RE.fullmatch(active):
+                raise ValueError("invalid last delivery time")
+            datetime.fromisoformat(active)  # Check calendar and clock. Keep the original precision.
         return {"agent": agent, "waiting": waiting, "last_active": active, "pending": pending}
 
     async def _load_inbox(self) -> None:

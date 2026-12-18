@@ -379,6 +379,9 @@ for f in leaves/*.operator; do
   LEAF_EXTRA="$LEAF_EXTRA$(cat "$f")"
 done
 
+if [ -s auth.conf ] && [ -n "$legacy_subjects" ]; then
+  echo "WARNING: regenerating with format-1 publish rights. Migrated hubs must use --no-legacy-subjects." >&2
+fi
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 {

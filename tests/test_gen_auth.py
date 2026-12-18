@@ -300,10 +300,15 @@ def test_message_subjects_bind_the_sender_with_and_without_the_legacy_format(tmp
     ]
     human, _, _ = user_permissions((hub / "auth.conf").read_text(), "human")
     assert {"$JS.API.STREAM.UPDATE.CPEER_MSG", "$JS.API.CONSUMER.LIST.CPEER_MSG"} <= set(human)
-    assert run(hub, "claude", "--no-legacy-subjects").returncode == 0
+    hardened = run(hub, "claude", "--no-legacy-subjects")
+    assert hardened.returncode == 0
+    assert "format-1" not in hardened.stderr
     for user in ("claude", "human"):
         publish, _, _ = user_permissions((hub / "auth.conf").read_text(), user)
         assert [p for p in publish if p.startswith("cpeer.msg.")] == [f"cpeer.msg.*.*.{user}.*"]
+    regenerated = run(hub, "claude")
+    assert regenerated.returncode == 0
+    assert "format-1" in regenerated.stderr and "--no-legacy-subjects" in regenerated.stderr
 
 
 # Everything an agent could do before the work queue existed (with legacy subjects): a later run
