@@ -274,7 +274,8 @@ async def test_presence_set_and_list(make_peer):
     claude = await make_peer("claude")
     codex = await make_peer("codex", project=claude.cfg.project)
     try:
-        await claude.presence_set("working", "on #12")
+        first = await claude.presence_set("working", "on #12")
+        assert await claude.presence_set("working", "on #12") == first
         await codex.presence_set("waiting-review")
         seen = {e["agent"]: e for e in await codex.presence_list()}
         assert seen[claude.cfg.agent]["status"] == "working"
@@ -640,7 +641,9 @@ async def test_surrogate_documents_do_not_break_readers(make_peer):
         await codex.presence_set("idle")
         presence = await claude.js.key_value("CPEER_PRESENCE")
         await presence.put(f"p{claude.cfg.agent}", poison({**doc, "content": {"status": SURROGATE}}))
-        listed = {e["agent"] for e in await codex.presence_list()}
+        rows, changed = await codex.observe()
+        assert changed
+        listed = {e["agent"] for e in rows}
         assert codex.cfg.agent in listed and f"p{claude.cfg.agent}" not in listed
         assert codex.rejected["malformed document"] >= 1
     finally:

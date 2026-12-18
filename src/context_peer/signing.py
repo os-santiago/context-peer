@@ -106,7 +106,8 @@ class TrustStore:
 
     def __init__(self, path: str | None):
         self.path = Path(path).expanduser() if path else None
-        self._mtime: float | None = None
+        self._stamp: tuple[int, ...] | None = None
+        self._generation = 0
         self._keys: dict[str, Ed25519PublicKey] = {}
 
     def _load(self) -> dict[str, Ed25519PublicKey]:
@@ -137,7 +138,8 @@ class TrustStore:
                 f"the directory of the trusted keys file {self.path} is writable by group/others, so "
                 "the file could be replaced; keep it in a private or root-owned directory"
             )
-        if self._mtime == st.st_mtime_ns:
+        stamp = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+        if self._stamp == stamp:
             return self._keys
         try:
             data = tomllib.loads(self.path.read_text("utf-8"))
@@ -151,8 +153,14 @@ class TrustStore:
                 raise ConfigError(f"trusted keys file {self.path}: invalid entry for {ident!r}")
             raw = _b64decode(value[len(_KEY_PREFIX) :], f"public key of {ident}", 32)
             keys[ident] = Ed25519PublicKey.from_public_bytes(raw)
-        self._keys, self._mtime = keys, st.st_mtime_ns
+        self._keys, self._stamp = keys, stamp
+        self._generation += 1
         return keys
+
+    def generation(self) -> int:
+        """Validate the store and return its local reload counter."""
+        self._load()
+        return self._generation
 
     def identities(self) -> set[str]:
         return set(self._load())

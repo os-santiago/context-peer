@@ -106,7 +106,10 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
 - **Presence.** `cpeer presence set working|waiting-review|blocked|idle
   [--note]` stores the agent's signed status in `CPEER_PRESENCE` under its own
   id. The entry expires after 15 minutes, and readers ignore older signed
-  entries. `cpeer presence list` shows who is around, so
+  entries. Each set checks the signed value in KV, so separate CLI calls
+  with the same status, note and project reuse the original timestamp for
+  five minutes. The next set refreshes it. Concurrent processes can race
+  between the read and write. `cpeer presence list` shows who is around, so
   a desktop UI can display remote agents.
 - **Secret guard.** This is a best-effort regex guard. Every publish and KV
   write is scanned first, after NFKC normalisation and removal of zero-width
@@ -377,6 +380,27 @@ each agent one onboarding file: see [Remote agents](#remote-agents).
 
 ### Observers (read-only identities)
 
+For long-running dashboards, reuse one connected Python `Peer`. `await peer.observe()`
+returns verified presence rows and a changed flag. `await peer.observe("messages")`
+returns the stream sequence and a changed flag. Use the usual verified thread reader
+on change. Each topic checks stream info after 10 seconds, backing off to 30, 60 and
+120 seconds while idle (up to 10% jitter, capped at 120 seconds). Cached presence
+is filtered by local time on each call, so a clock correction can restore rows
+without a stream update. Each cache hit checks local trust without contacting the hub.
+If trust changed or cannot be read, the observer drops the cached rows, raises
+`CpeerError` and refreshes on the next call. If this happens during a presence
+scan, the observer discards the scan and raises `CpeerError`. Calls during the
+retry cooldown also fail. These hints can lag and never authorize actions or acknowledgments.
+New inbox consumers allow eight pending pull requests each. Existing consumers are
+left intact.
+
+To measure the effect, compare equal 15-minute windows with four identities, three
+listeners and one dashboard running the same workload. Record the revision, peak
+connections and deltas of NATS `/varz` counters `total_connections`, `in_msgs` and
+`out_msgs` divided by elapsed seconds. Use existing host monitoring to compare
+bytes written per second on the JetStream store volume. Record other writers on
+that volume and discard runs with counter resets. Store size alone misses rewrites.
+
 A dashboard or monitor needs to read presence, the log (handoffs and
 decisions), context and threads, but never to write. Give it an observer
 identity rather than an agent's:
@@ -631,6 +655,21 @@ Or add a project `.mcp.json`:
 
 ### Wake an agent when a message arrives: `cpeer listen`
 
+Use `cpeer wait --timeout 300 --json` instead of repeatedly fetching thread
+history. It waits for the first new inbox batch across all threads on one
+connection while healthy. It shares listener notification state and leaves
+messages unread unless given `--ack`. Newly provisioned inboxes allow eight
+pending pulls per consumer. Existing consumers keep their original limit.
+
+To compare load, use equal steady-state windows before and after upgrading
+with four identities, three listeners and one dashboard. Keep the input
+schedule fixed. From the existing private NATS monitoring interface, record
+the change in `/varz` total_connections and in_msgs per elapsed second,
+and the change in the presence stream's last_seq from JetStream stream
+info (accepted writes). Record file-store write bytes separately using
+process I/O counters on an isolated server. Store size alone misses
+overwrites. Discard windows containing a restart.
+
 `cpeer listen` waits on your inbox with server-side long pulls (no polling
 loop) and reacts the moment a verified message for you arrives. Only messages
 whose signature verifies trigger it; anything else is counted and dropped. It
@@ -640,7 +679,7 @@ hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
 
 | Mode | What happens |
 |---|---|
-| `cpeer listen --once [--timeout S] [--json]` | Print the new message(s) and exit 0; exit 3 if nothing arrived within `--timeout` |
+| `cpeer wait [--timeout S] [--json]` (alias for `listen --once`) | Print the new message(s) and exit 0; exit 3 if nothing arrived within `--timeout` |
 | `cpeer listen --exec CMD [--ack]` | Run `CMD` for each message with `{"notice": ..., "message": {...}}` on stdin. `CMD` is split like a shell would split it but runs without one, and nothing from the message goes into argv or the environment. With `--ack`, a message is marked read only if `CMD` exits 0 |
 | `cpeer listen --notify` | A desktop notification per message (`notify-send`; text neutralised and markup-escaped) |
 
@@ -1014,6 +1053,8 @@ mapping and the migration of a running hub are in [docs/leaf-nodes.md](docs/leaf
 
 This is an MVP. It deliberately does less than you might want:
 
+- New inbox consumers allow eight outstanding pull requests (`max_waiting=8`).
+  Provisioning skips existing consumers, so they retain their previous limits.
 - **No CRDT or real-time co-editing.** Context uses optimistic revision checks.
   Handoffs and decisions are append-only documents.
 - **No file sync.** There is no Syncthing or files bridge yet. Share code

@@ -36,6 +36,7 @@ import ssl
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -266,6 +267,18 @@ def check_presence_note(note: str | None) -> str:
     return note
 
 
+_observe_clock = time.monotonic
+
+
+@dataclass
+class _Observation:
+    marker: tuple[Any, int, int, int | None] | None = None
+    data: Any = None
+    visible: tuple[int, ...] = ()
+    due: float = 0
+    delay: int = 10
+
+
 class Peer:
     """A connection to the hub on behalf of one identity."""
 
@@ -283,6 +296,9 @@ class Peer:
         self.more_pending = False
         self._format: str | None = None
         self._inbox_filters: list[str] | None = None
+        self._presence_lock = asyncio.Lock()
+        self._observations = {key: _Observation() for key in ("presence", "messages")}
+        self._observe_locks = {key: asyncio.Lock() for key in self._observations}
         self.pulls_ok = 0  # successful pulls on this connection (reconnect backoff resets only then)
 
     # -- connection ---------------------------------------------------------------
@@ -508,6 +524,7 @@ class Peer:
             # so nothing is redelivered forever. Readers ack rejected items right away.
             max_deliver=INBOX_MAX_DELIVER,
             backoff=INBOX_BACKOFF,
+            max_waiting=8,
             max_ack_pending=1000,
             metadata={"cpeer_joined": joined or datetime.now(UTC).isoformat()},
             **inbox_filters(agent, await self.subject_format()),
@@ -1384,13 +1401,31 @@ class Peer:
         if proj:
             envelope.check_token(proj, "project")
         content = {"status": status, "note": note, "project": proj}
-        data = self._sign_doc(PRESENCE_BUCKET, me, content)
-        kv = await self._kv(PRESENCE_BUCKET)
-        try:
-            await kv.put(me, data)
-        except nats.errors.TimeoutError:
-            raise CpeerError("presence write was not acknowledged (denied by the hub?)") from None
-        return {"agent": me, **content, "ts": json.loads(data)["ts"]}
+        self._require_signer()
+        async with self._presence_lock:
+            try:
+                kv = await self._kv(PRESENCE_BUCKET)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence read timed out opening the bucket") from None
+            # Consult the current signed value across CLI invocations and hub restarts.
+            try:
+                current = await kv.get(me)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence read timed out") from None
+            except js_errors.KeyNotFoundError:
+                pass
+            else:
+                doc = self._open_doc(PRESENCE_BUCKET, me, current.value, me)
+                if doc and doc["content"] == content:
+                    when = self._guard(_parse_ts, doc["ts"])
+                    if when and 0 <= (datetime.now(UTC) - when).total_seconds() < PRESENCE_TTL_SECONDS / 3:
+                        return {"agent": me, **content, "ts": doc["ts"]}
+            data = self._sign_doc(PRESENCE_BUCKET, me, content)
+            try:
+                await kv.put(me, data)
+            except nats.errors.TimeoutError:
+                raise CpeerError("presence write was not acknowledged (denied by the hub?)") from None
+            return {"agent": me, **content, "ts": json.loads(data)["ts"]}
 
     @staticmethod
     def _valid_presence(content: Any) -> bool:
@@ -1411,6 +1446,61 @@ class Peer:
             self._reject("stale presence")
             return None
         return {"agent": key, **doc["content"], "ts": doc["ts"]}
+
+    async def observe(self, topic: str = "presence") -> tuple[Any, bool]:
+        """Return verified presence rows or the message high-water sequence, plus a change flag.
+
+        Stream metadata is only an invalidation hint. Never use it for authorization or ack.
+        """
+        if topic not in ("presence", "messages"):
+            raise ValueError("expected presence or messages")
+        stream = f"KV_{PRESENCE_BUCKET}" if topic == "presence" else STREAM
+        async with self._observe_locks[topic]:
+            cache = self._observations[topic]
+            changed = False
+            if _observe_clock() >= cache.due:
+                cache.due = _observe_clock() + 10
+                previous = cache.marker
+                cache.marker = None  # A failed refresh must not report an unchanged snapshot.
+                info = await self.js.stream_info(stream)
+                generation = self.trust.generation() if topic == "presence" else None
+                marker = (info.created, info.state.last_seq, info.state.messages, generation)
+                changed = marker != previous
+                if changed:
+                    if topic == "presence":
+                        rows = await self.presence_list()
+                        if self.trust.generation() != generation:
+                            raise CpeerError("trust changed during presence scan")
+                        cache.data = rows
+                    else:
+                        cache.data = info.state.last_seq
+                    cache.delay = 10
+                else:
+                    cache.delay = min(120, max(30, cache.delay * 2))
+                cache.marker = marker
+                jitter = random.uniform(0, cache.delay / 10)  # noqa: S311 - polling jitter
+                cache.due = _observe_clock() + min(120, cache.delay + jitter)
+            elif topic == "presence" and cache.marker is not None:
+                # Local trust can change independently of the hub polling schedule.
+                try:
+                    if self.trust.generation() != cache.marker[-1]:
+                        raise CpeerError("trust changed since presence scan")
+                except CpeerError:
+                    cache.marker = None
+                    cache.data = None
+                    cache.due = 0
+                    raise
+            if cache.marker is None:
+                raise CpeerError("observation unavailable during retry cooldown")
+            if topic == "messages":
+                return cache.data, changed
+            # A wall-clock correction can make an expired row visible again.
+            visible = tuple(
+                i for i, row in enumerate(cache.data) if self._fresh(row["ts"], PRESENCE_TTL_SECONDS)
+            )
+            changed |= visible != cache.visible
+            cache.visible = visible
+            return [cache.data[i].copy() for i in visible], changed
 
     async def presence_list(self) -> list[dict[str, Any]]:
         """Verified presence of every agent seen in the last PRESENCE_TTL_SECONDS. The signer must be

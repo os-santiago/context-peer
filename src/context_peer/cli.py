@@ -479,14 +479,28 @@ def _run_reconnecting(
     delay = 1.0
     peers: list[Peer] = []
 
-    async def tracked(peer: Peer) -> int:
-        peers.append(peer)
-        return await session(peer)
+    async def attempt() -> int:
+        async def tracked(peer: Peer) -> int:
+            # The session bounds its own wait. Do not interrupt a running handler.
+            setup.reschedule(None)
+            peers.append(peer)
+            return await session(peer)
+
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise _ListenTimeout
+        try:
+            async with asyncio.timeout(remaining) as setup:
+                return await _with_peer(cfg, tracked)
+        except TimeoutError:
+            if setup.expired():
+                raise _ListenTimeout from None
+            raise
 
     while True:
         peers.clear()
         try:
-            return asyncio.run(_with_peer(cfg, tracked))
+            return asyncio.run(attempt())
         except ConfigError:
             raise  # wrong setup: retrying will not help
         except CpeerError as exc:
@@ -1025,6 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser(
         "listen",
+        aliases=["wait"],
         help="wait on your inbox and react as soon as a verified message for you arrives",
         description=(
             "Long-pulls this agent's inbox (reconnecting with backoff) and reports each verified "
@@ -1363,6 +1378,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "send": cmd_send,
     "inbox": cmd_inbox,
     "listen": cmd_listen,
+    "wait": cmd_listen,
     "ack": cmd_ack,
     "thread": cmd_thread,
     "ctx": cmd_ctx,
@@ -1379,6 +1395,8 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "wait":
+        args.once = True
     # asyncio logs a harmless warning when a TLS connection closes; keep stderr clean.
     logging.getLogger("asyncio").setLevel(logging.ERROR)
     try:
