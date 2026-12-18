@@ -278,11 +278,11 @@ class LocalState:
             raise StateError(f"cannot reserve handler launch for {msg_id}: {type(exc).__name__}") from exc
 
     @_db_errors
-    def release_exec(self, msg_id: str, owner: str) -> bool:
+    def release_exec(self, msg_id: str, owner: str, *, unstarted: bool = False) -> bool:
         return bool(
             self.db.execute(
-                "UPDATE exec_claims SET expires=0, attempts=attempts-1 WHERE id=? AND owner=? AND expires>?",
-                (msg_id, owner, time.time()),
+                "UPDATE exec_claims SET expires=0, attempts=attempts-? WHERE id=? AND owner=? AND expires>?",
+                (int(unstarted), msg_id, owner, time.time()),
             ).rowcount
         )
 

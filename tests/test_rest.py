@@ -97,7 +97,8 @@ async def test_shared_rest_probe_backoff_and_clear(tmp_path, monkeypatch):
     with rest.probe(a) as first, rest.probe(b) as second:
         assert first and not second
     assert b.presence_set.await_count == 3
-    rest.update(b, "transient")
+    with rest.probe(b) as owner:
+        rest.update(b, "transient", probe=owner)
     assert rest.current(a)["until"] == "2026-12-18T15:42:00Z"
     rest.update(a, "ok")
     assert rest.current(a)
@@ -106,7 +107,8 @@ async def test_shared_rest_probe_backoff_and_clear(tmp_path, monkeypatch):
         rest.update(a, "usage-limit")
     assert datetime.fromisoformat(rest.current(b)["until"]) - at == timedelta(days=1)
     at += timedelta(days=1)
-    rest.update(b, "ok")
+    with rest.probe(b) as owner:
+        rest.update(b, "ok", probe=owner)
     rest.update(a, "usage-limit")
     assert datetime.fromisoformat(rest.current(b)["until"]) - at == timedelta(minutes=1)
     rest.update(b, "clear")
@@ -184,3 +186,104 @@ async def test_capture_keeps_only_bounded_tail():
     tail = bytearray()
     await rest.capture(stream, tail)
     assert len(tail) == 65536 and tail.endswith(b"quota")
+
+
+def test_late_success_does_not_unlock_expired_probe(tmp_path, monkeypatch):
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+    peer = SimpleNamespace(cfg=Config(account="openai"), state=SimpleNamespace(dir=tmp_path))
+    rest.update(peer, "usage-limit")
+    at += timedelta(minutes=15)
+    with rest.probe(peer) as owner:
+        assert owner
+        rest.update(peer, "ok")
+        with rest.probe(peer) as other:
+            assert not other
+        rest.update(peer, "transient", probe=owner)
+    assert rest.current(peer)["until"] == rest.iso(at + timedelta(minutes=30))
+
+
+def test_automatic_reset_cap(tmp_path):
+    peer = SimpleNamespace(cfg=Config(account="openai"), state=SimpleNamespace(dir=tmp_path))
+    future = datetime(2099, 1, 1, tzinfo=UTC)
+    rest.update(peer, "usage-limit", future)
+    assert datetime.fromisoformat(rest.current(peer)["until"]) <= rest.now() + timedelta(days=1)
+    rest.update(peer, "manual", future)
+    assert rest.current(peer)["until"] == rest.iso(future)
+
+
+def test_fractional_offset():
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    assert rest.reset_time("retry at 2026-12-18T17:00:00.500-03:00", at) == at + timedelta(
+        hours=20, milliseconds=500
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        b"disk quota exceeded",
+        b"EDQUOT: user quota",
+        b"filesystem quota exceeded",
+        b"quota report",
+        b"out of memory",
+    ],
+)
+def test_ordinary_errors(message):
+    assert rest.classify(Config(), 1, message)[0] == "transient"
+    assert rest.classify(Config(), 64, message)[0] == "permanent"
+
+
+def test_release_budget(tmp_path):
+    import time
+    from contextlib import closing
+
+    from context_peer.state import INBOX_MAX_DELIVER
+
+    with closing(LocalState("test", tmp_path)) as state:
+        state.add_unread("m", "a", time.time(), "s", b"{}")
+        for _ in range(INBOX_MAX_DELIVER):
+            owner = state.claim_exec("m", 10)
+            assert owner and state.release_exec("m", owner)
+        assert state.claim_exec("m", 10) is None
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_inherited_stdout(tmp_path, exit_code):
+    import sys
+
+    from context_peer.worker import run_command
+
+    marker = tmp_path / "effect"
+    child = f"import time;time.sleep(.6);open({str(marker)!r},'w').close()"
+    leader = f"import subprocess,sys;subprocess.Popen([sys.executable,'-c',{child!r}]);sys.exit({exit_code})"
+    result = await run_command(
+        [sys.executable, "-c", leader],
+        b"",
+        env={},
+        cwd=None,
+        timeout=0.2,
+        interval=5,
+        tick=AsyncMock(),
+        stop=asyncio.Event(),
+    )
+    await asyncio.sleep(0.7)
+    assert (result, marker.exists()) == ((exit_code, "exited"), False)
+
+
+def test_probe_cannot_clear_replaced_generation(tmp_path, monkeypatch):
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+    peer = SimpleNamespace(cfg=Config(account="openai"), state=SimpleNamespace(dir=tmp_path))
+    rest.update(peer, "usage-limit")
+    at += timedelta(minutes=15)
+    with rest.probe(peer) as stale:
+        rest.update(peer, "clear")
+        rest.update(peer, "usage-limit")
+        at += timedelta(minutes=15)
+        rest.update(peer, "ok", probe=stale)
+    with rest.probe(peer) as owner, rest.probe(peer) as other:
+        assert owner and not other
+        rest.update(peer, "ok", probe=owner)
+    with rest.probe(peer) as first, rest.probe(peer) as second:
+        assert first and second

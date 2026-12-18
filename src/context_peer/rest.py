@@ -6,6 +6,7 @@ import re
 import sqlite3
 import sys
 from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .config import Config
@@ -13,7 +14,8 @@ from .errors import CpeerError, StateError
 
 RESET = re.compile(
     r"(?:try again at|resets? (?:at )?|retry at)\s*"
-    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?|\d{1,2}:\d\d(?:\s?[ap]m)?)",
+    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?(?![\w:+-]|\.\d)|"
+    r"\d{1,2}:\d\d(?:\s?[ap]m)?)",
     re.I,
 )
 
@@ -93,13 +95,18 @@ def current(peer):
     return {}
 
 
+@dataclass
+class Permit:
+    generation: int | None = None
+
+
 @contextmanager
 def probe(peer):
     """Only one real exec probes an expired account. Process exit releases the lock."""
     with database(peer) as (db, key):
         row = db.execute("SELECT deadline FROM rest WHERE account=?", (key,)).fetchone()
     if not row:
-        yield True
+        yield Permit()
     elif datetime.fromisoformat(row[0]) > now():
         yield False
     else:
@@ -113,29 +120,45 @@ def probe(peer):
             except BlockingIOError:
                 yield False
             else:
-                yield not current(peer)
+                # Re-read after locking: another probe or manual override may have won.
+                with database(peer) as (db, key):
+                    row = db.execute("SELECT rowid, deadline FROM rest WHERE account=?", (key,)).fetchone()
+                permit = Permit(row[0] if row else None)
+                try:
+                    yield permit if not row or datetime.fromisoformat(row[1]) <= now() else False
+                finally:
+                    permit.generation = None
 
 
-def update(peer, outcome, until=None):
+def update(peer, outcome, until=None, *, probe: Permit | None = None):
     """Serialize concurrent probes. A late success cannot clear a newer rest."""
     with database(peer) as (db, key):
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT deadline,reason,failures FROM rest WHERE account=?", (key,)).fetchone()
+        row = db.execute("SELECT deadline,rowid,failures FROM rest WHERE account=?", (key,)).fetchone()
         at = now()
         active = row and datetime.fromisoformat(row[0]) > at
+        owns = row and probe and probe.generation == row[1]
         if outcome in ("clear", "ok"):
-            if outcome == "clear" or not active:
+            if outcome == "clear" or owns:
                 db.execute("DELETE FROM rest WHERE account=?", (key,))
             return
         failures = 0
         if outcome != "manual":
-            if active or (outcome != "usage-limit" and not row):
+            if probe and probe.generation is not None and not owns:
+                return
+            if active or (outcome != "usage-limit" and not owns):
                 return
             failures = min(18, 1 + (row[2] if row else 0))
             seconds = min(86400, peer.cfg.cooldown_seconds * 2 ** (failures - 1))
-            until = until or at + timedelta(seconds=seconds)
+            until = min(until or at + timedelta(seconds=seconds), at + timedelta(days=1))
             outcome = "usage-limit"
-        db.execute("INSERT OR REPLACE INTO rest VALUES (?,?,?,?)", (key, iso(until), outcome, failures))
+        # Explicit random rowid avoids generation reuse after delete/reinsert on existing databases.
+        db.execute(
+            "INSERT INTO rest(rowid,account,deadline,reason,failures) VALUES (random(),?,?,?,?) "
+            "ON CONFLICT(account) DO UPDATE SET rowid=excluded.rowid,deadline=excluded.deadline,"
+            "reason=excluded.reason,failures=excluded.failures",
+            (key, iso(until), outcome, failures),
+        )
 
 
 async def publish(peer, status="idle", **fields):

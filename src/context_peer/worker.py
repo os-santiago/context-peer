@@ -105,18 +105,23 @@ def exec_env(env: dict[str, str], user: ExecUser | None) -> dict[str, str]:
     return {**env, "HOME": user.home, "USER": user.name, "LOGNAME": user.name}
 
 
+async def _leader_exit(proc: asyncio.subprocess.Process) -> None:
+    # Process.wait() may wait for EOF on pipes inherited by descendants.
+    while proc.returncode is None:
+        await asyncio.sleep(0.02)
+
+
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
-    if proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE)
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(_leader_exit(proc), timeout=TERMINATE_GRACE)
     # Always: the leader may have exited on SIGTERM while a descendant ignored it.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGKILL)
-    await proc.wait()
+    await _leader_exit(proc)
 
 
 async def run_command(
@@ -161,7 +166,7 @@ async def run_command(
 
     reader = asyncio.create_task(rest.capture(proc.stdout, output if output is not None else bytearray()))
     feeder = asyncio.create_task(feed())
-    waiter = asyncio.create_task(proc.wait())
+    waiter = asyncio.create_task(_leader_exit(proc))
     stopper = asyncio.create_task(stop.wait())
     deadline = time.monotonic() + timeout
     try:
@@ -170,26 +175,25 @@ async def run_command(
             done, _ = await asyncio.wait(
                 {waiter, stopper}, timeout=max(0.0, min(interval, left)), return_when=asyncio.FIRST_COMPLETED
             )
-            if waiter in done:
-                await reader
+            if waiter in done or proc.returncode is not None:
                 return proc.returncode, "exited"
             if stopper in done:
-                await _terminate(proc)
                 return None, "stopped"
             if time.monotonic() >= deadline:
-                await _terminate(proc)
                 return None, f"timed out after {timeout:.0f}s"
             reason = await tick()
             if reason:
-                await _terminate(proc)
                 return None, reason
     finally:
         stopper.cancel()
         feeder.cancel()
-        if proc.returncode is None:  # an exception (hub lost, cancelled): never leave it running
-            await _terminate(proc)
         waiter.cancel()
-        reader.cancel()
+        try:
+            await _terminate(proc)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(reader, timeout=0.2)
+        finally:
+            reader.cancel()
 
 
 @dataclass
@@ -382,7 +386,7 @@ class Worker:
                 await self._release(task)
                 await msg.nak(delay=self.opts.retry_delay)
                 return f"deferred {label}: account resting or probing"
-            return await self._run(msg, seq, task, label)
+            return await self._run(msg, seq, task, label, ready)
 
     async def _retire_copy(
         self, msg: Any, seq: int, task: dict[str, Any], attempt: int, held: dict[str, Any]
@@ -416,7 +420,7 @@ class Worker:
             return f"dead-lettered {label}: {reason}"
         return ""
 
-    async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str) -> str:
+    async def _run(self, msg: Any, seq: int, task: dict[str, Any], label: str, permit: rest.Permit) -> str:
         try:  # the run number
             attempt = await self.records.record_run(task["id"], self.instance, tasks.TASK_MAX_ATTEMPTS)
         except RunsExhausted as exc:
@@ -495,7 +499,7 @@ class Worker:
             await self._post(task, "blocked", f"stopped after {took}s: {why}")
             return f"stopped {label}: {why}"
         outcome, until = rest.classify(self.peer.cfg, code, output)
-        rest.update(self.peer, outcome, until)
+        rest.update(self.peer, outcome, until, probe=permit)
         if outcome == "usage-limit":
             await self._release(task)
             await msg.nak()

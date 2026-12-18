@@ -561,7 +561,9 @@ async def test_limited_worker_returns_task_to_available_worker(factory, tmp_path
     from context_peer import rest
 
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(1))
-    limited = await factory.start("limited", [sys.executable, "-c", "print('quota');raise SystemExit(1)"])
+    limited = await factory.start(
+        "limited", [sys.executable, "-c", "print('API quota exceeded');raise SystemExit(1)"]
+    )
     await wait_for(lambda: rest.current(limited.peer))
     assert not await factory.outcome(task["id"])
     assert await stored(factory.boss, factory.project) == 1

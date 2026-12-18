@@ -474,13 +474,13 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                     continue
                 with rest.probe(peer) as ready:
                     if not ready:
-                        peer.state.release_exec(env["id"], owner)
+                        peer.state.release_exec(env["id"], owner, unstarted=True)
                         return
                     work = dict(thread=env["thread"], started=rest.iso(rest.now()), project=env["project"])
                     await rest.publish(peer, "working", **work)
                     output = bytearray()
                     if rest.current(peer):
-                        peer.state.release_exec(env["id"], owner)
+                        peer.state.release_exec(env["id"], owner, unstarted=True)
                         return
                     async with rest.refresh_work(peer, work):
                         code = await _exec(argv, env, args.exec_timeout, peer.state, owner, output)
@@ -488,7 +488,7 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                         await rest.publish(peer)
                         continue
                     outcome, until = rest.classify(cfg, code, output)
-                    rest.update(peer, outcome, until)
+                    rest.update(peer, outcome, until, probe=ready)
                     if outcome == "usage-limit":
                         peer.state.release_exec(env["id"], owner)
                     elif code == 0:

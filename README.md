@@ -660,8 +660,9 @@ Both `cpeer listen --exec` and `cpeer worker` classify the exit of a headless
 adapter. Exit 0 succeeds even if the output discusses limits. For nonzero
 exits the wrappers check configured exit codes and case-insensitive literal
 substrings in the last 64 KiB of combined stdout and stderr. The wrappers
-consume this output privately. Keep provider diagnostics separate from
-untrusted task text and avoid echoing the prompt.
+consume this output privately. Worker commands must finish their work before
+exiting. The worker kills remaining process group members when the leader exits.
+Keep provider diagnostics separate from untrusted task text and avoid echoing the prompt.
 
 Set these options at the top level of each identity's config. This example
 uses the default cooldown and classification lists. Lists replace the defaults.
@@ -673,7 +674,7 @@ usage_limit_codes = []
 permanent_codes = [64, 78]
 usage_limit_patterns = [
   "HTTP 429", "HTTP/1.1 429", "HTTP/2 429", "rate limit",
-  "usage limit", "quota", "RESOURCE_EXHAUSTED", "try again at"
+  "usage limit", "API quota", "plan quota", "RESOURCE_EXHAUSTED", "try again at"
 ]
 ```
 
@@ -686,13 +687,16 @@ ID or secret. Omitting it scopes rest to the individual identity.
 
 * A usage limit takes priority over a permanent code. The listener releases
   its own lease immediately, leaving the message unread and eligible for
-  another attempt. The worker releases its issue claim and returns the task
+  another attempt within the five-execution limit. Only claims released before
+  launch refund an attempt. The worker releases its issue claim and returns the task
   to the queue without a completion marker. The signed run still counts
   toward the five-run safety limit. A named inbox stays with its recipient.
 * The wrappers parse a reset following `try again at`, `retry at` or `resets at`.
   A clock such as `15:40` means the next occurrence in UTC. An ISO date and
-  time may include an offset. Without a usable reset the initial cooldown is
-  15 minutes by default (configurable from 1 to 86400 seconds).
+  time may include fractional seconds and an offset. Automatic cooldowns
+  are capped at 24 hours, even with a later provider reset. Manual deadlines
+  set with `cpeer rest --until` may extend beyond that cap. Without a usable
+  reset the initial cooldown is 15 minutes by default (configurable from 1 to 86400 seconds).
 * During rest there are no new pulls or executions. A pending long pull
   may finish. The next real task after expiry probes the account. A local
   lock allows one probe at a time. Success resets the backoff. A failed

@@ -76,7 +76,8 @@ class Config:
             "HTTP/2 429",
             "rate limit",
             "usage limit",
-            "quota",
+            "API quota",
+            "plan quota",
             "RESOURCE_EXHAUSTED",
             "try again at",
         ]
