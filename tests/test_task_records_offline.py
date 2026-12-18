@@ -100,15 +100,15 @@ async def test_run_numbers_count_listed_workers_records_and_skip_junk(hub):
     mine = records.TaskRecords(peers["peer"], "p", "developer", {"peer", "peer2"})
     base = f"p.developer.{TASK_ID}"
     kv.data[f"{base}.run.1"] = b"junk"  # squatted ahead of time: skipped, not counted
-    assert await mine.record_run(TASK_ID, "h:1") == 1
+    assert await mine.record_run(TASK_ID, "h:1", 32) == 1
     forger = records.TaskRecords(peers["boss"], "p", "developer", {"boss"})
-    assert await forger.record_run(TASK_ID, None) == 1  # boss writes run.3, which nobody counts
-    assert await mine.record_run(TASK_ID, "h:1") == 2
+    assert await forger.record_run(TASK_ID, None, 32) == 1  # boss writes run.3, which nobody counts
+    assert await mine.record_run(TASK_ID, "h:1", 32) == 2
     assert sorted(kv.data) == [f"{base}.run.{n}" for n in (1, 2, 3, 4)]
     for n in range(5, records.RUN_KEYS_MAX + 1):
         kv.data[f"{base}.run.{n}"] = b"junk"
     with pytest.raises(Exception, match="no free run record"):
-        await mine.record_run(TASK_ID, "h:1")
+        await mine.record_run(TASK_ID, "h:1", 32)
 
 
 # -- the worker's decisions -----------------------------------------------------------------
@@ -140,6 +140,8 @@ def harness(hub, tmp_path, monkeypatch):
     kv, peers = hub
     peer = peers["peer"]
     peer.state = LocalState("peer", tmp_path / "state")
+    peer.nc = types.SimpleNamespace(is_closed=False)
+    monkeypatch.setattr(worker, "MARK_RETRY_DELAYS", ())
     opts = worker.WorkerOptions(
         project="p",
         role="developer",
@@ -236,8 +238,118 @@ async def test_the_final_outcome_is_recorded_locally_even_if_the_hub_refuses(har
         raise worker.CpeerError("denied")
 
     monkeypatch.setattr(w.records, "mark", refused)
-    await w._mark({"id": TASK_ID}, "completed")
+    assert await w._mark({"id": TASK_ID}, "completed") is False  # the caller keeps the delivery
     assert w.peer.state.task_done(TASK_ID) == "completed"
+
+
+async def test_a_redelivery_publishes_an_outcome_the_hub_missed(harness):
+    """The hub did not store the outcome the first time; the local record makes the redelivery an
+    ack-only no-op and publishes the hub record, so other workers see it from then on."""
+    w, kv, _, log, task = harness
+    w.peer.state.record_task_done(TASK_ID, "completed", keep_seconds=3600)
+    msg = FakeMsg(task)
+    assert (await w.handle(msg)).endswith("already completed here")
+    assert msg.calls == ["ack"] and log == []
+    assert (await w.records.outcome(TASK_ID))[0] == "done"
+
+
+async def test_the_run_budget_is_checked_before_another_run_is_recorded(hub):
+    kv, peers = hub
+    mine = records.TaskRecords(peers["peer"], "p", "developer", {"peer"})
+    for n in range(1, tasks.TASK_MAX_ATTEMPTS + 1):
+        assert await mine.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS) == n
+    before = dict(kv.data)
+    with pytest.raises(records.RunsExhausted):
+        await mine.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+    assert kv.data == before  # nothing written
+
+
+@pytest.fixture
+def run_harness(harness, monkeypatch):
+    """The harness, with the real _run and a counted command."""
+    w, kv, peers, log, task = harness
+    monkeypatch.setattr(w, "_run", worker.Worker._run.__get__(w))
+    verified = tasks.verify_task(w.peer, task, "cpeer.tasks.p.developer", submitters={"boss"}, pinned=REPO)[0]
+
+    async def fake_command(*a, **k):
+        log.append("command")
+        return 0, "exited"
+
+    async def nothing(*a, **k):
+        return None
+
+    monkeypatch.setattr(worker, "run_command", fake_command)
+    monkeypatch.setattr(w, "_presence", nothing)
+    return w, kv, peers, log, task, verified
+
+
+async def test_an_exhausted_run_budget_dead_letters_without_running(run_harness):
+    w, kv, peers, log, task, verified = run_harness
+    for _ in range(tasks.TASK_MAX_ATTEMPTS):  # five runs stopped by SIGTERM: no outcome
+        await w.records.record_run(TASK_ID, None, tasks.TASK_MAX_ATTEMPTS)
+    msg = FakeMsg(task)
+    out = await w._run(msg, 7, verified, "t")
+    assert out.startswith("dead-lettered") and "command" not in log and msg.calls == ["term"]
+    assert (await w.records.outcome(TASK_ID))[1]["outcome"] == "dead-lettered"
+
+
+async def test_an_unconfirmed_run_record_defers_instead_of_dead_lettering(run_harness, monkeypatch):
+    w, kv, peers, log, task, verified = run_harness
+
+    async def unconfirmed(*a, **k):
+        raise worker.CpeerError("not acknowledged")
+
+    monkeypatch.setattr(w.records, "record_run", unconfirmed)
+    msg = FakeMsg(task)
+    out = await w._run(msg, 7, verified, "t")
+    assert out.startswith("deferred") and msg.calls == ["nak"] and "release" in log
+    assert "command" not in log and (await w.records.outcome(TASK_ID))[0] == "none"
+
+
+async def test_a_completed_run_whose_outcome_the_hub_refuses_is_not_acked(run_harness, monkeypatch):
+    w, kv, peers, log, task, verified = run_harness
+
+    async def refused(*a, **k):
+        raise worker.CpeerError("denied")
+
+    monkeypatch.setattr(w.records, "mark", refused)
+    msg = FakeMsg(task)
+    with pytest.raises(worker.CpeerError, match="did not store its outcome"):
+        await w._run(msg, 7, verified, "t")
+    assert msg.calls == [] and "release" not in log  # unacked, claim kept
+    assert w.peer.state.task_done(TASK_ID) == "completed"
+
+
+async def test_a_copy_out_of_deliveries_leaves_the_running_tasks_outcome_alone(harness):
+    """A replayed copy exhausts its deliveries while the original still runs (its claim is live and
+    names the same task): the copy is dropped without a final outcome."""
+    w, kv, peers, log, task = harness
+    held = {"holder": "peer2", "task": TASK_ID, "instance": "x", "age_seconds": 1, "expires_in_seconds": 99}
+
+    async def conflict(*a, **k):
+        raise worker.ClaimConflictError("claimed", held)
+
+    async def get(*a, **k):
+        return held
+
+    w.claims.claim = conflict
+    w.claims.get = get
+    for delivered in (tasks.TASK_MAX_DELIVERIES, tasks.TASK_MAX_DELIVERIES + 1):
+        msg = FakeMsg(task, delivered=delivered)
+        assert (await w.handle(msg)).startswith("dropped a copy")
+        assert msg.calls == ["term"]
+    assert (await w.records.outcome(TASK_ID))[0] == "none" and w.peer.state.task_done(TASK_ID) is None
+    assert not any(e.startswith("post") for e in log)
+
+
+def test_a_clock_jump_does_not_prune_local_finished_tasks(tmp_path):
+    st = LocalState("peer", tmp_path, skew_seconds=60)
+    st.record_task_done("a", "completed", keep_seconds=1000, now=10_000.0, signed_ts=10_000.0)
+    # The local clock jumps a day ahead; the next task was signed at the real time.
+    st.record_task_done("b", "completed", keep_seconds=1000, now=96_400.0, signed_ts=10_010.0)
+    assert st.task_done("a") == "completed"
+    st.record_task_done("c", "completed", keep_seconds=1000, now=11_200.0, signed_ts=11_200.0)
+    assert st.task_done("a") is None  # pruned once the signed times really move on
 
 
 def test_local_finished_tasks_are_pruned_after_the_window(tmp_path):
@@ -304,6 +416,35 @@ async def test_exec_user_runs_the_command_as_that_user_without_the_workers_group
         assert groups == "[]"  # no supplementary groups of the worker
     finally:
         shutil.rmtree(shared, ignore_errors=True)
+
+
+async def test_a_command_that_cannot_start_is_a_failed_run(tmp_path):
+    code, why = await worker.run_command(
+        [str(tmp_path)],  # a directory: not executable
+        b"",
+        env={"PATH": os.environ["PATH"]},
+        cwd=None,
+        timeout=5,
+        interval=5,
+        tick=_noop,
+        stop=asyncio.Event(),
+    )
+    assert code is None and why.startswith("could not start the command")
+
+
+def test_takeover_staleness_is_measured_on_this_processes_clock(monkeypatch):
+    """A claim's age by another worker's signed timestamp would mix clocks; staleness counts how long
+    this process has seen the same claim (same signature) without a renewal."""
+    from context_peer import claims as claims_mod
+
+    c = claims_mod.Claims(types.SimpleNamespace(), "h:1")
+    clock = [100.0]
+    monkeypatch.setattr(claims_mod.time, "monotonic", lambda: clock[0])
+    doc = {"sig": "s1", "ts": "2000-01-01T00:00:00Z"}  # a signed time far in the past is ignored
+    assert c._unchanged_for("p.1", doc) == 0
+    clock[0] = 159.0
+    assert c._unchanged_for("p.1", doc) == 59
+    assert c._unchanged_for("p.1", {"sig": "s2"}) == 0  # a renewal starts over
 
 
 async def _noop():

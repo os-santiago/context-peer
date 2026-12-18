@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 import secrets
 import socket
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -193,6 +194,10 @@ class Claims:
         self.peer = peer
         self.instance = instance
         self.truncated = 0
+        # (key, signature of the live claim) -> local monotonic time this process first saw it.
+        # Staleness for a takeover is measured here, never by comparing another worker's signed
+        # timestamp with this clock: clocks of different workers may disagree by up to the skew.
+        self._seen: dict[tuple[str, str], float] = {}
 
     async def _kv(self) -> Any:
         try:
@@ -295,7 +300,7 @@ class Claims:
             if live(prev, now):
                 assert prev is not None
                 held = describe(prev, now)
-                stale = (now - _parse_ts(prev["ts"])).total_seconds() >= takeover_after
+                stale = self._unchanged_for(key, prev) >= takeover_after
                 if self._mine(prev) and (task is None or prev["content"]["task"] in (None, task)):
                     since = prev["content"]["since"]  # a renewal keeps the claim's age
                     stolen_from = prev["content"]["stolen_from"]  # and the record of a steal
@@ -320,6 +325,14 @@ class Claims:
                 continue  # someone wrote first: re-read, and report them if they now hold it
             return {"key": key, **describe({"author": me, "ts": envelope.utc_now(), "content": content}, now)}
         raise ConflictError(f"{key} changed concurrently several times; retry")
+
+    def _unchanged_for(self, key: str, doc: dict[str, Any]) -> float:
+        """Seconds this process has seen ``doc`` as the key's live claim without a renewal (each
+        renewal is a new signature). Zero the first time."""
+        now = time.monotonic()
+        if len(self._seen) > 4096:
+            self._seen = {k: t for k, t in self._seen.items() if now - t < 2 * CLAIM_TTL_MAX}
+        return now - self._seen.setdefault((key, str(doc.get("sig"))), now)
 
     @staticmethod
     def _conflict_text(key: str, held: dict[str, Any]) -> str:

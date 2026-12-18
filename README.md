@@ -511,7 +511,7 @@ must not. Use one of these:
 
 - `--exec-user USER` runs the command as a separate Unix user, with that
   user's uid, gid and `HOME` and no supplementary groups. The worker must run as
-  root (or with `CAP_SETUID` and `CAP_SETGID`). Keep the worker's config and
+  root. Keep the worker's config and
   credentials readable only by the worker's user.
 - A sandbox that never shows the config and state directories, for example
   bubblewrap. `--exec` runs without a shell, so write the paths out:
@@ -923,7 +923,11 @@ changes, so old clients keep working throughout. On a live hub:
    two task streams, the `CPEER_DONE` bucket and the queue consumers. On
    streams made by an earlier build of this release, it replaces the wildcard
    subjects with the project's own and makes `CPEER_TASKS` refuse new messages
-   when full. Give every project with workers in one run, or run it once per
+   when full. It also raises the delivery budget of that build's consumers in
+   place. That build kept outcome markers in `CPEER_CLAIMS`, and this one does
+   not read them. So let the old workers drain the queue first: wait until
+   `cpeer task status` shows nothing queued or in flight. Otherwise a pending
+   copy of a finished task can run again. Give every project with workers in one run, or run it once per
    project: projects added earlier are kept. Plain `cpeer admin provision`
    creates the claims bucket only. On a hub whose permissions predate it, it
    reports that instead of failing, so step 1 can come later.
@@ -1022,6 +1026,11 @@ This is an MVP. It deliberately does less than you might want:
   - Junk on a task's outcome key in `CPEER_DONE` makes the worker dead-letter
     that task instead of running it. That needs the task's id, which every hub
     user can read.
+- **The hub must store a task's outcome record.** If the hub does not confirm
+  it, the worker keeps the delivery unacked and the claim held, and
+  reconnects. A redelivery to the same worker publishes the record from its
+  local state. A redelivery that reaches another worker after the claim has
+  gone stale can run the task again.
 - **A worker does not survive a hub outage mid-task.** It stops the command,
   reconnects with backoff, and the task is redelivered after the ack wait.
 - **The hub is provisioned with fixed limits.** The operator creates the

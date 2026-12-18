@@ -115,6 +115,11 @@ def _parse_ts(ts: str) -> datetime:
     return datetime.fromisoformat(f"{head}.{(frac or '0')[:6]:0<6}+00:00")
 
 
+def signed_epoch(ts: str) -> float:
+    """A verified signed timestamp as Unix time."""
+    return _parse_ts(ts).timestamp()
+
+
 # -- provisioning (operator) ------------------------------------------------------------------
 
 
@@ -169,7 +174,7 @@ async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK
     """Create the task streams, the done bucket and one consumer per (project, role). Idempotent.
     An existing stream gets the projects' subjects added (subjects of other projects are kept, the
     wildcard of earlier versions is replaced) and the current discard policy; consumers are never
-    changed."""
+    changed except an outdated delivery budget."""
     from .records import DONE_BUCKET, DONE_MAX_AGE_SECONDS
 
     result: dict[str, str] = {}
@@ -202,11 +207,20 @@ async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK
         for role in ROLES:
             name = consumer_name(project, role)
             try:
-                await peer._admin(peer.js.consumer_info(TASKS_STREAM, name), name)
-                result[name] = "exists"
-                continue
+                info = await peer._admin(peer.js.consumer_info(TASKS_STREAM, name), name)
             except js_errors.NotFoundError:
-                pass
+                info = None
+            if info is not None:
+                if info.config.max_deliver == TASK_MAX_DELIVERIES + 1:
+                    result[name] = "exists"
+                    continue
+                # Made by an earlier build with a smaller delivery budget: update it in place (the
+                # consumer keeps its position and pending deliveries).
+                current = info.config
+                current.max_deliver, current.name = TASK_MAX_DELIVERIES + 1, None
+                await peer._admin(peer.js.add_consumer(TASKS_STREAM, current), name)
+                result[name] = "updated"
+                continue
             config = api.ConsumerConfig(
                 durable_name=name,
                 description=f"{role} tasks of {project}, shared by every {role} worker",
@@ -408,6 +422,8 @@ async def dlq_entries(
     the task it names still verifies, signed by one of ``submitters`` when given, and only once per
     task. Only the newest DLQ_SCAN_MAX stream entries are read, so a flood cannot make this
     unbounded."""
+    if limit < 1:
+        raise ValidationError("limit must be at least 1")
     # A project's records, plus every advisory (its consumer, checked below, names the project).
     filters = (
         [f"{DLQ_PREFIX}.{check_project(project)}.*", f"{ADVISORY_PREFIX}.{TASKS_STREAM}.*"]
@@ -509,13 +525,13 @@ async def _advisory_entry(
     return {
         "seq": int(raw.seq),
         "source": "advisory",
-        "by": "hub",
+        "by": "unsigned advisory",  # anyone can publish one on its subject: not a hub-attested fact
         "ts": None,
         "project": where[0],
         "role": where[1],
         "task_subject": msg.subject,
         "task_seq": task_seq,
-        "reason": "max deliveries reached (no worker dead-lettered it)",
+        "reason": "unverified: an unsigned max-deliveries advisory names this (verified) task",
         "attempts": deliveries,
         "task": doc["content"],
         "task_from": doc["author"],
@@ -587,12 +603,21 @@ async def status(peer: Any, project: str | None = None) -> dict[str, Any]:
                 waiting_workers=info.num_waiting,
             )
     claims: list[dict[str, Any]] = []
+    reader = Claims(peer)
     with contextlib.suppress(ConfigError):  # no claims bucket yet
-        claims = [c for c in await Claims(peer).list_live(project) if c["task"]]
+        claims = [c for c in await reader.list_live(project) if c["task"]]
+
+    def advised(subject: str) -> bool:
+        if not subject.startswith(f"{ADVISORY_PREFIX}.{TASKS_STREAM}."):
+            return False
+        m = CONSUMER_RE.fullmatch(subject.rsplit(".", 1)[-1])
+        return bool(m) and (not project or m.group(1) == project)
+
     return {
         "queues": [queues[k] for k in sorted(queues)],
-        "advisories": sum(1 for s in (dlq_info.state.subjects or {}) if s.startswith(ADVISORY_PREFIX)),
+        "advisories": sum(1 for s in (dlq_info.state.subjects or {}) if advised(s)),
         "working": claims,
+        "working_unread_keys": reader.truncated,  # claim keys not read (flood): working may be partial
     }
 
 

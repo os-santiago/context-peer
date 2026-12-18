@@ -456,9 +456,12 @@ async def test_a_descendant_that_ignores_sigterm_is_killed_with_its_group(tmp_pa
             os.kill(child, 0)
         except ProcessLookupError:
             break
-        with open(f"/proc/{child}/stat") as fh:
-            if fh.read().split(")")[-1].split()[0] == "Z":
-                break
+        try:
+            with open(f"/proc/{child}/stat") as fh:
+                if fh.read().split(")")[-1].split()[0] == "Z":
+                    break
+        except OSError:  # reaped between the two checks: gone
+            break
         await asyncio.sleep(0.1)
     else:
         raise AssertionError("a SIGTERM-ignoring descendant survived")
@@ -473,3 +476,38 @@ def test_a_claim_note_that_looks_like_a_secret_is_refused_before_anything_is_wri
     assert "secret" in capsys.readouterr().err.lower()
     with pytest.raises(Exception, match="(?i)secret"):
         claims._one_line("token=abcdef123")
+
+
+def test_a_claim_announcement_too_long_or_blank_is_handled_before_anything_is_written(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "_with_peer", lambda *a, **k: pytest.fail("connected"))
+    argv = ["--config", str(agent_config(tmp_path)), "issue", "claim", "https://github.com/o/r/issues/1"]
+    assert cli.main([*argv, "--no-presence", "--note", "x" * 4001]) == 1
+    assert "too long" in capsys.readouterr().err
+    sent = {}
+
+    async def fake_with_peer(cfg, fn):
+        class P:
+            async def send(self, **kw):
+                sent.update(kw)
+                return {"id": "x"}
+
+        import context_peer.claims as c
+
+        async def claim(self, *a, **k):
+            return {"key": "o.1", "expires_in_seconds": 60, "stolen_from": None}
+
+        monkeypatch.setattr(c.Claims, "claim", claim)
+        return await fn(P())
+
+    monkeypatch.setattr(cli, "_with_peer", fake_with_peer)
+    cli.main([*argv, "--no-presence", "--note", "   "])
+    assert sent.get("body", "").startswith("claimed")  # a blank note gets the default text
+
+
+def test_task_dlq_limit_must_be_positive(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_with_peer", lambda *a, **k: pytest.fail("connected"))
+    with pytest.raises(SystemExit):
+        cli.main(["--config", str(agent_config(tmp_path)), "task", "dlq", "--limit", "0"])
+    assert "at least 1" in capsys.readouterr().err

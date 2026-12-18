@@ -481,6 +481,13 @@ def _issue_url(value: str, repo: str | None) -> str:
     return value
 
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def cmd_task(args: argparse.Namespace, cfg: Config) -> int:
     from . import tasks, work
 
@@ -537,6 +544,12 @@ def cmd_task(args: argparse.Namespace, cfg: Config) -> int:
                 print(
                     f"working: {c['project']}#{c['issue']} {c['holder']} ({inst}) "
                     f"task {c['task']} for {_age(c['age_seconds'])}"
+                )
+            if state["working_unread_keys"]:
+                print(
+                    f"warning: {state['working_unread_keys']} claim keys were not read (flooded bucket?); "
+                    "the working list may be partial",
+                    file=sys.stderr,
                 )
             return 0
         for name in args.submitter:
@@ -692,6 +705,10 @@ ISSUE_ACTIONS = {
 }
 
 
+BODY_MAX = 4000  # envelope.schema.json body maxLength
+STEAL_PREFIX_MAX = len("claim stolen from  by the operator: ") + 128  # identities are at most 128 chars
+
+
 def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     """Issue-driven coordination: deterministic wrappers around send and presence."""
     from . import work  # imported here: keeps this command's dependency local
@@ -716,7 +733,7 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
     if verdict:
         default = f"{default} {verdict}"
     subject = refs[0] if about_pr else args.issue.strip()
-    body = (args.note or f"{default}: {subject}").strip()
+    body = (args.note or "").strip() or f"{default}: {subject}"  # a blank note gets the default
     skip_presence = status is None or args.no_presence
     # Validate everything before sending, so a bad note cannot leave a message without its presence.
     note = None if skip_presence else check_presence_note(work.presence_note(thread, args.note, default))
@@ -730,6 +747,9 @@ def cmd_issue(args: argparse.Namespace, cfg: Config) -> int:
             recipient_token(args.to)
         textsafe.check(body, "message body", multiline=True)
         secret_guard.ensure_clean(body, "message")
+        # The announcement must fit even with the steal prefix, or the claim would change unannounced.
+        if len(body) + (STEAL_PREFIX_MAX if getattr(args, "steal", False) else 0) > BODY_MAX:
+            raise CpeerError(f"--note is too long for the announcement (at most {BODY_MAX} characters)")
     steal = getattr(args, "steal", False)
     if steal and cfg.agent != HUMAN:
         raise CpeerError(f"only the operator ('{HUMAN}') may steal a claim")
@@ -1109,7 +1129,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--json", action="store_true")
     g = tsub.add_parser("dlq", help="list dead-lettered tasks (verified records only)")
     g.add_argument("--project", help="only this project")
-    g.add_argument("--limit", type=int, default=50)
+    g.add_argument("--limit", type=_positive_int, default=50)
     g.add_argument(
         "--submitter",
         action="append",
@@ -1154,7 +1174,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exec-user",
         metavar="USER",
         help="run CMD as this Unix user (its own uid, gid and HOME, no supplementary groups), so it "
-        "cannot read the worker's credentials; needs root or CAP_SETUID/CAP_SETGID",
+        "cannot read the worker's credentials; the worker must run as root",
     )
     s.add_argument(
         "--env",

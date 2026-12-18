@@ -32,6 +32,10 @@ _DONE_KEYS = {"op", "task", "outcome"}
 _RUN_KEYS = {"op", "task", "n", "instance"}
 
 
+class RunsExhausted(CpeerError):
+    """The task has no run left: its run budget is used up (or every run key is taken)."""
+
+
 def base_key(project: str, role: str, task_id: str) -> str:
     from .tasks import check_project, check_role
 
@@ -104,9 +108,12 @@ class TaskRecords:
         state, _ = await self.outcome(task_id)
         return state
 
-    async def record_run(self, task_id: str, instance: str | None) -> int:
+    async def record_run(self, task_id: str, instance: str | None, max_runs: int) -> int:
         """Store a run record and return the task's run number: the listed workers' run records,
-        this one included. Keys squatted by anything else are skipped, never counted."""
+        this one included. Keys squatted by anything else are skipped, never counted. Raises
+        RunsExhausted, writing nothing, when ``max_runs`` runs are already recorded (runs stopped
+        by SIGTERM count too), and CpeerError if the hub did not confirm the write (the write may
+        have landed; a retry then counts it)."""
         base = base_key(self.project, self.role, task_id)
         prefix = f"$KV.{DONE_BUCKET}."
         info = await self.peer.js.stream_info(f"KV_{DONE_BUCKET}", subjects_filter=f"{prefix}{base}.run.*")
@@ -119,13 +126,15 @@ class TaskRecords:
                 if data is not None and self.peer._guard(self._verified, key, data, _RUN_KEYS, task_id):
                     runs += 1
                 continue
+            if runs >= max_runs:
+                raise RunsExhausted(f"all {max_runs} runs of task {task_id} were used")
             content = {"op": "run", "task": task_id, "n": n, "instance": instance}
             if await self._create(key, self.peer._sign_doc(DONE_BUCKET, key, content)):
                 return runs + 1
             data = await self._get(key)  # someone wrote it meanwhile
             if data is not None and self.peer._guard(self._verified, key, data, _RUN_KEYS, task_id):
                 runs += 1
-        raise CpeerError(f"no free run record for task {task_id} ({RUN_KEYS_MAX} keys taken)")
+        raise RunsExhausted(f"no free run record for task {task_id} ({RUN_KEYS_MAX} keys taken)")
 
     async def _create(self, key: str, data: bytes) -> bool:
         kv = await self._kv()

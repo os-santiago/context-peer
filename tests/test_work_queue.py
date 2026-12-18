@@ -382,7 +382,7 @@ async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_resul
     [entry] = entries
     assert entry["task"]["id"] == task["id"] and entry["task_from"] == factory.boss.cfg.agent
     assert entry["reason"] == "last attempt failed: exit status 3"
-    marker = await factory.outcome(task["id"])
+    marker = await wait_for(lambda: factory.outcome(task["id"]), timeout=15)  # written after the DLQ
     assert marker["outcome"] == "dead-lettered"
     thread = await factory.boss.thread(factory.project, f"{factory.project}-11")
     assert [m["type"] for m in thread] == ["blocked"]
@@ -540,3 +540,18 @@ async def test_junk_under_a_task_record_key_is_refused_never_run(factory, tmp_pa
     await wait_for(lambda: w.processed == 1)
     assert lines(out) == [task2["id"], "1"]  # run.1 squatted: skipped and not counted
     assert (await factory.outcome(task2["id"]))["outcome"] == "completed"
+
+
+async def test_provision_raises_an_outdated_delivery_budget_in_place(factory):
+    """A consumer made by an earlier build (max_deliver 6) is updated, keeping its pending tasks."""
+    name = tasks.consumer_name(factory.project, "reviewer")
+    js = factory.boss.js
+    old = (await js.consumer_info(tasks.TASKS_STREAM, name)).config
+    old.max_deliver, old.name = 6, None
+    await js.add_consumer(tasks.TASKS_STREAM, old)
+    await tasks.submit(factory.boss, project=factory.project, role="reviewer", issue=issue(30))
+    result = await factory.boss.provision([factory.boss.cfg.agent], [factory.project])
+    assert result[name] == "updated"
+    assert result[tasks.consumer_name(factory.project, "developer")] == "exists"
+    info = await js.consumer_info(tasks.TASKS_STREAM, name)
+    assert info.config.max_deliver == tasks.TASK_MAX_DELIVERIES + 1 and info.num_pending == 1

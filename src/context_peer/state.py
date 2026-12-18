@@ -252,10 +252,11 @@ class LocalState:
             (key, ts),
         )
 
-    # Work-queue tasks this identity's workers finished (completed or dead-lettered). Kept for longer
-    # than a task is accepted, so a replayed copy is refused here even if the hub-side record is
-    # unreadable. Pruned by local time of recording: every accepted task was signed at most the
-    # acceptance window before it was recorded.
+    # Work-queue tasks this identity's workers finished (completed or dead-lettered), keyed by task
+    # id with the task's signed time. Kept for longer than a task is accepted, so a replayed copy is
+    # refused here even if the hub-side record is missing. Like ``prune``, deletion is bounded by
+    # the newest signed time recorded, so a local clock that jumps ahead does not forget tasks
+    # whose copies are still acceptable once the clock is back.
 
     @_db_errors
     def task_done(self, task_id: str) -> str | None:
@@ -264,13 +265,27 @@ class LocalState:
 
     @_db_errors
     def record_task_done(
-        self, task_id: str, outcome: str, keep_seconds: float, now: float | None = None
+        self,
+        task_id: str,
+        outcome: str,
+        keep_seconds: float,
+        now: float | None = None,
+        signed_ts: float | None = None,
     ) -> None:
         now = time.time() if now is None else now
-        self.db.execute("DELETE FROM tasks_done WHERE ts < ?", (now - keep_seconds,))
-        self.db.execute(
-            "INSERT OR IGNORE INTO tasks_done (id, outcome, ts) VALUES (?, ?, ?)", (task_id, outcome, now)
-        )
+        ts = min(signed_ts, now + self.skew) if signed_ts is not None else now
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute(
+                "INSERT OR IGNORE INTO tasks_done (id, outcome, ts) VALUES (?, ?, ?)", (task_id, outcome, ts)
+            )
+            newest = self.db.execute("SELECT max(ts) FROM tasks_done").fetchone()[0]
+            cutoff = min(now, newest + self.skew) - keep_seconds
+            self.db.execute("DELETE FROM tasks_done WHERE ts < ?", (cutoff,))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self._rollback()
+            raise
 
     @_db_errors
     def snapshot(self) -> dict[str, Any]:
