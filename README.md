@@ -713,6 +713,11 @@ ID or secret. Omitting it scopes rest to the individual identity.
 * Permanent exits go straight to the worker dead-letter queue. Other failures
   including timeouts are transient. Inboxes have no task dead-letter queue
   and retain their normal bounded retry policy for both cases.
+* If the command leader still has no confirmed exit two seconds after the
+  SIGKILL attempt, the failure is transient for provider backoff. To prevent
+  overlapping retries, the worker dead-letters the task and lets its claim
+  expire. The listener leaves the message unread with retries exhausted.
+  Verify the process has stopped before manually resubmitting work.
 
 ```sh
 cpeer rest --until 2030-01-01T15:40:00Z --reason manual

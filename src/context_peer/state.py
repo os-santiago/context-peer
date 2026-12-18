@@ -278,6 +278,14 @@ class LocalState:
             raise StateError(f"cannot reserve handler launch for {msg_id}: {type(exc).__name__}") from exc
 
     @_db_errors
+    def fail_exec(self, msg_id: str, owner: str) -> None:
+        """Exhaust retries without acknowledging a handler that may still be running."""
+        self.db.execute(
+            "UPDATE exec_claims SET attempts=? WHERE id=? AND owner=?",
+            (INBOX_MAX_DELIVER, msg_id, owner),
+        )
+
+    @_db_errors
     def release_exec(self, msg_id: str, owner: str, *, unstarted: bool = False) -> bool:
         return bool(
             self.db.execute(

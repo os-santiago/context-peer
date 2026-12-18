@@ -396,7 +396,9 @@ async def _exec(
         # Committing the launch transaction can fail after the child starts.
         if proc is not None:
             if output is not None:
-                await rest.finish_group(proc, asyncio.create_task(rest.capture(proc.stdout, output)))
+                reader = asyncio.create_task(rest.capture(proc.stdout, output))
+                if not await rest.finish_group(proc, reader):
+                    state.fail_exec(env["id"], owner)
             else:
                 with suppress(ProcessLookupError):
                     proc.kill()
@@ -415,7 +417,11 @@ async def _exec(
                     await rest.leader_exit(proc)
             finally:
                 feeder.cancel()
-                await rest.finish_group(proc, reader)
+                if not await rest.finish_group(proc, reader):
+                    state.fail_exec(env["id"], owner)
+                    print(
+                        f"warning: --exec exit unconfirmed for {env['id']}, retries disabled", file=sys.stderr
+                    )
     except (TimeoutError, asyncio.CancelledError) as exc:
         if output is None:
             with suppress(ProcessLookupError):

@@ -75,16 +75,24 @@ async def feed(proc, payload):
         proc.stdin.close()
 
 
-async def finish_group(proc, reader):
+KILL_GRACE = 2.0
+
+
+async def finish_group(proc, reader) -> bool:
     """Kill descendants even after leader exit, then drain buffered diagnostics briefly."""
     try:
         with suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await leader_exit(proc)
+        try:
+            await asyncio.wait_for(leader_exit(proc), timeout=KILL_GRACE)
+        except TimeoutError:
+            return False
         with suppress(TimeoutError):
             await asyncio.wait_for(reader, timeout=0.2)
+        return True
     finally:
         reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 async def capture(stream, tail):

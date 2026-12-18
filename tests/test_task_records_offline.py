@@ -558,3 +558,17 @@ async def test_launched_usage_limit_counts_as_run(run_harness, monkeypatch):
     assert result.startswith("usage-limit") and msg.calls == ["nak"]
     with pytest.raises(records.RunsExhausted):
         await w.records.record_run(TASK_ID, None, 1)
+
+
+async def test_unconfirmed_exit_blocks_retry_without_releasing_claim(run_harness, monkeypatch):
+    w, _, _, log, task, verified = run_harness
+
+    async def unconfirmed(*args, **kwargs):
+        return None, worker.EXIT_UNCONFIRMED
+
+    monkeypatch.setattr(worker, "run_command", unconfirmed)
+    msg = FakeMsg(task)
+    result = await w._run(msg, 7, verified, "t", rest.Permit())
+    assert result.startswith("dead-lettered") and "release" not in log
+    assert msg.calls == ["term"] and "post blocked" in log
+    assert (await w.records.outcome(TASK_ID))[1]["outcome"] == "dead-lettered"

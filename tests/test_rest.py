@@ -351,19 +351,65 @@ async def test_wait_observes_renewal_during_idle_publish(tmp_path, monkeypatch):
     assert not rest.current(peer)
 
 
-async def test_denied_group_signals_still_drain_reader(monkeypatch):
-    from context_peer import worker
+@pytest.mark.parametrize("wrapper", ["worker", "listen"])
+async def test_denied_group_signals_with_live_leader(wrapper, tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+    from unittest.mock import Mock
 
-    proc = SimpleNamespace(pid=123, returncode=None)
+    from context_peer import cli, worker
+
+    proc = SimpleNamespace(
+        pid=123, returncode=None, stdout=asyncio.StreamReader(), stdin=Mock(drain=AsyncMock())
+    )
     signals = []
+    readers = []
 
     def denied(pid, sig):
         signals.append(sig)
-        proc.returncode = 0
         raise PermissionError
 
+    async def capture(stream, tail):
+        readers.append(asyncio.current_task())
+        await stream.read()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(rest, "capture", capture)
     monkeypatch.setattr(worker.os, "killpg", denied)
+    monkeypatch.setattr(worker, "TERMINATE_GRACE", 0.01)
+    monkeypatch.setattr(rest, "KILL_GRACE", 0.03)
+    if wrapper == "worker":
+        async with asyncio.timeout(5):
+            code, why = await worker.run_command(
+                ["true"],
+                b"",
+                env={},
+                cwd=None,
+                timeout=0.01,
+                interval=5,
+                tick=AsyncMock(),
+                stop=asyncio.Event(),
+            )
+        assert why == worker.EXIT_UNCONFIRMED
+        assert signals == [worker.signal.SIGTERM, worker.signal.SIGKILL]
+    else:
+        with closing(LocalState("test", tmp_path)) as state:
+            state.add_unread("m", "a", time.time(), "s", b"{}")
+            owner = state.claim_exec("m", 1)
+            async with asyncio.timeout(5):
+                code = await cli._exec(["true"], {"id": "m"}, 0.01, state, owner, bytearray())
+            assert signals == [worker.signal.SIGKILL]
+            monkeypatch.setattr(time, "time", lambda: 1e11)
+            assert state.claim_exec("m", 1) is None
+    assert rest.classify(Config(), code, b"")[0] == "transient"
+    assert proc.returncode is None and len(readers) == 1 and readers[0].cancelled()
+
+
+async def test_denied_group_signal_after_leader_exit_drains_reader(monkeypatch):
+    def denied(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(rest.os, "killpg", denied)
     reader = asyncio.create_task(asyncio.sleep(0))
-    await worker._terminate(proc, reader)
-    assert signals == [worker.signal.SIGTERM, worker.signal.SIGKILL]
+    assert await rest.finish_group(SimpleNamespace(pid=123, returncode=0), reader)
     assert reader.done() and not reader.cancelled()
