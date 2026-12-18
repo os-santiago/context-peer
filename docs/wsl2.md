@@ -123,3 +123,11 @@ Check the setup:
 Avoid running Codex on the Windows side against a `cpeer` inside WSL (through
 `wsl.exe cpeer mcp`). It works, but it mixes two environments and two
 configs, which makes problems harder to diagnose.
+
+## A leaf node in WSL2
+
+Instead of reaching the hub over the LAN for every call, a WSL2 host can run its own leaf node
+(see [leaf-nodes.md](leaf-nodes.md)). Run the leaf with podman inside WSL2. Its ports bind to
+`127.0.0.1`, so agents inside WSL2 use `cpeer init --leaf`, and Windows processes reach the same
+`127.0.0.1:4222` through WSL2's localhost forwarding. Only the leaf connects out to the hub, on
+TCP 7422, over mTLS. Agents on this host keep working while the hub or the LAN is down.
