@@ -349,3 +349,21 @@ async def test_wait_observes_renewal_during_idle_publish(tmp_path, monkeypatch):
     await rest.wait(peer)
     assert statuses == ["resting", "idle", "resting", "idle"]
     assert not rest.current(peer)
+
+
+async def test_denied_group_signals_still_drain_reader(monkeypatch):
+    from context_peer import worker
+
+    proc = SimpleNamespace(pid=123, returncode=None)
+    signals = []
+
+    def denied(pid, sig):
+        signals.append(sig)
+        proc.returncode = 0
+        raise PermissionError
+
+    monkeypatch.setattr(worker.os, "killpg", denied)
+    reader = asyncio.create_task(asyncio.sleep(0))
+    await worker._terminate(proc, reader)
+    assert signals == [worker.signal.SIGTERM, worker.signal.SIGKILL]
+    assert reader.done() and not reader.cancelled()

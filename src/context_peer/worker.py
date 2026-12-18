@@ -108,7 +108,7 @@ def exec_env(env: dict[str, str], user: ExecUser | None) -> dict[str, str]:
 async def _terminate(proc: asyncio.subprocess.Process, reader: asyncio.Task) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
     if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGTERM)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(rest.leader_exit(proc), timeout=TERMINATE_GRACE)

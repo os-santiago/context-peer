@@ -78,7 +78,7 @@ async def feed(proc, payload):
 async def finish_group(proc, reader):
     """Kill descendants even after leader exit, then drain buffered diagnostics briefly."""
     try:
-        with suppress(ProcessLookupError):
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
         await leader_exit(proc)
         with suppress(TimeoutError):
