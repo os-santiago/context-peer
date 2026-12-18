@@ -261,9 +261,19 @@ def check_local_url(url: str) -> str:
         parts.scheme != "nats"
         or parts.hostname not in ("127.0.0.1", "localhost", "::1")
         or "@" in parts.netloc
+        or not _valid_port(parts)
+        or parts.path not in ("", "/")
     ):
         raise ConfigError(f"a leaf node URL is nats:// on a loopback address, e.g. {LOCAL_URL} (got {url!r})")
     return url
+
+
+def _valid_port(parts: Any, required: bool = False) -> bool:
+    try:
+        port = parts.port
+    except ValueError:  # not a number, or out of range
+        return False
+    return port is not None if required else (port is None or port > 0)
 
 
 def check_name(name: str) -> str:
@@ -553,7 +563,12 @@ class CreatedLeaf:
 
 def _check_hub_url(url: str) -> str:
     parts = urlsplit(url)
-    if parts.scheme != "tls" or not parts.hostname or parts.port is None or "@" in parts.netloc:
+    if (
+        parts.scheme != "tls"
+        or not parts.hostname
+        or not _valid_port(parts, required=True)
+        or "@" in parts.netloc
+    ):
         raise ConfigError(f"--hub-url must look like tls://HUB:{LEAF_LISTEN_PORT} (got {url!r})")
     return url
 
@@ -754,15 +769,16 @@ def read_manifest(leaf_dir: Path) -> dict[str, Any]:
 
 
 async def _source_info(js: Any, stream: str, deliver: str) -> dict[str, Any] | None:
-    """The state of the source of STREAM that delivers on DELIVER, as the server reports it."""
+    """The state of STREAM's only source, if it is the one that delivers on DELIVER. The server
+    reports sources without their consumer and in no fixed order, so a backfill runs alone."""
     info = await _admin(js.stream_info(stream), stream)
     configured = info.config.sources or []
-    for i, src in enumerate(configured):  # the server reports sources in configuration order
-        if src.consumer and src.consumer.deliver_subject == deliver and i < len(info.sources or []):
-            state = info.sources[i]
-            active = state.active / 1e9 if isinstance(state.active, int) and state.active >= 0 else None
-            return {"lag": state.lag or 0, "active": active, "messages": info.state.messages}
-    return None
+    reported = info.sources or []
+    if len(configured) != 1 or len(reported) != 1 or configured[0].consumer.deliver_subject != deliver:
+        return None
+    state = reported[0]
+    active = state.active / 1e9 if isinstance(state.active, int) and state.active >= 0 else None
+    return {"lag": state.lag or 0, "active": active, "messages": info.state.messages}
 
 
 async def _backfill(js: Any, streams: list[str], domain: str) -> None:
@@ -846,10 +862,8 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
                 existing = None
             if existing is None:
                 pending.append(r)
-                if r.backfill:
-                    sources.append(
-                        _source(r.stream, hub, hist_consumer(domain), hist_subject(domain, r.stream))
-                    )
+                if r.backfill:  # the history first, alone; the regular feed resumes after it
+                    sources = [_source(r.stream, hub, hist_consumer(domain), hist_subject(domain, r.stream))]
             else:
                 delivered = existing.delivered.stream_seq if existing.delivered else 0
                 if delivered > info.state.last_seq:
@@ -872,9 +886,11 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
             await _backfill(js, backfill, domain)
         for r in pending:
             info = await _admin(js.stream_info(r.stream), r.stream)
-            if r.backfill:  # history is in: stop the backfill source (its items must not loop)
+            if r.backfill:  # history is in: back to the regular feed (the history must not loop)
                 config = info.config
-                config.sources = [s for s in config.sources or [] if s.consumer.name != hist_consumer(domain)]
+                config.sources = [
+                    _source(r.stream, hub, down_consumer(domain), down_subject(domain, r.stream))
+                ]
                 await _admin(js.update_stream(config), r.stream)
             start = _feed_consumer(
                 up_consumer(domain), up_subject(domain, r.stream), origin_filters(r, writers)
@@ -1025,12 +1041,20 @@ class StreamHealth:
     ok: bool
 
 
+UNREADABLE = "not readable with this identity (run status as an agent or the operator)"
+
+
+def _link_key(src: dict[str, Any]) -> tuple[str, str]:
+    return src.get("name", ""), (src.get("external") or {}).get("api") or ""
+
+
 async def status(
     nc: Any, samples: int = 2, interval: float = HEARTBEAT_SECONDS / 2
 ) -> tuple[str | None, list[StreamHealth]]:
     """Replication health of this server's streams: every source and mirror with its lag and the
     time since it was last active, including the leaf links behind the hub's ingress streams. Any
-    identity may run it (stream info is readable by everyone).
+    identity may run it. An observer may read the main streams but not the hub's ingress streams or
+    the domain: those show as not readable, which is not a failure.
 
     A link is STALE when it reports an error or has been silent for longer than STALE_SECONDS, and
     STALLED when it has a lag that never shrinks across SAMPLES readings INTERVAL seconds apart: a
@@ -1039,11 +1063,15 @@ async def status(
     async def request(subject: str) -> dict[str, Any]:
         return json.loads((await nc.request(subject, b"", timeout=5)).data)
 
+    unanswered: set[str] = set()  # asked once without an answer: not asked again in later readings
+
     async def info(stream: str) -> dict[str, Any]:
-        try:
-            return await request(f"$JS.API.STREAM.INFO.{stream}")
-        except Exception:  # noqa: BLE001 - denied or unavailable: reported, never fatal
-            return {"error": {"description": "no answer"}}
+        if stream not in unanswered:
+            try:
+                return await request(f"$JS.API.STREAM.INFO.{stream}")
+            except Exception:  # noqa: BLE001 - denied or unavailable: reported, never fatal
+                unanswered.add(stream)
+        return {"unanswered": True}
 
     def links_of(data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         out = [("mirror", data["mirror"])] if data.get("mirror") else []
@@ -1067,13 +1095,19 @@ async def status(
 
     def health(stream: str, nested: bool = False) -> tuple[list[tuple[str, str]], bool]:
         last = readings[-1][stream]
+        if last.get("unanswered") and nested:
+            # The hub answered for the main stream, so a silent ingress stream is one this identity
+            # may not read (observers): unknown, not a broken link.
+            return [(f"stream {stream}", UNREADABLE)], True
+        if last.get("unanswered"):
+            return [("stream", "no answer (server unreachable, or not readable with this identity)")], False
         if "error" in last:
             return [
                 (f"stream {stream}" if nested else "stream", last["error"].get("description", "error"))
             ], False
         links: list[tuple[str, str]] = []
         ok = True
-        for i, (kind, src) in enumerate(links_of(last)):
+        for kind, src in links_of(last):
             name = src.get("name", "")
             if not src.get("external") and name.startswith("IN_"):
                 origin = f"ingress {name}"
@@ -1084,8 +1118,9 @@ async def status(
             error = (src.get("error") or {}).get("description")
             lags = []
             for reading in readings:
-                ls = links_of(reading.get(stream, {}))
-                lags.append(ls[i][1].get("lag", 0) if i < len(ls) else 0)
+                # The server lists sources in no fixed order: pair readings by source identity.
+                same = [s for _, s in links_of(reading.get(stream, {})) if _link_key(s) == _link_key(src)]
+                lags.append(same[0].get("lag", 0) if len(same) == 1 else 0)
             stalled = (
                 len(lags) > 1
                 and lags[-1] > 0

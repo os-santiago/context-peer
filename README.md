@@ -1019,7 +1019,10 @@ This is an MVP. It deliberately does less than you might want:
   it expires (90 days by default). To lock the agent out, delete
   `secrets/AGENT.toml`, re-run `gen-auth.sh`, restart the hub and redistribute
   `trusted_keys.toml`: this gives the agent a new password and signing key.
-  Or replace the CA with `gen-tls.sh --force`.
+  Or replace the CA with `gen-tls.sh --force`. If the agent is homed on a
+  leaf, that leaf keeps its own copy of the old password hash: re-run
+  `cpeer admin leaf create` for it, install the new bundle and recreate the
+  leaf (see [docs/leaf-nodes.md](docs/leaf-nodes.md#adding-an-identity-a-leaf-or-a-stream)).
 - **Passwords are the only supported identity for now.** mTLS (optional) only
   admits machines; the password still decides who you are. The hub
   keeps bcrypt hashes; each client keeps its plaintext password and signing

@@ -244,7 +244,10 @@ owner over a second channel.
 
 ### On the leaf host
 
-As the dedicated leaf user:
+As the dedicated leaf user. If the homed identities already use the hub, stop all their processes
+(agents, MCP servers, `cpeer listen`) first, and keep them stopped until they run `cpeer init
+--leaf` below: what they write to the hub after `provision` copied the history never reaches the
+leaf.
 
 ```bash
 mkdir -m 700 ~/cpeer-leaf && tar -xf wsl.cpeer-leaf.tar -C ~/cpeer-leaf && cd ~/cpeer-leaf
@@ -278,7 +281,7 @@ and its messages sent there would not reach its own leaf.
 ### Health and monitoring
 
 ```bash
-cpeer admin leaf status        # any identity, on the hub or on a leaf; exit 1 if stale or stalled
+cpeer admin leaf status        # agents and operator (observers: partial), on the hub or on a leaf; exit 1 if stale or stalled
 curl -s http://127.0.0.1:8222/leafz             # on the hub: connected leaves; on a leaf: its hub
 curl -s 'http://127.0.0.1:8222/healthz?js-enabled-only=true'
 ```
@@ -286,6 +289,10 @@ curl -s 'http://127.0.0.1:8222/healthz?js-enabled-only=true'
 `status` prints the JetStream domain and, for every replicated stream, each source or mirror with
 its lag and how long ago it was last active. On the hub it also shows, under each ingress stream,
 the link to the leaf behind it. It takes two readings a few seconds apart.
+
+An observer may read the main streams but not the ingress streams or the JetStream domain. For an
+observer, `status` shows those as "not readable with this identity" and does not count them as a
+problem; run it as an agent or as the operator to see the links behind the ingress streams.
 
 - **STALE**: the link has an error, or has been silent for more than 30 seconds (the feeding
   consumers send a heartbeat every 5 seconds). On the hub, a partitioned leaf shows up as stale
@@ -306,6 +313,12 @@ up by itself.
 - **New identity on a leaf host:** run `cpeer admin leaf create NAME --user ... --user NEW` with
   the full list. Then recreate the hub, run `attach`, install the new bundle on the leaf host (keep
   the data volume), recreate the leaf, and run `provision`.
+- **Revoking or re-keying an identity homed on a leaf:** the leaf's `leaf.conf` holds its own copy
+  of every homed identity's password hash, and `gen-auth.sh` on the hub never changes it. After the
+  README's revocation steps, re-run `cpeer admin leaf create NAME` with the remaining `--user`
+  list, then recreate the hub, run `attach`, install the new bundle on the leaf host (keep the data
+  volume), recreate the leaf (`--force-recreate`) and run `provision`. Until then the leaf still
+  accepts the old password.
 - **New replicated stream:** add a `Replica` to `REPLICAS`. Then run `create` for every leaf,
   `attach` on the hub, and `provision` on every leaf. These are the modes:
   - `source`: for streams that every node writes, where every item's subject names its writer, and
@@ -394,11 +407,17 @@ host gets a leaf.
    keeps every copy of a key (readers take the first verified one), and the mailbox remembers
    message ids for 30 days. The existing streams keep their low sequence numbers. That is safe,
    because no leaf remembers anything of this hub yet.
-6. On the WSL2 host, install the leaf as in [On the leaf host](#on-the-leaf-host) and run
-   `provision`, which copies the WSL2 identities' history from the hub. Then:
+6. On the WSL2 host, stop every process of the homed identities: agents, MCP servers and
+   `cpeer listen`. A running process keeps the hub settings it loaded, so changing its config file
+   is not enough. Keep them stopped until step 6's last item: an item they write to the hub
+   after `provision` copied the history never reaches the leaf, because the regular feed skips
+   items of identities homed there. Then:
+   - install the leaf as in [On the leaf host](#on-the-leaf-host) and run `provision`, which copies
+     the WSL2 identities' history from the hub;
    - run `attach` on the hub once more;
    - run `cpeer init --leaf` for each homed identity. Windows processes reach the leaf at
-     `127.0.0.1:4222` through WSL2's localhost forwarding (see [wsl2.md](wsl2.md)).
+     `127.0.0.1:4222` through WSL2's localhost forwarding (see [wsl2.md](wsl2.md));
+   - start the processes again.
 7. Check `cpeer admin leaf status` on both sides.
 
 On first contact, the leaf receives the hub's history (up to 30 days), and the homed agents'

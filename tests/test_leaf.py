@@ -325,6 +325,35 @@ async def test_status_flags_a_stalled_source_and_looks_behind_the_ingress():
     assert any("$JS.leaf-a.API" in what for what, _ in by["CPEER_MSG"].links)  # behind the ingress
 
 
+async def test_status_reports_ingress_an_observer_cannot_read_without_failing():
+    """An observer may read the main streams, not the ingress streams or the domain: unknown, not broken."""
+    asked: list[str] = []
+
+    class FakeNC:
+        async def request(self, subject, payload, timeout):
+            asked.append(subject)
+            name = subject.rsplit(".", 1)[-1]
+            if subject == "$JS.API.INFO" or name.startswith("IN_"):
+                raise TimeoutError
+            src = {"name": f"IN_leaf-a_{name}", "lag": 0, "active": 1}
+            return type(
+                "M", (), {"data": json.dumps({"state": {"messages": 1}, "sources": [src]}).encode()}
+            )()
+
+    domain, report = await leaf.status(FakeNC(), samples=2, interval=0)
+    assert domain is None
+    assert all(item.ok for item in report), [item.links for item in report]
+    assert any(state == leaf.UNREADABLE for _, state in report[0].links)
+    assert asked.count("$JS.API.STREAM.INFO.IN_leaf-a_CPEER_MSG") == 1  # not asked again
+
+    class DownNC:
+        async def request(self, subject, payload, timeout):
+            raise TimeoutError
+
+    _, report = await leaf.status(DownNC(), samples=1)
+    assert not any(item.ok for item in report)
+
+
 @pytest.fixture
 def hub(tmp_path):
     """A throwaway hub directory: a copy of deploy/ with gen-auth.sh and gen-tls.sh run."""

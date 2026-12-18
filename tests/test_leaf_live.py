@@ -27,6 +27,7 @@ import nats
 import nats.errors
 import pytest
 from nats.js import api
+from nats.js.errors import NotFoundError
 
 from context_peer import cli, envelope, leaf
 from context_peer import handoff as handoff_module
@@ -51,8 +52,13 @@ DENIED = (nats.errors.TimeoutError, nats.errors.NoRespondersError)
 CONVERGE_SECONDS = 90
 
 
+# The container runtime's environment, taken before any fixture changes HOME and XDG_* for a test:
+# rootless podman keeps its networks and storage under them.
+RUNTIME_ENV = dict(os.environ)
+
+
 def rt(*args: str, check: bool = True) -> str:
-    out = subprocess.run([RUNTIME, *args], capture_output=True, text=True, timeout=120)
+    out = subprocess.run([RUNTIME, *args], capture_output=True, text=True, timeout=120, env=RUNTIME_ENV)
     if check and out.returncode != 0:
         raise RuntimeError(f"{RUNTIME} {args[0]} failed: {out.stderr.strip()}")
     return out.stdout.strip()
@@ -153,10 +159,17 @@ class Topology:
         return Config(**values)
 
     def cleanup(self) -> None:
-        for c in self.containers:
-            rt("rm", "-f", c, check=False)
-        for n in self.networks:
-            rt("network", "rm", n, check=False)
+        """Remove everything, even if one removal fails; then raise the first failure."""
+        errors: list[Exception] = []
+        for args in [("rm", "-f", c) for c in self.containers] + [
+            ("network", "rm", n) for n in self.networks
+        ]:
+            try:
+                rt(*args, check=False)
+            except (OSError, subprocess.SubprocessError) as e:
+                errors.append(e)
+        if errors:
+            raise errors[0]
 
 
 def _sh(script: Path, *args: str) -> None:
@@ -168,12 +181,15 @@ def _sh(script: Path, *args: str) -> None:
 def topo(tmp_path_factory):
     base = tmp_path_factory.mktemp("leaf-live")
     # Module fixtures run before the per-test state isolation: keep every local state here.
-    saved = {k: os.environ.get(k) for k in ("CPEER_STATE_DIR", "CPEER_CONFIG")}
+    saved = {k: os.environ.get(k) for k in ("CPEER_STATE_DIR", "CPEER_CONFIG", "CPEER_HUMAN_DIR")}
     os.environ["CPEER_STATE_DIR"] = str(base / "state")
     os.environ["CPEER_CONFIG"] = str(base / "no-config.toml")
     t = Topology(base, uuid.uuid4().hex[:8])
+    os.environ["CPEER_HUMAN_DIR"] = str(t.hub_dir / "human")  # gen-auth.sh and leaf create write here
     try:
-        shutil.copytree(DEPLOY, t.hub_dir, ignore=shutil.ignore_patterns("*.pem", "auth.conf", "secrets"))
+        # Never copy local material: generated secrets, or a real deployment's leaf records.
+        ignore = shutil.ignore_patterns("*.pem", "auth.conf", "secrets", "leaves", "human")
+        shutil.copytree(DEPLOY, t.hub_dir, ignore=ignore)
         _sh(t.hub_dir / "gen-auth.sh", "claude", "codex", "aider", "gemini", "--observer", "tiamos")
         _sh(t.hub_dir / "gen-tls.sh", "--ip", "127.0.0.1", "--dns", t.hub, "human", "claude")
         for name, users in (("a", ["codex", "aider", "tiamos"]), ("b", ["gemini"])):
@@ -231,13 +247,15 @@ def topo(tmp_path_factory):
         asyncio.run(wait_healthy(t))
         yield t
     finally:
-        if os.environ.get("CPEER_TEST_LEAF_KEEP") != "1":  # keep for debugging; remove by hand
-            t.cleanup()
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        try:
+            if os.environ.get("CPEER_TEST_LEAF_KEEP") != "1":  # keep for debugging; remove by hand
+                t.cleanup()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 async def wait_healthy(t: Topology, timeout: float = 60) -> None:
@@ -296,15 +314,16 @@ async def close(ps: dict[str, Peer]) -> None:
 
 async def collect(peer: Peer, project: str, want: int, got: list | None = None) -> list[dict]:
     """Read (and ack) the inbox until `want` distinct messages of `project` arrived, or time out.
+    Every delivery is returned, repeats included, so callers can assert exactly-once delivery.
     Messages of other projects are acked too, so earlier tests cannot fill the unread window."""
-    seen = {m["id"]: m for m in got or []}
+    deliveries = list(got or [])
     deadline = time.time() + CONVERGE_SECONDS
-    while len(seen) < want and time.time() < deadline:
+    while len({m["id"] for m in deliveries}) < want and time.time() < deadline:
         for m in await peer.inbox(wait=1, limit=500):
             await peer.ack(m["id"])
             if m["project"] == project:
-                seen.setdefault(m["id"], m)
-    return list(seen.values())
+                deliveries.append(m)
+    return deliveries
 
 
 async def stream_ids(peer: Peer, stream: str, filt: str) -> list[str]:
@@ -313,7 +332,7 @@ async def stream_ids(peer: Peer, stream: str, filt: str) -> list[str]:
     while True:
         try:
             m = await peer.js.get_msg(stream, seq=seq, subject=filt, next=True)
-        except Exception:  # noqa: BLE001 - no more messages
+        except NotFoundError:  # no more messages; any other error fails the test
             return ids
         ids.append((m.headers or {}).get("Nats-Msg-Id") or m.subject)
         seq = m.seq + 1
@@ -419,6 +438,13 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
             assert (await ps[reader].handoff_latest(project))[0] == newest, reader
         # Every node holds the same messages of this project, each exactly once.
         filt = f"{envelope.SUBJECT_PREFIX}.{project}.>"
+        expected = {*bulk, from_hub["id"], from_b["id"]}
+
+        async def complete(u: str) -> bool:
+            return set(await stream_ids(ps[u], STREAM, filt)) >= expected
+
+        for u in ("claude", "codex", "gemini"):
+            await _until(lambda u=u: complete(u), f"every message of the project on {u}'s node")
         views = {u: await stream_ids(ps[u], STREAM, filt) for u in ("claude", "codex", "gemini")}
         assert len(views["claude"]) == len(set(views["claude"])) == 153
         for u in ("codex", "gemini"):
@@ -526,6 +552,7 @@ async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back
     pre_handoff = await ps["gemini"].handoff_write(project, handoff_module.TEMPLATE)
     decision = await ps["gemini"].decision_add(project, "before-the-loss", "kept")
     assert sorted(m["id"] for m in await collect(ps["claude"], project, 5)) == sorted(pre)
+    old_last = {s: (await ps["gemini"].js.stream_info(s)).state.last_seq for s in (STREAM, "KV_CPEER_LOG")}
     await close(ps)
     c, d = topo.leaf_container("b"), topo.leaf_dirs["b"]
     rt("rm", "-f", c)
@@ -552,6 +579,10 @@ async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back
     await wait_healthy(topo, timeout=CONVERGE_SECONDS)
     ps = await peers(topo, project, "claude", "gemini")
     try:
+        # The recreated streams start above every sequence the hub remembers of the lost copy, so
+        # the hub never skips the new copy's first items (however much history it holds).
+        for s, last in old_last.items():
+            assert (await ps["gemini"].js.stream_info(s)).state.first_seq > last, s
         # History is back on the new leaf.
         assert (await ps["gemini"].handoff_latest(project))[0] == pre_handoff
         assert [x["key"] for x in await ps["gemini"].decision_list(project)] == [decision]
@@ -842,6 +873,12 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
             return bool(await stream_ids(ps["claude"], ingress, forged))
 
         await _until(delivered, "the rogue's delivery in the ingress stream")
+        presence_ingress = leaf.ingress_stream("leaf-a", "KV_CPEER_PRESENCE")
+
+        async def presence_delivered() -> bool:
+            return bool(await stream_ids(ps["claude"], presence_ingress, "$KV.CPEER_PRESENCE.claude"))
+
+        await _until(presence_delivered, "the rogue's presence record in its ingress stream")
         await _until(lambda: _has(ps["claude"], own), "leaf a's own writer subject on the hub")
         await asyncio.sleep(2)
         assert await stream_ids(ps["claude"], STREAM, forged) == []

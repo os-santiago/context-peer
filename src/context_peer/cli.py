@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import random
 import shlex
 import shutil
@@ -115,14 +116,20 @@ def cmd_init(args: argparse.Namespace) -> int:
         "trusted_keys": args.trusted_keys,
     }
     dropped: tuple[str, ...] = ()
-    if args.leaf:
+    if args.leaf is not None:
         # A local leaf node: plain nats:// on loopback, writes to the hub's buckets via its domain.
         if clash := [k for k in ("server", "tls_ca", "tls_cert", "tls_key") if overrides[k]]:
             raise CpeerError(f"--leaf sets the connection; do not pass {', '.join(clash)} as well")
+        if env := [v for v in ("CPEER_TLS_CA", "CPEER_TLS_CERT", "CPEER_TLS_KEY") if os.environ.get(v)]:
+            raise CpeerError(f"--leaf sets the connection: unset {', '.join(env)} in this environment first")
         overrides.update(server=leaf.check_local_url(args.leaf), hub_domain=leaf.HUB_DOMAIN)
         dropped = ("tls_ca", "tls_cert", "tls_key")
     elif args.server or args.bundle:
         dropped = ("hub_domain",)  # a new connection that is not a leaf: writes go to it directly
+        if os.environ.get("CPEER_HUB_DOMAIN"):
+            raise CpeerError(
+                "CPEER_HUB_DOMAIN is set but this is a direct connection: unset it (or use --leaf)"
+            )
     if args.bundle:
         clash = [
             k
@@ -255,7 +262,7 @@ def cmd_leaf(args: argparse.Namespace) -> int:
     async def run(peer: Peer) -> int:
         if args.leaf_cmd == "status":
             domain, report = await leaf.status(peer.nc)
-            print(f"JetStream domain: {domain or 'none'}")
+            print(f"JetStream domain: {domain or 'none (or not readable with this identity)'}")
             for item in report:
                 print(f"{'ok' if item.ok else 'PROBLEM'} {item.stream}: {item.messages} messages")
                 for what, state in item.links:

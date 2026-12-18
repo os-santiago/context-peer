@@ -1248,13 +1248,14 @@ class Peer:
                 out.append((found[0], key, found[1]))
         return sorted(out)
 
-    async def _log_first(self, key: str, author: str) -> tuple[int, dict[str, Any]] | bool:
+    async def _log_first(self, key: str, author: str) -> tuple[int, dict[str, Any]] | bool | None:
         """The first verified entry stored under a log key, as (revision, doc).
 
         A log key is written once by its author. A hub with leaf nodes keeps every copy stored under
         a key (replication must never refuse an item), so junk can sit before or after the genuine
         entry: readers take the oldest one that verifies, and the signature binds it to the key.
-        Returns False when nothing is stored under the key, True when nothing stored there verifies."""
+        Returns False when nothing is stored under the key, True when nothing stored there verifies,
+        and None when LOG_COPIES_MAX copies were examined without a verified one (undecided)."""
         subject = f"$KV.{LOG_BUCKET}.{key}"
         seq = 1
         seen = False
@@ -1275,7 +1276,8 @@ class Peer:
             if isinstance(doc["content"], str):
                 return int(msg.seq), doc
             self._reject("malformed document")
-        return seen
+        self._reject("too many copies under a log key")
+        return None
 
     async def handoff_get(self, key: str) -> str:
         """The handoff stored under exactly this key (for example from a handoff-ready message's
@@ -1289,6 +1291,11 @@ class Peer:
             raise ValidationError("invalid handoff key: expected <project>.handoff.<UTC>.<agent>")
         await self._kv(LOG_BUCKET)
         found = await self._log_first(key, match.group(1))
+        if found is None:
+            raise CpeerError(
+                f"more than {LOG_COPIES_MAX} unverifiable copies are stored under that key before any "
+                "verified one; it cannot be read (ask the operator to check the log stream)"
+            )
         if found is False:
             raise NotFoundError("no handoff under that key")
         if found is True:
@@ -1301,7 +1308,14 @@ class Peer:
         entries = await self._log_entries(project, "handoff")
         if not entries:
             raise NotFoundError(f"no verified handoff for project {project!r}")
-        _, key, doc = max(entries, key=lambda e: (_parse_ts(e[2]["ts"]), e[1]))
+        ranked = []
+        for entry in entries:  # a signed but impossible timestamp drops that entry, never the read
+            when = self._guard(_parse_ts, entry[2]["ts"])
+            if when is not None:
+                ranked.append((when, entry[1], entry[2]))
+        if not ranked:
+            raise NotFoundError(f"no verified handoff for project {project!r}")
+        _, key, doc = max(ranked, key=lambda e: (e[0], e[1]))
         return key, doc["content"]
 
     async def decision_add(self, project: str, slug: str, text: str) -> str:
