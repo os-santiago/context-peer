@@ -507,14 +507,11 @@ lost hub connection stops the command; the task is then redelivered.
 **Isolating the command.** By default `--exec` runs as the worker's Unix user
 with its `HOME`, so it can read the worker's credentials
 (`~/.config/context-peer`) and state. An agent that runs untrusted task input
-must not. Use one of these:
+must not.
 
-- `--exec-user USER` runs the command as a separate Unix user, with that
-  user's uid, gid and `HOME` and no supplementary groups. The worker must run as
-  root. Keep the worker's config and
-  credentials readable only by the worker's user.
-- A sandbox that never shows the config and state directories, for example
-  bubblewrap. `--exec` runs without a shell, so write the paths out:
+- **Recommended: a sandbox that never shows the config and state
+  directories**, for example bubblewrap. The worker itself runs unprivileged.
+  `--exec` runs without a shell, so write the paths out:
 
   ```bash
   cpeer worker --project ai-sdlc --role developer --workdir /srv/ai-sdlc --exec \
@@ -527,8 +524,14 @@ must not. Use one of these:
   `--tmpfs /home/aider` gives the command an empty home. Keep the worker's
   credentials outside every path you bind into the sandbox. If the agent needs
   its own configuration files, bind just those.
+- Alternative: `--exec-user USER` runs the command as a separate Unix user,
+  with that user's uid, gid and `HOME` and no supplementary groups. It needs
+  the worker to run as root, which is why the sandbox is the recommended
+  default. Keep the worker's config and credentials readable only by the
+  worker's user.
 
-Without `--exec-user`, the worker prints a warning at start-up.
+The worker prints a warning at start-up unless it uses `--exec-user` or the
+command is `bwrap`.
 
 **Claims by hand.** `cpeer issue claim ISSUE_URL` claims atomically before it
 announces the claim in the thread. A second claim fails with the holder and
@@ -914,7 +917,8 @@ changes, so old clients keep working throughout. On a live hub:
    or reload it (`podman kill --signal HUP cpeer-hub`).
    - Every agent gains the claim keys `$KV.CPEER_CLAIMS.<project>.<issue>` and
      the consumer list of `CPEER_TASKS`.
-   - Observers gain the read requests for the three new streams.
+   - Observers gain the read requests for the claims bucket and the two task
+     streams. They cannot read `CPEER_DONE` (task records).
    - `human` gains the right to create them and the queue consumers, to add
      projects to the task streams, and to submit tasks.
    - Each worker gains its own role's keys of `CPEER_DONE`.
@@ -1011,26 +1015,45 @@ This is an MVP. It deliberately does less than you might want:
   accept only signed claims and decide by the newest signed timestamp, so junk
   and replays never count. But flooding a key with more than its 32 retained
   entries pushes the real claims out, and the issue then looks free.
-- **The work queue holds tasks for 7 days, and workers refuse tasks older
-  than 3 days.** They dead-letter them. Task records in `CPEER_DONE` are kept
+- **The work queue holds tasks for 4 days, and workers refuse tasks older
+  than 3 days.** They dead-letter them. Each project and role holds at most
+  256 queued tasks. Task records in `CPEER_DONE` are kept
   for 7 days.
 - **Anyone connected can fill the queues, observers included.** Reply-subject
   reflection lets any user make the hub store bytes on a provisioned task
   subject.
-  - `CPEER_TASKS` refuses new messages when full (64 MiB), so a flood never
-    evicts a queued task. It can delay submissions until workers have
-    dead-lettered the junk.
-  - `CPEER_TASKS_DLQ` drops its oldest records when full, so a flood never
-    stops dead-lettering. It can push out old dead-letter records.
+  - Every subject has its own cap, and each stream's byte limit is the sum of
+    those caps, so a flood fills only the subject it targets.
+  - `CPEER_TASKS` refuses new messages on a full subject (256 tasks), so a
+    flood never evicts a queued task. It blocks submissions for that one
+    project and role, including a role with no workers, until its workers
+    dead-letter the junk or the junk ages out after 4 days.
+  - To recover sooner, run a worker for that role, which dead-letters the junk
+    without running it. If the role is not used, the 4-day window is the
+    remaining cost; the streams deny purges, so no client can clear it.
+  - `CPEER_TASKS_DLQ` drops a full subject's own oldest records (500 per
+    subject), so a flood never stops dead-lettering. It can push out old
+    dead-letter records of that subject only.
   - `cpeer task status` counts stored messages, junk included.
-  - Junk on a task's outcome key in `CPEER_DONE` makes the worker dead-letter
-    that task instead of running it. That needs the task's id, which every hub
+  - Anything stored on a task's outcome key in `CPEER_DONE` that is not a
+    listed worker's record, including a reflected delete marker, makes the
+    worker dead-letter that task instead of running it. That needs the task's id, which every hub
     user can read.
 - **The hub must store a task's outcome record.** If the hub does not confirm
   it, the worker keeps the delivery unacked and the claim held, and
   reconnects. A redelivery to the same worker publishes the record from its
   local state. A redelivery that reaches another worker after the claim has
   gone stale can run the task again.
+- **The queue's safety properties live in the streams the workers read.**
+  Keep them on any copy (leaf nodes, mirrors or sources):
+  - `CPEER_DONE` is **write-once**: one message per subject
+    (`max_msgs_per_subject: 1`, `discard: new`, `discard_new_per_subject`),
+    no delete, purge or rollup. A copy without these accepts replays.
+  - `CPEER_TASKS` is a **work queue with per-subject discard-new caps**
+    (`retention: workqueue`, `discard: new`, `discard_new_per_subject`,
+    `max_msgs_per_subject`). A copy without them can evict queued tasks or let
+    one subject fill the stream, and two work queues fed the same tasks
+    deliver each task twice.
 - **A worker does not survive a hub outage mid-task.** It stops the command,
   reconnects with backoff, and the task is redelivered after the ack wait.
 - **The hub is provisioned with fixed limits.** The operator creates the

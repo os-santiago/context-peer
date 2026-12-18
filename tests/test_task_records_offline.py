@@ -25,6 +25,7 @@ class FakeKV:
 
     def __init__(self):
         self.data: dict[str, bytes] = {}
+        self.markers: set[str] = set()  # keys whose stored message is a KV-Operation marker
 
     async def get(self, key):
         if key not in self.data:
@@ -44,6 +45,15 @@ class FakeJS:
     async def key_value(self, bucket):
         assert bucket == records.DONE_BUCKET
         return self.kv
+
+    async def get_msg(self, stream, subject=None):
+        prefix = f"$KV.{records.DONE_BUCKET}."
+        assert stream == f"KV_{records.DONE_BUCKET}" and subject.startswith(prefix)
+        key = subject[len(prefix) :]
+        if key not in self.kv.data:
+            raise js_errors.NotFoundError()
+        headers = {"KV-Operation": "DEL"} if key in self.kv.markers else None
+        return types.SimpleNamespace(data=self.kv.data[key], headers=headers)
 
     async def stream_info(self, name, subjects_filter=None):
         assert name == f"KV_{records.DONE_BUCKET}" and subjects_filter.endswith(".*")
@@ -449,3 +459,37 @@ def test_takeover_staleness_is_measured_on_this_processes_clock(monkeypatch):
 
 async def _noop():
     return None
+
+
+async def test_a_delete_marker_on_the_outcome_key_squats_it(hub):
+    """A KV delete marker reflected onto a done key must not read as "no outcome": the KV layer
+    reports it as a missing key, so records read the raw stored message instead."""
+    kv, peers = hub
+    mine = records.TaskRecords(peers["peer"], "p", "developer", {"peer"})
+    key = f"p.developer.{TASK_ID}.done"
+    kv.data[key] = b""
+    kv.markers.add(key)
+    assert await mine.outcome(TASK_ID) == ("squatted", None)
+    # Even a marker carrying a valid listed worker's record as payload is a marker, not a record.
+    tid = str(uuid.uuid4())
+    other = records.TaskRecords(peers["peer"], "p", "developer", {"peer"})
+    assert await other.mark(tid, "completed") == "written"
+    kv.markers.add(f"p.developer.{tid}.done")
+    assert await mine.outcome(tid) == ("squatted", None)
+    assert await mine.mark(TASK_ID, "completed") == "squatted"
+
+
+async def test_an_outcome_the_hub_does_not_hold_is_never_taken_as_stored(run_harness, monkeypatch):
+    """Only "written" or "done" count as stored; "squatted" and "none" keep the delivery unacked."""
+    w, kv, peers, log, task, verified = run_harness
+    for state in ("squatted", "none"):
+
+        async def mark(*a, _state=state, **k):
+            return _state
+
+        monkeypatch.setattr(w.records, "mark", mark)
+        assert await w._publish_outcome({"id": TASK_ID}, "completed") is False
+    msg = FakeMsg(task)
+    with pytest.raises(worker.CpeerError, match="did not store its outcome"):
+        await w._run(msg, 7, verified, "t")
+    assert msg.calls == []

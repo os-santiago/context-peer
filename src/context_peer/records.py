@@ -6,6 +6,9 @@ Keys, per project and role (hub permissions grant each worker only its own role'
 * ``<project>.<role>.<task id>.run.<n>``: one per run of the task, so run attempts are counted
   apart from deliveries.
 
+Anything stored on a key counts as taking it: a value that does not verify, and equally a delete
+or purge marker (reflected from elsewhere). Keys are read as raw stream messages for that reason.
+
 The bucket keeps exactly one value per key and refuses any later write to it, for everyone
 (``discard_new_per_subject`` with one message per subject, no delete, no purge, no rollup). So
 nothing, reflected replies included, can push a stored record out, as a long history could be
@@ -64,12 +67,17 @@ class TaskRecords:
             ) from None
 
     async def _get(self, key: str) -> bytes | None:
-        kv = await self._kv()
+        """The raw stored message on the key, read from the stream (not through the KV layer, which
+        hides delete and purge markers as "no key"). None only if nothing is stored. A stored marker
+        (``KV-Operation``) comes back as empty bytes, which never verifies: the key is taken."""
+        await self._kv()
         try:
-            entry = await kv.get(key)
-        except (js_errors.KeyNotFoundError, js_errors.KeyDeletedError, js_errors.NotFoundError):
+            raw = await self.peer.js.get_msg(f"KV_{DONE_BUCKET}", subject=f"$KV.{DONE_BUCKET}.{key}")
+        except js_errors.NotFoundError:
             return None
-        return bytes(entry.value or b"")
+        if raw.headers and any(k.lower() == "kv-operation" for k in raw.headers):
+            return b""
+        return bytes(raw.data or b"")
 
     def _verified(self, key: str, data: bytes, keys: set[str], task_id: str) -> dict[str, Any] | None:
         doc = self.peer._open_doc(DONE_BUCKET, key, data, None)

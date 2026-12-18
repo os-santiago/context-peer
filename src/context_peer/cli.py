@@ -444,10 +444,11 @@ def cmd_worker(args: argparse.Namespace, cfg: Config) -> int:
         once=args.once,
         exec_user=worker.resolve_exec_user(args.exec_user) if args.exec_user else None,
     )
-    if opts.exec_user is None:
+    if opts.exec_user is None and Path(argv[0]).name != "bwrap":
         print(
             "cpeer worker: warning: --exec runs as this user and can read this identity's credentials "
-            "and state; run it under --exec-user or a sandbox that hides them (README, 'Isolating "
+            "and state; run it in a sandbox that hides them, such as bwrap, or under --exec-user "
+            "(README, 'Isolating "
             "the command')",
             file=sys.stderr,
         )

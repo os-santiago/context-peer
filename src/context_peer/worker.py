@@ -544,7 +544,7 @@ class Worker:
             else:
                 if state != "written":
                     _log(f"warning: task {task['id']} outcome record not written: {state}")
-                return state != "squatted"
+                return state in ("written", "done")  # anything else: the hub holds no outcome
             if delay is not None:
                 await asyncio.sleep(delay)
         return False

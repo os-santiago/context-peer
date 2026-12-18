@@ -15,16 +15,21 @@ Hub layout (created by the operator with ``cpeer admin provision --queue PROJECT
 * bucket ``CPEER_DONE`` (records.py): write-once per-task outcome and run records.
 
 Storage limits. Reply-subject reflection lets any connected user, observers included, make the hub
-store bytes on a provisioned task subject. ``CPEER_TASKS`` therefore discards *new* messages when
-full: a flood can delay submissions until workers drain it (each junk message is dead-lettered),
-but it can never evict a queued task. ``CPEER_TASKS_DLQ`` discards the *oldest* records instead, so
-a flood there cannot stop workers from dead-lettering; dead-letter records are a supervision aid
-only (final outcomes live in ``CPEER_DONE``), and losing old ones under a flood is the accepted cost.
+store bytes on a provisioned task subject. Every subject therefore has its own cap
+(``max_msgs_per_subject``, small messages), and each stream's byte limit is the sum of its subjects'
+caps, so one subject can never use another's room:
 
-A task is a signed document (``signing.doc_payload`` with the stream as bucket and the subject as
-key), so a task moved to another project or role, an unsigned one, or one from a signer that is not
-an allowed submitter fails verification and is dead-lettered. Hub permissions restrict who may
-publish tasks, but cannot bind identity (reply-subject reflection reaches every subject).
+* ``CPEER_TASKS`` refuses new messages on a full subject (``discard: new`` per subject). A flood
+  never evicts a queued task, and it blocks submissions for that one project and role only, until
+  workers of that role dead-letter the junk or it ages out (4 days).
+* ``CPEER_TASKS_DLQ`` drops a full subject's own oldest records (``discard: old``), so a flood never
+  stops dead-lettering or touches another subject. Dead-letter records are a supervision aid only
+  (final outcomes live in ``CPEER_DONE``).
+
+Replication (for leaf nodes or mirrors): these properties hold only on the stream that enforces
+them. ``CPEER_DONE`` must stay write-once (one message per subject, discard new per subject), and
+``CPEER_TASKS`` a work queue with per-subject discard-new caps, on the copy the workers read; a
+naive source or mirror into a stream without them would accept replays and evictions.
 """
 
 from __future__ import annotations
@@ -57,10 +62,12 @@ TASK_MAX_ATTEMPTS = 5  # runs of a task (counted by signed run records, not by d
 # 15 min, so about 5 hours of deferral). The consumer's max_deliver is one more: that delivery only
 # dead-letters.
 TASK_MAX_DELIVERIES = 24
-TASK_MAX_AGE_SECONDS = 3 * 24 * 3600  # workers dead-letter older tasks (the stream keeps 7 days)
-TASKS_STREAM_MAX_AGE = 7 * 24 * 3600
+TASK_MAX_AGE_SECONDS = 3 * 24 * 3600  # workers dead-letter older tasks (the stream keeps 4 days)
+TASKS_STREAM_MAX_AGE = 4 * 24 * 3600  # a day past the acceptance window: bounds junk on a subject
 DLQ_MAX_AGE = 30 * 24 * 3600
-STREAM_MAX_BYTES = 64 * 1024 * 1024
+QUEUE_MSG_MAX = 16 * 1024  # a signed task or dead-letter record is a few KiB at most
+TASKS_PER_SUBJECT = 256  # queued tasks per project and role
+DLQ_PER_SUBJECT = 500  # dead-letter records kept per project and role (and advisories per consumer)
 DLQ_SCAN_MAX = 5000  # newest dead-letter stream entries read by ``task dlq`` (bounds a flood)
 TASK_NOTE_MAX = 2000
 PREVIEW_MAX = 300
@@ -136,17 +143,29 @@ def _subjects(projects: list[str]) -> tuple[list[str], list[str]]:
     )
 
 
-def _stream_configs(projects: list[str]) -> list[api.StreamConfig]:
+def _limits(subjects: int, per_subject: int) -> dict[str, Any]:
+    """Per-subject caps that keep one subject from using another's room. The stream's byte limit
+    is the sum of its subjects' caps (with overhead), so it is never reached before a subject cap."""
+    return {
+        "max_msg_size": QUEUE_MSG_MAX,
+        "max_msgs_per_subject": per_subject,
+        "max_bytes": max(1, subjects) * per_subject * (QUEUE_MSG_MAX + 1024),
+    }
+
+
+def _stream_configs(
+    projects: list[str], extra: tuple[list[str], list[str]] = ([], [])
+) -> list[api.StreamConfig]:
     task_subjects, dlq_subjects = _subjects(projects)
+    task_subjects = list(dict.fromkeys([*extra[0], *task_subjects]))
+    dlq_subjects = list(dict.fromkeys([*extra[1], *dlq_subjects]))
     common = {
         "storage": api.StorageType.FILE,
-        "max_msg_size": 64 * 1024,
         "duplicate_window": 120,
         "allow_direct": True,
         "allow_rollup_hdrs": False,
         "deny_delete": True,
         "deny_purge": True,
-        "max_bytes": STREAM_MAX_BYTES,
     }
     return [
         api.StreamConfig(
@@ -155,7 +174,11 @@ def _stream_configs(projects: list[str]) -> list[api.StreamConfig]:
             subjects=task_subjects,
             retention=api.RetentionPolicy.WORK_QUEUE,
             max_age=TASKS_STREAM_MAX_AGE,
-            discard=api.DiscardPolicy.NEW,  # a flood never evicts a queued task (module docstring)
+            # A full subject refuses new messages: a flood never evicts a queued task, and fills
+            # only its own subject (module docstring).
+            discard=api.DiscardPolicy.NEW,
+            discard_new_per_subject=True,
+            **_limits(len(task_subjects), TASKS_PER_SUBJECT),
             **common,
         ),
         api.StreamConfig(
@@ -164,23 +187,59 @@ def _stream_configs(projects: list[str]) -> list[api.StreamConfig]:
             subjects=dlq_subjects,
             retention=api.RetentionPolicy.LIMITS,
             max_age=DLQ_MAX_AGE,
-            discard=api.DiscardPolicy.OLD,  # a flood never blocks dead-lettering (module docstring)
+            # A full subject drops its own oldest records: a flood never blocks dead-lettering and
+            # never pushes out another subject's records (module docstring).
+            discard=api.DiscardPolicy.OLD,
+            **_limits(len(dlq_subjects), DLQ_PER_SUBJECT),
             **common,
         ),
     ]
 
 
+_COMPARED = (
+    "subjects",
+    "discard",
+    "discard_new_per_subject",
+    "max_msgs_per_subject",
+    "max_bytes",
+    "max_msg_size",
+    "max_age",
+)
+
+
+async def _existing_projects(peer: Any) -> set[str]:
+    """Projects the queue already serves: from the task stream's explicit subjects and from the
+    consumers' names, so provisioning one project never drops another (earlier builds used a
+    wildcard subject, which named no project)."""
+    found: set[str] = set()
+    try:
+        info = await peer.js.stream_info(TASKS_STREAM)
+    except js_errors.NotFoundError:
+        return found
+    found |= {w[0] for s in info.config.subjects or [] if (w := parse_subject(s))}
+    offset = 0
+    while True:
+        page = await peer._admin(peer.js.consumers_info(TASKS_STREAM, offset=offset), TASKS_STREAM)
+        if not page:
+            break
+        offset += len(page)
+        found |= {m.group(1) for c in page if (m := CONSUMER_RE.fullmatch(c.name))}
+    return found
+
+
 async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK_ACK_WAIT) -> dict[str, str]:
     """Create the task streams, the done bucket and one consumer per (project, role). Idempotent.
-    An existing stream gets the projects' subjects added (subjects of other projects are kept, the
-    wildcard of earlier versions is replaced) and the current discard policy; consumers are never
-    changed except an outdated delivery budget."""
+    Projects the queue already serves are kept (see _existing_projects); an existing stream gets
+    the subjects and limits of this version (the wildcard of earlier builds is replaced). Consumers
+    are never changed except an outdated delivery budget."""
     from .records import DONE_BUCKET, DONE_MAX_AGE_SECONDS
 
     result: dict[str, str] = {}
     for project in projects:
         check_project(project)
-    for config in _stream_configs(projects):
+    known = sorted(await _existing_projects(peer) - set(projects))
+    all_projects = [*projects, *known]
+    for config in _stream_configs(all_projects):
         try:
             info = await peer.js.stream_info(config.name)
         except js_errors.NotFoundError:
@@ -190,10 +249,15 @@ async def provision_queue(peer: Any, projects: list[str], ack_wait: float = TASK
         current = info.config
         keep = [s for s in current.subjects or [] if "*" not in s and ">" not in s]
         subjects = list(dict.fromkeys([*keep, *config.subjects]))
-        if subjects == list(current.subjects or []) and current.discard == config.discard:
+        task_like = config.name == TASKS_STREAM
+        wanted = _stream_configs(all_projects, (subjects, []) if task_like else ([], subjects))[
+            0 if task_like else 1
+        ]
+        if all(getattr(current, f) == getattr(wanted, f) for f in _COMPARED):
             result[config.name] = "exists"
             continue
-        current.subjects, current.discard = subjects, config.discard
+        for f in _COMPARED:
+            setattr(current, f, getattr(wanted, f))
         await peer._admin(peer.js.update_stream(current), config.name)
         result[config.name] = "updated"
     try:

@@ -420,8 +420,61 @@ async def test_a_reflection_flood_cannot_evict_queued_tasks(hub):
     await asyncio.sleep(0.5)
     info = await claude.js.stream_info(tasks.TASKS_STREAM, subjects_filter=junk)
     assert not info.state.subjects
-    assert info.config.discard == api.DiscardPolicy.NEW
-    assert info.config.max_bytes == tasks.STREAM_MAX_BYTES
+    assert info.config.discard == api.DiscardPolicy.NEW and info.config.discard_new_per_subject
+    assert info.config.max_msgs_per_subject == tasks.TASKS_PER_SUBJECT
     assert (await claude.js.get_msg(tasks.TASKS_STREAM, seq=task["seq"])).subject == tasks.task_subject(
         PROJECT, "reviewer"
     )
+
+
+async def test_a_delete_marker_reflected_onto_the_outcome_key_squats_it(hub, tmp_path):
+    """Re-audit p4: a plain agent stores a KV delete marker where it may write and reflects a direct
+    get of it onto a task's outcome key. The KV layer reads a delete marker as "no key", so the task
+    looked unfinished, and the worker's own outcome write then failed silently (a replay could run
+    again). Now any stored message, marker included, takes the key: the task is dead-lettered and
+    never run."""
+    claude, codex = hub["claude"], hub["codex"]
+    task = await tasks.submit(claude, project=PROJECT, role="developer", issue=issue(number()), note="p4")
+    key = f"$KV.{DONE_BUCKET}.{PROJECT}.developer.{task['id']}.done"
+    stash = f"zz{number()}.{number()}"
+    await claude.js.publish(f"$KV.{CLAIMS_BUCKET}.{stash}", b"", headers={"KV-Operation": "DEL"})
+    await claude.nc.publish(
+        f"$JS.API.DIRECT.GET.KV_{CLAIMS_BUCKET}.$KV.{CLAIMS_BUCKET}.{stash}", b"", reply=key
+    )
+    await claude.nc.flush()
+    await asyncio.sleep(0.5)
+    stored = await codex.js.stream_info(f"KV_{DONE_BUCKET}", subjects_filter=key)
+    assert stored.state.subjects == {key: 1}  # the marker landed
+    assert await records(codex).outcome(task["id"]) == ("squatted", None)
+    count = tmp_path / "runs"
+
+    async def dead_lettered(w):
+        return any(
+            e["task"] and e["task"]["id"] == task["id"] for e in await tasks.dlq_entries(codex, PROJECT)
+        )
+
+    await run_worker(codex, dead_lettered, argv=counting_cmd(count))
+    assert runs(count) == 0
+
+
+async def test_one_flooded_subject_cannot_block_the_others(hub):
+    """Re-audit p3: the observer filled one role's subject (no worker) until the whole stream was
+    full, and every submission of every project failed. Now each subject has its own cap: the flood
+    stops at that subject's cap, and the other subjects keep accepting tasks. Provisioning a second
+    project also keeps the first one's subjects."""
+    obs, claude, human = hub[OBSERVER], hub["claude"], hub["human"]
+    other = f"fill-{number()}"
+    result = await human.provision(["claude", "codex"], [other])
+    assert result[tasks.TASKS_STREAM] in ("updated", "exists")
+    target = tasks.task_subject(other, "auditor")
+    for _ in range(tasks.TASKS_PER_SUBJECT + 100):
+        await obs.nc.publish(f"$JS.API.STREAM.INFO.{tasks.TASKS_STREAM}", b"", reply=target)
+    await obs.nc.flush()
+    await asyncio.sleep(1)
+    info = await claude.js.stream_info(tasks.TASKS_STREAM, subjects_filter=target)
+    assert info.state.subjects == {target: tasks.TASKS_PER_SUBJECT}  # capped, the rest refused
+    assert tasks.task_subject(PROJECT, "developer") in info.config.subjects  # the first project kept
+    task = await tasks.submit(
+        claude, project=PROJECT, role="reviewer", issue=issue(number()), note="after flood"
+    )
+    assert task["seq"] > 0

@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sys
+import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -511,3 +512,45 @@ def test_task_dlq_limit_must_be_positive(tmp_path, capsys, monkeypatch):
     with pytest.raises(SystemExit):
         cli.main(["--config", str(agent_config(tmp_path)), "task", "dlq", "--limit", "0"])
     assert "at least 1" in capsys.readouterr().err
+
+
+async def test_provisioning_one_project_keeps_the_projects_the_queue_already_serves():
+    """Re-audit: an earlier build's stream had a wildcard subject; provisioning project b must not
+    narrow it to b alone (project a, known from its consumers, keeps its subjects)."""
+    import nats.js.errors as js_errors
+    from nats.js import api as js_api
+
+    updated, created = {}, {}
+
+    class JS:
+        async def stream_info(self, name, subjects_filter=None):
+            if name == f"KV_{records.DONE_BUCKET}":
+                return object()
+            subjects = ["cpeer.tasks.*.*"] if name == tasks.TASKS_STREAM else ["cpeer.tasks.dlq.*.*"]
+            return types.SimpleNamespace(config=js_api.StreamConfig(name=name, subjects=subjects))
+
+        async def consumers_info(self, stream, offset=0):
+            names = [tasks.consumer_name("a", r) for r in tasks.ROLES]
+            return [types.SimpleNamespace(name=n) for n in names] if offset == 0 else []
+
+        async def update_stream(self, config):
+            updated[config.name] = config
+
+        async def consumer_info(self, stream, name):
+            raise js_errors.NotFoundError()
+
+        async def add_consumer(self, stream, config):
+            created[config.durable_name] = config
+
+    async def admin(op, what):
+        return await op
+
+    peer = types.SimpleNamespace(js=JS(), _admin=admin)
+    await tasks.provision_queue(peer, ["b"])
+    subjects = updated[tasks.TASKS_STREAM].subjects
+    assert {tasks.task_subject(p, r) for p in "ab" for r in tasks.ROLES} == set(subjects)
+    cfg = updated[tasks.TASKS_STREAM]
+    assert cfg.discard_new_per_subject and cfg.max_msgs_per_subject == tasks.TASKS_PER_SUBJECT
+    assert cfg.max_bytes >= len(subjects) * tasks.TASKS_PER_SUBJECT * tasks.QUEUE_MSG_MAX
+    assert tasks.advisory_subject("a", "developer") in updated[tasks.DLQ_STREAM].subjects
+    assert set(created) == {tasks.consumer_name("b", r) for r in tasks.ROLES}  # a has its own already
