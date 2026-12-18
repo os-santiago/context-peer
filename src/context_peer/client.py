@@ -299,6 +299,7 @@ class Peer:
         self._presence_lock = asyncio.Lock()
         self._observations = {key: _Observation() for key in ("presence", "messages")}
         self._observe_locks = {key: asyncio.Lock() for key in self._observations}
+        self.unsafe_pid: int | None = None
         self.pulls_ok = 0  # successful pulls on this connection (reconnect backoff resets only then)
 
     # -- connection ---------------------------------------------------------------

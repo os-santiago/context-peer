@@ -75,10 +75,49 @@ async def feed(proc, payload):
         proc.stdin.close()
 
 
+@dataclass
+class Child:
+    proc: asyncio.subprocess.Process | None = None
+    grace_expired: bool = False
+
+
+@asynccontextmanager
+async def guard_child(peer, env, owner=None):
+    """Check the leader even when monitoring or cleanup raises. Never retry an unsafe session."""
+    child = Child()
+    try:
+        yield child
+    finally:
+        if child.proc is not None and (child.grace_expired or child.proc.returncode is None):
+            # Latch before any fallible state or hub writes. Even a disconnect during
+            # teardown must not send this process back through the reconnect loop.
+            peer.unsafe_pid = child.proc.pid
+            reason = f"child-exit-unconfirmed pid={peer.unsafe_pid}"
+            print(f"cpeer: {reason}", file=sys.stderr, flush=True)
+            if owner is not None:
+                try:
+                    peer.state.fail_exec(env["id"], owner)
+                except Exception as exc:
+                    print(f"warning: cannot disable retries: {type(exc).__name__}", file=sys.stderr)
+            try:
+                async with asyncio.timeout(5):
+                    await peer.send(
+                        to=env["from"],
+                        thread=env["thread"],
+                        project=env["project"],
+                        type="blocked",
+                        body=f"{env['id']}: {reason}",
+                        reply_to=env["id"] if owner is not None else None,
+                    )
+            except Exception as exc:
+                print(f"warning: blocked post failed: {type(exc).__name__}", file=sys.stderr)
+            raise CpeerError(reason)
+
+
 KILL_GRACE = 2.0
 
 
-async def finish_group(proc, reader) -> bool:
+async def finish_group(proc, reader, child: Child | None = None) -> None:
     """Kill descendants even after leader exit, then drain buffered diagnostics briefly."""
     try:
         with suppress(ProcessLookupError, PermissionError):
@@ -86,10 +125,11 @@ async def finish_group(proc, reader) -> bool:
         try:
             await asyncio.wait_for(leader_exit(proc), timeout=KILL_GRACE)
         except TimeoutError:
-            return False
+            if child is not None:
+                child.grace_expired = True
+            raise CpeerError(f"child-exit-unconfirmed pid={proc.pid}") from None
         with suppress(TimeoutError):
             await asyncio.wait_for(reader, timeout=0.2)
-        return True
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)

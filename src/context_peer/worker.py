@@ -60,7 +60,6 @@ CONFLICT_DELAY = 60.0  # first nak delay for an issue claimed by someone else; d
 RETRY_DELAY = 30.0  # nak delay after a failed run
 MAX_DELAY = 900.0
 TERMINATE_GRACE = 10.0
-EXIT_UNCONFIRMED = "command exit unconfirmed after SIGKILL"
 HEARTBEAT_FAILURES_MAX = 3
 MARK_RETRY_DELAYS = (1.0, 3.0)  # retries of an unconfirmed outcome record write
 
@@ -106,14 +105,16 @@ def exec_env(env: dict[str, str], user: ExecUser | None) -> dict[str, str]:
     return {**env, "HOME": user.home, "USER": user.name, "LOGNAME": user.name}
 
 
-async def _terminate(proc: asyncio.subprocess.Process, reader: asyncio.Task) -> bool:
+async def _terminate(
+    proc: asyncio.subprocess.Process, reader: asyncio.Task, child: rest.Child | None
+) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGTERM)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(rest.leader_exit(proc), timeout=TERMINATE_GRACE)
-    return await rest.finish_group(proc, reader)
+    await rest.finish_group(proc, reader, child)
 
 
 async def run_command(
@@ -128,6 +129,7 @@ async def run_command(
     stop: asyncio.Event,
     user: ExecUser | None = None,
     output: bytearray | None = None,
+    child: rest.Child | None = None,
 ) -> tuple[int | None, str]:
     """Run argv (no shell) with payload on stdin, in its own process group (so a stop kills every
     descendant) and, with ``user``, as that Unix user. Calls ``tick`` every ``interval`` seconds while
@@ -149,6 +151,8 @@ async def run_command(
     except OSError as exc:  # e.g. not executable or cwd not accessible for --exec-user
         return None, f"could not start the command: {exc.strerror or type(exc).__name__}"
 
+    if child is not None:
+        child.proc = proc
     reader = asyncio.create_task(rest.capture(proc.stdout, output if output is not None else bytearray()))
     feeder = asyncio.create_task(rest.feed(proc, payload))
     waiter = asyncio.create_task(rest.leader_exit(proc))
@@ -172,18 +176,12 @@ async def run_command(
                 return None, reason
 
     try:
-        result = await monitor()
+        return await monitor()
     finally:
         stopper.cancel()
         feeder.cancel()
         waiter.cancel()
-        exited = await _terminate(proc, reader)
-    if not exited:
-        if result[1].startswith("claim lost"):
-            # A stale delivery must never terminate the new owner's task.
-            return None, f"{result[1]} ({EXIT_UNCONFIRMED})"
-        return None, EXIT_UNCONFIRMED
-    return result
+        await _terminate(proc, reader, child)
 
 
 @dataclass
@@ -470,18 +468,20 @@ class Worker:
 
         started = time.monotonic()
         output = bytearray()
-        code, why = await run_command(
-            self.opts.argv,
-            json.dumps(payload, ensure_ascii=False).encode() + b"\n",
-            env=self.opts.env,
-            cwd=self.opts.cwd,
-            timeout=self.opts.exec_timeout,
-            interval=self.interval,
-            tick=tick,
-            stop=self.stop,
-            user=self.opts.exec_user,
-            output=output,
-        )
+        async with rest.guard_child(self.peer, task) as child:
+            code, why = await run_command(
+                self.opts.argv,
+                json.dumps(payload, ensure_ascii=False).encode() + b"\n",
+                env=self.opts.env,
+                cwd=self.opts.cwd,
+                timeout=self.opts.exec_timeout,
+                interval=self.interval,
+                tick=tick,
+                stop=self.stop,
+                user=self.opts.exec_user,
+                output=output,
+                child=child,
+            )
         took = int(time.monotonic() - started)
         if why == "stopped":
             await msg.nak()
@@ -495,9 +495,6 @@ class Worker:
             return f"stopped {label}: {why}"
         outcome, until = rest.classify(self.peer.cfg, code, output)
         rest.update(self.peer, outcome, until, probe=permit)
-        if why == EXIT_UNCONFIRMED:
-            # Keep the claim until expiry. Even a delayed retry could overlap this command.
-            return await self._give_up(msg, seq, task, attempt, why)
         if outcome == "usage-limit":
             await self._release(task)
             await msg.nak()

@@ -714,10 +714,13 @@ ID or secret. Omitting it scopes rest to the individual identity.
   including timeouts are transient. Inboxes have no task dead-letter queue
   and retain their normal bounded retry policy for both cases.
 * If the command leader still has no confirmed exit two seconds after the
-  SIGKILL attempt, the failure is transient for provider backoff. To prevent
-  overlapping retries, the worker dead-letters the task and lets its claim
-  expire. The listener leaves the message unread with retries exhausted.
-  Verify the process has stopped before manually resubmitting work.
+  SIGKILL attempt, or cleanup fails with the leader still running, both
+  wrappers log the PID, try to post `blocked` with `child-exit-unconfirmed`,
+  and exit with a nonzero status without acknowledging or pulling more work.
+  The worker leaves the claim to expire. The listener attempts to exhaust
+  local retries for its own lease and leaves the message unread. Another
+  process can still receive the work. Verify that the child stopped before
+  restarting the wrapper or retrying the work.
 
 ```sh
 cpeer rest --until 2030-01-01T15:40:00Z --reason manual

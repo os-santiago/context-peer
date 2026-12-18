@@ -372,6 +372,7 @@ async def _exec(
     state: LocalState,
     owner: str,
     output: bytearray | None = None,
+    child: rest.Child | None = None,
 ) -> int | None:
     """Run the handler with the verified message as JSON on stdin. Message content never reaches
     argv, the environment or a shell."""
@@ -392,13 +393,14 @@ async def _exec(
                     else {}
                 )
                 proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE, **pipes)
+                if child is not None:
+                    child.proc = proc
     except (OSError, TimeoutError, StateError) as exc:
         # Committing the launch transaction can fail after the child starts.
         if proc is not None:
             if output is not None:
                 reader = asyncio.create_task(rest.capture(proc.stdout, output))
-                if not await rest.finish_group(proc, reader):
-                    state.fail_exec(env["id"], owner)
+                await rest.finish_group(proc, reader, child)
             else:
                 with suppress(ProcessLookupError):
                     proc.kill()
@@ -417,11 +419,7 @@ async def _exec(
                     await rest.leader_exit(proc)
             finally:
                 feeder.cancel()
-                if not await rest.finish_group(proc, reader):
-                    state.fail_exec(env["id"], owner)
-                    print(
-                        f"warning: --exec exit unconfirmed for {env['id']}, retries disabled", file=sys.stderr
-                    )
+                await rest.finish_group(proc, reader, child)
     except (TimeoutError, asyncio.CancelledError) as exc:
         if output is None:
             with suppress(ProcessLookupError):
@@ -481,8 +479,8 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
                     if rest.current(peer):
                         peer.state.release_exec(env["id"], owner, unstarted=True)
                         return
-                    async with rest.refresh_work(peer, work):
-                        code = await _exec(argv, env, args.exec_timeout, peer.state, owner, output)
+                    async with rest.guard_child(peer, env, owner) as child, rest.refresh_work(peer, work):
+                        code = await _exec(argv, env, args.exec_timeout, peer.state, owner, output, child)
                     if code is None:
                         await rest.publish(peer)
                         continue
@@ -563,6 +561,8 @@ def _run_reconnecting(
         except ConfigError:
             raise  # wrong setup: retrying will not help
         except CpeerError as exc:
+            if peers and getattr(peers[0], "unsafe_pid", None) is not None:
+                return 1
             if peers and peers[0].pulls_ok:
                 delay = 1.0  # the connection worked: start the backoff again
             wait = min(delay, LISTEN_BACKOFF_MAX) * random.uniform(0.8, 1.2)  # noqa: S311 - jitter

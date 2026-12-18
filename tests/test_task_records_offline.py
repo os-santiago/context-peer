@@ -560,15 +560,82 @@ async def test_launched_usage_limit_counts_as_run(run_harness, monkeypatch):
         await w.records.record_run(TASK_ID, None, 1)
 
 
-async def test_unconfirmed_exit_blocks_retry_without_releasing_claim(run_harness, monkeypatch):
-    w, _, _, log, task, verified = run_harness
+@pytest.mark.parametrize("mode", ["heartbeat", "stale", "listen", "listen-error"])
+def test_live_child_stops_reconnect_and_redelivery(harness, monkeypatch, capsys, mode):
+    import time
+    from unittest.mock import AsyncMock, Mock
 
-    async def unconfirmed(*args, **kwargs):
-        return None, worker.EXIT_UNCONFIRMED
+    from context_peer import cli
+    from context_peer.errors import CpeerError
 
-    monkeypatch.setattr(worker, "run_command", unconfirmed)
+    w, _, _, log, task = harness
+    peer = w.peer
+    peer.presence_set = AsyncMock()
+    peer.send = AsyncMock(side_effect=CpeerError("offline"))
     msg = FakeMsg(task)
-    result = await w._run(msg, 7, verified, "t", rest.Permit())
-    assert result.startswith("dead-lettered") and "release" not in log
-    assert msg.calls == ["term"] and "post blocked" in log
-    assert (await w.records.outcome(TASK_ID))[1]["outcome"] == "dead-lettered"
+    msg.in_progress = AsyncMock(side_effect=CpeerError("heartbeat timeout"))
+    if mode == "stale":
+        msg.in_progress = AsyncMock()
+        w.claims.claim = AsyncMock(side_effect=[None, worker.ClaimConflictError("lost", {})])
+    w._run = worker.Worker._run.__get__(w)
+    w._check_consumer = AsyncMock()
+    peer.js.pull_subscribe_bind = AsyncMock()
+    sub = peer.js.pull_subscribe_bind.return_value
+    sub.fetch.side_effect = [[msg], [msg]]
+    monkeypatch.setattr(worker.Worker, "interval", 0.001)
+    monkeypatch.setattr(worker, "TERMINATE_GRACE", 0.001)
+    monkeypatch.setattr(rest, "KILL_GRACE", 0.01, raising=False)
+    monkeypatch.setattr(os, "killpg", Mock(side_effect=PermissionError))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    connections = []
+
+    async def connect(cfg, session):
+        connections.append(cfg)
+        assert len(connections) == 1, "reconnected with a live child"
+        spawn.return_value = types.SimpleNamespace(
+            pid=123, returncode=None, stdout=asyncio.StreamReader(), stdin=Mock(drain=AsyncMock())
+        )
+        return await session(peer)
+
+    monkeypatch.setattr(cli, "_with_peer", connect)
+    if mode.startswith("listen"):
+        if mode == "listen-error":
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def broken_refresh(*args):
+                try:
+                    yield
+                finally:
+                    spawn.return_value.returncode = 0  # late exit after KILL grace
+                    raise CpeerError("presence failed")
+
+            monkeypatch.setattr(rest, "refresh_work", broken_refresh)
+
+        async def batches(**kwargs):
+            yield [dict(id=k, thread="t", project="p", **{"from": "boss"}) for k in ("a", "b")]
+
+        for k in ("a", "b"):
+            peer.state.add_unread(k, "boss", time.time(), "s", b"{}")
+        peer.listen = batches
+        args = types.SimpleNamespace(
+            exec="true", exec_timeout=0.01, notify=False, timeout=None, once=True, ack=True
+        )
+        status = cli.cmd_listen(args, peer.cfg)
+        assert len(peer.state.unread()) == 2
+        monkeypatch.setattr(time, "time", lambda: 1e11)
+        assert peer.state.claim_exec("a", 1) is None
+    else:
+        status = cli._run_reconnecting(peer.cfg, lambda _: w.run())
+        sub.fetch.assert_awaited_once()
+        msg.in_progress.assert_awaited()
+        assert not msg.calls and "release" not in log
+    assert status == 1
+    spawn.assert_awaited_once()
+    peer.send.assert_awaited_once()
+    post = peer.send.await_args.kwargs
+    assert post["type"] == "blocked"
+    for text in (post["body"], capsys.readouterr().err):
+        assert "child-exit-unconfirmed" in text and "pid=123" in text

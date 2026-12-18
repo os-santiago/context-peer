@@ -8,7 +8,7 @@ import pytest
 from context_peer import rest
 from context_peer.client import Peer
 from context_peer.config import Config, load
-from context_peer.errors import ConfigError
+from context_peer.errors import ConfigError, CpeerError
 from context_peer.state import LocalState
 
 
@@ -377,31 +377,28 @@ async def test_denied_group_signals_with_live_leader(wrapper, tmp_path, monkeypa
     monkeypatch.setattr(rest, "capture", capture)
     monkeypatch.setattr(worker.os, "killpg", denied)
     monkeypatch.setattr(worker, "TERMINATE_GRACE", 0.01)
-    monkeypatch.setattr(rest, "KILL_GRACE", 0.03)
-    if wrapper == "worker":
-        async with asyncio.timeout(5):
-            code, why = await worker.run_command(
-                ["true"],
-                b"",
-                env={},
-                cwd=None,
-                timeout=0.01,
-                interval=5,
-                tick=AsyncMock(),
-                stop=asyncio.Event(),
-            )
-        assert why == worker.EXIT_UNCONFIRMED
-        assert signals == [worker.signal.SIGTERM, worker.signal.SIGKILL]
-    else:
-        with closing(LocalState("test", tmp_path)) as state:
-            state.add_unread("m", "a", time.time(), "s", b"{}")
-            owner = state.claim_exec("m", 1)
-            async with asyncio.timeout(5):
-                code = await cli._exec(["true"], {"id": "m"}, 0.01, state, owner, bytearray())
-            assert signals == [worker.signal.SIGKILL]
-            monkeypatch.setattr(time, "time", lambda: 1e11)
-            assert state.claim_exec("m", 1) is None
-    assert rest.classify(Config(), code, b"")[0] == "transient"
+    monkeypatch.setattr(rest, "KILL_GRACE", 0.03, raising=False)
+    async with asyncio.timeout(5):
+        if wrapper == "worker":
+            with pytest.raises(CpeerError, match="child-exit-unconfirmed pid=123"):
+                await worker.run_command(
+                    ["true"],
+                    b"",
+                    env={},
+                    cwd=None,
+                    timeout=0.01,
+                    interval=5,
+                    tick=AsyncMock(),
+                    stop=asyncio.Event(),
+                )
+            assert signals == [worker.signal.SIGTERM, worker.signal.SIGKILL]
+        else:
+            with closing(LocalState("test", tmp_path)) as state:
+                state.add_unread("m", "a", time.time(), "s", b"{}")
+                owner = state.claim_exec("m", 1)
+                with pytest.raises(CpeerError, match="child-exit-unconfirmed pid=123"):
+                    await cli._exec(["true"], {"id": "m"}, 0.01, state, owner, bytearray())
+                assert signals == [worker.signal.SIGKILL]
     assert proc.returncode is None and len(readers) == 1 and readers[0].cancelled()
 
 
@@ -411,5 +408,39 @@ async def test_denied_group_signal_after_leader_exit_drains_reader(monkeypatch):
 
     monkeypatch.setattr(rest.os, "killpg", denied)
     reader = asyncio.create_task(asyncio.sleep(0))
-    assert await rest.finish_group(SimpleNamespace(pid=123, returncode=0), reader)
+    await rest.finish_group(SimpleNamespace(pid=123, returncode=0), reader)
     assert reader.done() and not reader.cancelled()
+
+
+async def test_timeout_with_confirmed_term_is_transient(monkeypatch):
+    from unittest.mock import Mock
+
+    from context_peer import worker
+
+    proc = SimpleNamespace(
+        pid=123, returncode=None, stdout=asyncio.StreamReader(), stdin=Mock(drain=AsyncMock())
+    )
+    proc.stdout.feed_eof()
+
+    def terminate(pid, sig):
+        if sig == worker.signal.SIGTERM:
+            proc.returncode = -sig
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(worker.os, "killpg", terminate)
+    peer = SimpleNamespace(send=AsyncMock())
+    async with rest.guard_child(peer, {}) as child:
+        code, why = await worker.run_command(
+            ["true"],
+            b"",
+            env={},
+            cwd=None,
+            timeout=0.01,
+            interval=5,
+            tick=AsyncMock(),
+            stop=asyncio.Event(),
+            child=child,
+        )
+    assert code is None and why.startswith("timed out")
+    assert rest.classify(Config(), code, b"")[0] == "transient"
+    peer.send.assert_not_awaited()
