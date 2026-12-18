@@ -85,7 +85,10 @@ class Topology:
         self.run = run
         self.hub_dir = base / "hub"
         self.hub = f"cpeer-lt-{run}-hub"
-        self.hubnet = f"cpeer-lt-{run}-hubnet"
+        # Docker takes a container's default gateway from the network whose name sorts first. The
+        # hub network must sort after the leaves' own networks ("net-", "rogue-"): otherwise a
+        # partition removes the route back to the published port and drops the local clients.
+        self.hubnet = f"cpeer-lt-{run}-wan"
         self.containers: list[str] = []
         self.networks: list[str] = []
         self.urls: dict[str, str] = {}
