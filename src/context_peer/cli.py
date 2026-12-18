@@ -254,7 +254,8 @@ def cmd_leaf(args: argparse.Namespace) -> int:
     if args.leaf_cmd == "provision":
         leaf_dir = Path(args.leaf_dir).expanduser()
         manifest = leaf.read_manifest(leaf_dir)
-        server = leaf.check_local_url(args.server or manifest.get("local_url", leaf.LOCAL_URL))
+        given = args.server if args.server is not None else manifest.get("local_url", leaf.LOCAL_URL)
+        server = leaf.check_local_url(given)
         cfg = Config(server=server, credentials=str(leaf_dir / leaf.OPERATOR_CREDENTIALS))
     else:
         cfg = load(Path(args.config).expanduser() if args.config else None)

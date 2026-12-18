@@ -188,7 +188,9 @@ def topo(tmp_path_factory):
     os.environ["CPEER_HUMAN_DIR"] = str(t.hub_dir / "human")  # gen-auth.sh and leaf create write here
     try:
         # Never copy local material: generated secrets, or a real deployment's leaf records.
-        ignore = shutil.ignore_patterns("*.pem", "auth.conf", "secrets", "leaves", "human")
+        ignore = shutil.ignore_patterns(
+            "*.pem", "auth.conf", "secrets", "leaves", "human", "observers", "roles.conf"
+        )
         shutil.copytree(DEPLOY, t.hub_dir, ignore=ignore)
         _sh(t.hub_dir / "gen-auth.sh", "claude", "codex", "aider", "gemini", "--observer", "tiamos")
         _sh(t.hub_dir / "gen-tls.sh", "--ip", "127.0.0.1", "--dns", t.hub, "human", "claude")

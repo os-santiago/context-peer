@@ -331,7 +331,10 @@ def check_local_url(url: str) -> str:
         or not _valid_port(parts)
         or parts.path not in ("", "/")
     ):
-        raise ConfigError(f"a leaf node URL is nats:// on a loopback address, e.g. {LOCAL_URL} (got {url!r})")
+        # The URL is not echoed: it may carry a password.
+        raise ConfigError(
+            f"a leaf node URL is nats:// on a loopback address with no credentials, e.g. {LOCAL_URL}"
+        )
     return url
 
 
@@ -340,7 +343,7 @@ def _valid_port(parts: Any, required: bool = False) -> bool:
         port = parts.port
     except ValueError:  # not a number, or out of range
         return False
-    return port is not None if required else (port is None or port > 0)
+    return (port is None and not required) or (port is not None and 0 < port <= 65535)
 
 
 def check_name(name: str) -> str:
@@ -647,7 +650,8 @@ def _check_hub_url(url: str) -> str:
         or not _valid_port(parts, required=True)
         or "@" in parts.netloc
     ):
-        raise ConfigError(f"--hub-url must look like tls://HUB:{LEAF_LISTEN_PORT} (got {url!r})")
+        # The URL is not echoed: it may carry a password.
+        raise ConfigError(f"--hub-url must look like tls://HUB:{LEAF_LISTEN_PORT}, with no credentials")
     return url
 
 
@@ -958,7 +962,9 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
                     sources = [_source(r.stream, hub, hist_consumer(domain), hist_subject(domain, r.stream))]
             else:
                 delivered = existing.delivered.stream_seq if existing.delivered else 0
-                check_not_rewound(r.stream, delivered, info.state.last_seq)
+                # The stream read after the consumer: an item written in between is not a restore.
+                now = await _admin(js.stream_info(r.stream), r.stream)
+                check_not_rewound(r.stream, delivered, now.state.last_seq)
                 cfg = existing.config
                 cfg.filter_subjects = origin_filters(r, writers)
                 cfg.filter_subject = None
@@ -1244,16 +1250,16 @@ async def status(
     domain = None
     with contextlib.suppress(Exception):
         domain = (await request("$JS.API.INFO")).get("domain")
-    feeds_unreadable: set[str] = set()
+    feeds_unreadable: set[tuple[str, str]] = set()
 
     async def feed(stream: str, consumer: str) -> dict[str, Any] | None:
         """A feeding consumer's state; None if it does not exist or this identity may not read it."""
-        if consumer in feeds_unreadable:
+        if (stream, consumer) in feeds_unreadable:
             return None
         try:
             data = await request(f"$JS.API.CONSUMER.INFO.{stream}.{consumer}")
         except Exception:  # noqa: BLE001 - not readable with this identity
-            feeds_unreadable.add(consumer)
+            feeds_unreadable.add((stream, consumer))
             return None
         return None if "error" in data else data
 
@@ -1329,6 +1335,20 @@ async def status(
             if stream != r.stream:
                 continue
             infos = [f[(stream, consumer)] for f in feed_readings if (stream, consumer) in f]
+            delivered = (infos[-1].get("delivered") or {}).get("stream_seq", 0)
+            if consumer.endswith("-up") and last_seq is not None and delivered > last_seq:
+                # The stream was read before the consumer: read it again before calling it a restore.
+                try:
+                    last_seq = (await request(f"$JS.API.STREAM.INFO.{stream}"))["state"]["last_seq"]
+                except Exception:  # noqa: BLE001 - reported below as unconfirmed
+                    links.append(
+                        (
+                            f"feed {consumer}",
+                            "UNCONFIRMED: read beyond the stream's end; could not re-read it",
+                        )
+                    )
+                    ok = False
+                    continue
             state, feed_ok = _feed_state(consumer, infos, last_seq)
             links.append((f"feed {consumer}", state))
             ok = ok and feed_ok

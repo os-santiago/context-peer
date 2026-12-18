@@ -1292,7 +1292,7 @@ class Peer:
             if isinstance(doc["content"], str):
                 return int(msg.seq), doc
             self._reject("malformed document")
-        self._reject("too many copies under a log key")
+        self._reject(f"no verified copy among the first {LOG_COPIES_MAX} under a log key")
         return None
 
     async def handoff_get(self, key: str) -> str:
@@ -1309,8 +1309,8 @@ class Peer:
         found = await self._log_first(key, match.group(1))
         if found is None:
             raise CpeerError(
-                f"more than {LOG_COPIES_MAX} unverifiable copies are stored under that key before any "
-                "verified one; it cannot be read (ask the operator to check the log stream)"
+                f"none of the first {LOG_COPIES_MAX} copies stored under that key verifies, and the search "
+                "stopped there; it cannot be read (ask the operator to check the log stream)"
             )
         if found is False:
             raise NotFoundError("no handoff under that key")
@@ -1328,7 +1328,9 @@ class Peer:
         for entry in entries:  # a signed but impossible timestamp drops that entry, never the read
             when = self._guard(_parse_ts, entry[2]["ts"])
             if when is not None:
-                ranked.append((when, entry[1], entry[2]))
+                # Full precision: a timestamp may carry nanoseconds, datetime keeps microseconds.
+                frac = entry[2]["ts"].rstrip("Z").partition(".")[2]
+                ranked.append(((when.replace(microsecond=0), int(f"{frac:0<9}"[:9])), entry[1], entry[2]))
         if not ranked:
             raise NotFoundError(f"no verified handoff for project {project!r}")
         _, key, doc = max(ranked, key=lambda e: (e[0], e[1]))

@@ -714,3 +714,74 @@ def test_readers_and_senders_keep_the_mailbox_size_limit():
     assert p._ingest(b"x" * (client.MESSAGE_MAX_SIZE + 1), subject) is None
     assert p._open_doc("CPEER_LOG", "k", b"x" * (client.MAX_DOC_BYTES + 1), None) is None
     assert p.rejected == {"message too large": 2, "document too large": 1}
+
+
+def test_url_checks_never_echo_credentials_and_refuse_port_zero():
+    secret = "s3cr3t-pass"
+    for check, url in (
+        (leaf.check_local_url, f"nats://u:{secret}@127.0.0.1:4222"),
+        (leaf._check_hub_url, f"tls://leaf.a:{secret}@192.0.2.1:7422"),
+    ):
+        with pytest.raises(ConfigError) as exc:
+            check(url)
+        assert secret not in str(exc.value)
+    for bad in ("tls://hub:0", "tls://hub", "tls://hub:70000"):
+        with pytest.raises(ConfigError):
+            leaf._check_hub_url(bad)
+    assert leaf._check_hub_url("tls://hub:7422") == "tls://hub:7422"
+    with pytest.raises(ConfigError):
+        leaf.check_local_url("nats://127.0.0.1:0")
+
+
+def test_provision_refuses_an_empty_server_url(tmp_path):
+    (tmp_path / leaf.MANIFEST).write_text(
+        'name = "a"\ndomain = "leaf-a"\nhub_domain = "hub"\nusers = ["codex"]\nwriters = ["codex"]\n'
+        'inboxes = ["codex"]\nlocal_url = "nats://127.0.0.1:4222"\n'
+    )
+    assert cli.main(["admin", "leaf", "provision", "--leaf-dir", str(tmp_path), "--server", ""]) != 0
+
+
+async def test_handoff_latest_keeps_nanosecond_precision(monkeypatch):
+    p = Peer(Config(agent="codex"))
+    older = ("p.handoff.b.codex", {"ts": "2026-12-18T00:00:00.123456001Z", "content": "older"})
+    newer = ("p.handoff.a.codex", {"ts": "2026-12-18T00:00:00.123456002Z", "content": "newer"})
+
+    async def entries(project, kind):
+        return [(1, older[0], older[1]), (2, newer[0], newer[1])]
+
+    monkeypatch.setattr(p, "_log_entries", entries)
+    assert await p.handoff_latest("p") == ("p.handoff.a.codex", "newer")  # not the greater key
+
+
+async def test_status_rereads_the_stream_before_calling_a_feed_rewound():
+    """A write between the stream reading and the consumer reading is not a restored volume."""
+
+    def reply(body):
+        return type("M", (), {"data": json.dumps(body).encode()})()
+
+    class FakeNC:
+        reads = 0
+
+        async def request(self, subject, payload, timeout):
+            if subject == "$JS.API.INFO":
+                return reply({"domain": "leaf-a"})
+            if ".CONSUMER.INFO." in subject:
+                return reply(
+                    {
+                        "num_pending": 0,
+                        "num_ack_pending": 0,
+                        "ack_floor": {"stream_seq": 11},
+                        "delivered": {"stream_seq": 11},
+                    }
+                )
+            if subject.endswith(".CPEER_MSG"):
+                self.reads += 1
+                last = 10 if self.reads == 1 else 11  # the item was written in between
+            else:
+                last = 20
+            src = {"name": "x", "lag": 0, "active": 1, "external": {"api": "$JS.hub.API"}}
+            return reply({"state": {"messages": 1, "last_seq": last}, "sources": [src]})
+
+    _, report = await leaf.status(FakeNC(), samples=1)
+    msg = report[0]
+    assert msg.ok, msg.links

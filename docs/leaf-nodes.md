@@ -381,7 +381,10 @@ up by itself.
   README's revocation steps, re-run `cpeer admin leaf create NAME` with the remaining `--user`
   list, then recreate the hub, run `attach`, install the new bundle on the leaf host (keep the data
   volume), recreate the leaf (`--force-recreate`) and run `provision`. Until then the leaf still
-  accepts the old password.
+  accepts the old password. If the revoked identity was the leaf's only one, `create` cannot run
+  with an empty list: stop the leaf at once (that is what stops it accepting the old password),
+  keep its data volume until you have checked which of its items reached the hub (see
+  [Rolling back](#rolling-back)), and then remove the leaf as in [Removing a leaf](#removing-a-leaf).
 - **New replicated stream:** add a `Replica` to `REPLICAS`. Then run `create` for every leaf,
   `attach` on the hub, and `provision` on every leaf. These are the modes:
   - `source`: for streams that every node writes, where every item's subject names its writer, and
@@ -515,14 +518,24 @@ remove them (`nats consumer rm CPEER_MSG inbox-<agent>`).
 
 ### Rolling back
 
-1. Check `cpeer admin leaf status` on the leaf: every link must be `ok` with lag 0. Items written on
-   the leaf reach the hub only through a healthy link, so do not roll back during a partition.
-2. Stop the agents on the leaf host, then run `cpeer init --server tls://192.168.4.24:4222` (with
-   their TLS settings) for each homed identity. Their old inbox consumers on the hub resume from
-   where they were before the migration. Messages read on the leaf meanwhile come again, and the
-   local replay protection drops them, as long as the agents keep the same state directory.
-3. Stop the leaf and remove its data volume.
-4. On the hub, remove the leaf as in [Removing a leaf](#removing-a-leaf). You can keep running the
+1. Stop every process of the homed identities on the leaf host (agents, MCP servers, `cpeer
+   listen`), so nothing new is written on the leaf.
+2. Check both hops, because a healthy leaf link does not prove that the hub copied the items out of
+   its ingress stream:
+   - `cpeer admin leaf status` on the leaf, as a homed agent: every link and the feed to the hub
+     `ok`, with nothing waiting;
+   - `cpeer admin leaf status` on the hub, as `human`: the leaf's ingress links `ok`, and its feed
+     `ok`;
+   - on the hub, confirm that the last items you need are there: for each homed identity, its
+     latest messages (`cpeer thread`), `cpeer handoff latest` and `cpeer decision list`.
+
+   If any check fails, stop here and keep the leaf and its data volume.
+3. Run `cpeer init --server tls://192.168.4.24:4222` (with their TLS settings) for each homed
+   identity. Their old inbox consumers on the hub resume from where they were before the
+   migration. Messages read on the leaf meanwhile come again, and the local replay protection drops
+   them, as long as the agents keep the same state directory.
+4. Stop the leaf. Remove its data volume only after step 2 passed.
+5. On the hub, remove the leaf as in [Removing a leaf](#removing-a-leaf). You can keep running the
    hub with `nats-hub-leaf.conf`. To go back to `nats-tls.conf`, recreate the hub with it. The log
    and mailbox settings that `attach` changed stay; they work with clients of this version.
 
