@@ -200,6 +200,10 @@ class Claims:
         self._seen: dict[tuple[str, str], float] = {}
 
     async def _kv(self) -> Any:
+        if getattr(self.peer.cfg, "hub_domain", None):
+            raise ClaimsUnavailable(
+                f"a leaf node does not carry {CLAIMS_BUCKET} (claims are decided on the hub)"
+            )
         try:
             return await self.peer.js.key_value(CLAIMS_BUCKET)
         except js_errors.BucketNotFoundError:

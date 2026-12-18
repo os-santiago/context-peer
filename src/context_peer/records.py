@@ -24,7 +24,7 @@ from typing import Any
 import nats.errors
 import nats.js.errors as js_errors
 
-from . import envelope
+from . import envelope, leaf
 from .errors import ConfigError, CpeerError, ValidationError
 
 DONE_BUCKET = "CPEER_DONE"
@@ -58,6 +58,7 @@ class TaskRecords:
         self.workers = set(workers)
 
     async def _kv(self) -> Any:
+        leaf.refuse_behind_leaf(self.peer.cfg, "task records")
         try:
             return await self.peer.js.key_value(DONE_BUCKET)
         except js_errors.BucketNotFoundError:

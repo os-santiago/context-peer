@@ -29,7 +29,9 @@ caps, so one subject can never use another's room:
 Replication (for leaf nodes or mirrors): these properties hold only on the stream that enforces
 them. ``CPEER_DONE`` must stay write-once (one message per subject, discard new per subject), and
 ``CPEER_TASKS`` a work queue with per-subject discard-new caps, on the copy the workers read; a
-naive source or mirror into a stream without them would accept replays and evictions.
+naive source or mirror into a stream without them would accept replays and evictions. Leaf
+nodes therefore never replicate them (``leaf.NOT_REPLICATED``): behind a leaf, the work-queue
+commands refuse and issue claims are only announced.
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ import nats.errors
 import nats.js.errors as js_errors
 from nats.js import api
 
-from . import envelope, secret_guard, textsafe, work
+from . import envelope, leaf, secret_guard, textsafe, work
 from .errors import ConfigError, CpeerError, ValidationError
 
 TASKS_STREAM = "CPEER_TASKS"
@@ -317,6 +319,7 @@ async def submit(
     peer: Any, *, project: str, role: str, issue: str, note: str = "", repo: str | None = None
 ) -> dict[str, Any]:
     """Sign and queue a task for an issue of the project's pinned repository."""
+    leaf.refuse_behind_leaf(peer.cfg, "cpeer task submit")
     peer._require_writer("submit tasks")
     signer = peer._require_signer()
     subject = task_subject(project, role)
@@ -486,6 +489,7 @@ async def dlq_entries(
     the task it names still verifies, signed by one of ``submitters`` when given, and only once per
     task. Only the newest DLQ_SCAN_MAX stream entries are read, so a flood cannot make this
     unbounded."""
+    leaf.refuse_behind_leaf(peer.cfg, "cpeer task dlq")
     if limit < 1:
         raise ValidationError("limit must be at least 1")
     # A project's records, plus every advisory (its consumer, checked below, names the project).
@@ -610,6 +614,7 @@ async def status(peer: Any, project: str | None = None) -> dict[str, Any]:
     messages, not verified tasks, so anything reflected onto a task or dead-letter subject (junk
     included) is counted until a worker dead-letters it or it ages out. ``task dlq`` lists only
     verified records."""
+    leaf.refuse_behind_leaf(peer.cfg, "cpeer task status")
     from .claims import Claims
 
     if project:

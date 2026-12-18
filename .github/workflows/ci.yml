@@ -98,6 +98,8 @@ jobs:
           CPEER_TEST_AUTH_DIR: ${{ runner.temp }}/cpeer-auth
           CPEER_TEST_TLS_NATS_URL: tls://127.0.0.1:14224
           CPEER_TEST_TLS_DIR: ${{ runner.temp }}/cpeer-tls
+          # Hub plus two leaf nodes in containers, started and removed by tests/test_leaf_live.py.
+          CPEER_TEST_LEAF: "1"
         run: pytest -v
       - name: Stop NATS and remove generated credentials
         if: always()

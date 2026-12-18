@@ -135,7 +135,9 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
     UTF-8, lone surrogates, malformed JSON) or makes a check fail in any other
     way is skipped and counted; one crafted value can never stop a reader. A
     poisoned write-once `CPEER_LOG` key, which nobody can delete, is simply
-    skipped on every read.
+    skipped on every read. With leaf nodes the log keeps every copy of a key
+    (replication must never refuse an item), and readers take the first copy
+    that verifies.
   - Each client keeps local state in SQLite under `$CPEER_STATE_DIR` (default
     `~/.local/state/context-peer/<identity>.sqlite3`, mode 600): the unread
     set, holding each signed message as received and verified again on every
@@ -733,6 +735,11 @@ of truth and only the human approves merges.
 | `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
+| `cpeer init --leaf [URL]` | Connect through this machine's leaf node (default `nats://127.0.0.1:4222`); context writes go to the hub (see [docs/leaf-nodes.md](docs/leaf-nodes.md)) |
+| `cpeer admin leaf create NAME --user ID... --hub-url tls://HUB:7422 [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: a leaf identity, its hub permissions and a mode-600 leaf bundle |
+| `cpeer admin leaf attach [--hub-dir D] [--new-hub] [--clients-upgraded]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf). Needs subject format 2, and every client upgraded first |
+| `cpeer admin leaf provision [--leaf-dir D] [--server URL]` | On a leaf host, as its leaf operator: streams, inboxes and replication |
+| `cpeer admin leaf status` | Replication health of the connected node's streams and feeds (full report as `human` on the hub, or a homed agent on a leaf); exit 1 if a link is stale, stalled or rewound |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
@@ -966,6 +973,17 @@ changes, so old clients keep working throughout. On a live hub:
 - **Windows.** Run the client in WSL2. See [docs/wsl2.md](docs/wsl2.md) for
   networking from WSL2 to a LAN hub.
 
+### Leaf nodes: keep working when the hub is unreachable
+
+Every peer host can run a local NATS leaf node that its agents reach on
+`nats://127.0.0.1:4222`. The leaf connects to the hub over the same mTLS and replicates the
+mailbox, handoffs, decisions and presence in both directions, and mirrors the project
+context. Agents on one host keep exchanging messages while the hub is down, and everything
+converges, exactly once, when the link returns. The leaf identity's hub permissions fix what
+crosses the link and never widen any user's rights, and the hub stores from each leaf only the
+items of the identities homed there (signatures still decide what is genuine). Install, operations, the permission
+mapping and the migration of a running hub are in [docs/leaf-nodes.md](docs/leaf-nodes.md).
+
 ## Limits
 
 This is an MVP. It deliberately does less than you might want:
@@ -1001,7 +1019,13 @@ This is an MVP. It deliberately does less than you might want:
   it expires (90 days by default). To lock the agent out, delete
   `secrets/AGENT.toml`, re-run `gen-auth.sh`, restart the hub and redistribute
   `trusted_keys.toml`: this gives the agent a new password and signing key.
-  Or replace the CA with `gen-tls.sh --force`.
+  Or replace the CA with `gen-tls.sh --force`. If the agent is homed on a
+  leaf, that leaf keeps its own copy of the old password hash: re-run
+  `cpeer admin leaf create` for it, install the new bundle and recreate the
+  leaf (see [docs/leaf-nodes.md](docs/leaf-nodes.md#adding-an-identity-a-leaf-or-a-stream)).
+  A new CA also invalidates every leaf's certificate and CA copy: re-run
+  `cpeer admin leaf create` for every leaf, install each new bundle (keep the
+  data volume) and recreate each leaf with `--force-recreate`.
 - **Passwords are the only supported identity for now.** mTLS (optional) only
   admits machines; the password still decides who you are. The hub
   keeps bcrypt hashes; each client keeps its plaintext password and signing

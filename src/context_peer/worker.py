@@ -39,7 +39,7 @@ from typing import Any
 import nats.errors
 import nats.js.errors as js_errors
 
-from . import tasks
+from . import leaf, tasks
 from .claims import ClaimConflictError, Claims
 from .errors import ConfigError, CpeerError, TurnLimitError
 from .records import RunsExhausted, TaskRecords
@@ -260,6 +260,7 @@ class Worker:
     # -- loop ---------------------------------------------------------------------------
 
     async def run(self) -> int:
+        leaf.refuse_behind_leaf(self.peer.cfg, "cpeer worker")
         self.peer._require_signer()
         await self._check_consumer()
         try:

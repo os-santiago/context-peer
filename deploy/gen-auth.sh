@@ -7,6 +7,8 @@
 #   credentials files (mode 600): agents in deploy/secrets/<agent>.toml, the operator in
 #   $CPEER_HUMAN_DIR/human.toml (default deploy/human/), kept apart from agent secrets.
 #   Copy each file to its owner over a secure channel. Passwords are never printed.
+# * Every user may connect only as a client (allowed_connection_types STANDARD): never as a leaf
+#   node, a websocket or MQTT client.
 # * The `human` user is the operator: the only identity whose messages may carry approval
 #   meaning, the only one that may write <project>.context, and the only one that may
 #   create the stream, buckets and inbox consumers (`cpeer admin provision`). Run it
@@ -230,6 +232,7 @@ user_block() {
     {
       user: "$u"
       password: "$hash"
+      allowed_connection_types: ["STANDARD"]
       permissions: {
         publish: {
           # Allow-list only. No consumer creation (a consumer's delivery subject is not checked
@@ -317,6 +320,7 @@ observer_block() {
     {
       user: "$o"
       password: "$hash"
+      allowed_connection_types: ["STANDARD"]
       permissions: {
         publish: {
           # Observer: read requests to the JetStream API of the context-peer streams only.
@@ -358,6 +362,15 @@ HUMAN_EXTRA=',
             "$JS.API.STREAM.UPDATE.CPEER_TASKS", "$JS.API.STREAM.UPDATE.CPEER_TASKS_DLQ",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_TASKS.*", "$JS.API.CONSUMER.INFO.CPEER_TASKS.*"'
 
+# Leaf nodes (cpeer admin leaf create): leaves/NAME.conf holds the leaf identity's user block and
+# leaves/NAME.operator the operator's extra permissions for that leaf (docs/leaf-nodes.md).
+LEAF_EXTRA=""
+for f in leaves/*.operator; do
+  [ -e "$f" ] || continue
+  valid_id "$(basename "$f" .operator)" || { echo "unexpected file name: $f" >&2; exit 1; }
+  LEAF_EXTRA="$LEAF_EXTRA$(cat "$f")"
+done
+
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 {
@@ -365,12 +378,17 @@ trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
   echo "# user's client credentials file. Keep this file private and never commit it."
   echo "authorization {"
   echo "  users = ["
-  user_block human "$HUMAN_DIR/human.toml" "$HUMAN_EXTRA"
+  user_block human "$HUMAN_DIR/human.toml" "$HUMAN_EXTRA$LEAF_EXTRA"
   for a in $agents; do
     user_block "$a" "secrets/$a.toml" ""
   done
   for o in $observers; do
     observer_block "$o"
+  done
+  for f in leaves/*.conf; do
+    [ -e "$f" ] || continue
+    valid_id "$(basename "$f" .conf)" || { echo "unexpected file name: $f" >&2; exit 1; }
+    cat "$f"
   done
   echo "  ]"
   echo "}"

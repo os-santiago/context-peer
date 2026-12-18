@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import random
 import shlex
 import shutil
@@ -15,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, bundle, handoff, tlsinfo
+from . import __version__, bundle, handoff, leaf, tlsinfo
 from .claims import CLAIM_TTL_DEFAULT
 from .client import (
     HUMAN,
@@ -114,6 +115,21 @@ def cmd_init(args: argparse.Namespace) -> int:
         "tls_key": args.tls_key,
         "trusted_keys": args.trusted_keys,
     }
+    dropped: tuple[str, ...] = ()
+    if args.leaf is not None:
+        # A local leaf node: plain nats:// on loopback, writes to the hub's buckets via its domain.
+        if clash := [k for k in ("server", "tls_ca", "tls_cert", "tls_key") if overrides[k]]:
+            raise CpeerError(f"--leaf sets the connection; do not pass {', '.join(clash)} as well")
+        if env := [v for v in ("CPEER_TLS_CA", "CPEER_TLS_CERT", "CPEER_TLS_KEY") if os.environ.get(v)]:
+            raise CpeerError(f"--leaf sets the connection: unset {', '.join(env)} in this environment first")
+        overrides.update(server=leaf.check_local_url(args.leaf), hub_domain=leaf.HUB_DOMAIN)
+        dropped = ("tls_ca", "tls_cert", "tls_key")
+    elif args.server or args.bundle:
+        dropped = ("hub_domain",)  # a new connection that is not a leaf: writes go to it directly
+        if os.environ.get("CPEER_HUB_DOMAIN"):
+            raise CpeerError(
+                "CPEER_HUB_DOMAIN is set but this is a direct connection: unset it (or use --leaf)"
+            )
     if args.bundle:
         clash = [
             k
@@ -142,8 +158,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         settings = bundle.settings_for(found, path.parent)
-        overrides.update({k: v for k, v in settings.items() if overrides.get(k) is None})
-        cfg = load(path, overrides, drop_from_file=bundle.CONNECTION_SETTINGS)  # validate before writing
+        overrides.update({k: v for k, v in settings.items() if overrides.get(k) is None and k not in dropped})
+        cfg = load(path, overrides, drop_from_file=bundle.CONNECTION_SETTINGS + dropped)  # validate first
         notes: list[str] = []
         bundle.install(found, path.parent, force=args.force, report=notes)
         for note in notes:
@@ -153,7 +169,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     elif args.force or args.bundle_sha256:
         raise CpeerError("--force and --bundle-sha256 only apply to --bundle")
     else:
-        cfg = load(path, overrides)
+        cfg = load(path, overrides, drop_from_file=dropped)
     if any(v is not None for v in overrides.values()) or not path.exists():
         cfg.require_agent()
         write(cfg, path)
@@ -220,6 +236,50 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
                 print(f"ok {name}: {state}")
         else:
             print(f"ok inbox-{args.agent}: {await peer.reset_inbox(args.agent)}")
+        return 0
+
+    return asyncio.run(_with_peer(cfg, run))
+
+
+def cmd_leaf(args: argparse.Namespace) -> int:
+    """cpeer admin leaf: leaf nodes (docs/leaf-nodes.md)."""
+    if args.leaf_cmd == "create":
+        output = Path(args.output).expanduser() if args.output else None
+        created = leaf.create(args.name, args.user, args.hub_url, Path(args.hub_dir), output=output)
+        print(f"wrote {created.path} (mode 600) for leaf {args.name} (JetStream domain {created.domain}).")
+        print(f"  bundle sha256: {created.sha256}  (confirm it with the leaf host's owner out of band)")
+        print("Next: restart the hub with nats-hub-leaf.conf, run 'cpeer admin leaf attach' as human, then")
+        print("on the leaf host extract the bundle, start the leaf and run 'cpeer admin leaf provision'.")
+        return 0
+    if args.leaf_cmd == "provision":
+        leaf_dir = Path(args.leaf_dir).expanduser()
+        manifest = leaf.read_manifest(leaf_dir)
+        given = args.server if args.server is not None else manifest.get("local_url", leaf.LOCAL_URL)
+        server = leaf.check_local_url(given)
+        cfg = Config(server=server, credentials=str(leaf_dir / leaf.OPERATOR_CREDENTIALS))
+    else:
+        cfg = load(Path(args.config).expanduser() if args.config else None)
+
+    async def run(peer: Peer) -> int:
+        if args.leaf_cmd == "status":
+            domain, report = await leaf.status(peer.nc)
+            print(f"JetStream domain: {domain or 'none (or not readable with this identity)'}")
+            for item in report:
+                print(f"{'ok' if item.ok else 'PROBLEM'} {item.stream}: {item.messages} messages")
+                for what, state in item.links:
+                    print(f"  {what}: {state}")
+            return 0 if all(item.ok for item in report) else 1
+        if args.leaf_cmd == "provision":
+            result = await leaf.provision(peer, manifest)
+        else:
+            result = await leaf.attach(
+                peer,
+                Path(args.hub_dir).expanduser().absolute(),
+                new_hub=args.new_hub,
+                clients_upgraded=args.clients_upgraded,
+            )
+        for name, state in result.items():
+            print(f"ok {name}: {state}")
         return 0
 
     return asyncio.run(_with_peer(cfg, run))
@@ -897,6 +957,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--bundle-sha256",
         help="with --bundle: the bundle's SHA-256 as the operator told you; refuse the bundle if it differs",
     )
+    s.add_argument(
+        "--leaf",
+        nargs="?",
+        const=leaf.LOCAL_URL,
+        metavar="URL",
+        help=f"connect through this machine's leaf node (default {leaf.LOCAL_URL}; docs/leaf-nodes.md)",
+    )
     s.add_argument("--no-connect", action="store_true", help="only write the config")
 
     sub.add_parser("config", help="show the effective configuration (credentials are never shown)")
@@ -1056,6 +1123,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("--no-tls", action="store_true", help="hub without TLS: leave out the certificates")
     g.add_argument("-o", "--output", help="output file (default AGENT.cpeer-bundle.tar); never overwritten")
+    g = asub.add_parser("leaf", help="leaf nodes: a local NATS on every peer host (docs/leaf-nodes.md)")
+    lsub = g.add_subparsers(dest="leaf_cmd", required=True)
+    h = lsub.add_parser("create", help="hub host: leaf identity, hub permissions and bundle (no connection)")
+    h.add_argument("name", help="leaf name, e.g. wsl (JetStream domain leaf-NAME)")
+    h.add_argument("--user", action="append", required=True, help="identity homed on the leaf (repeatable)")
+    h.add_argument(
+        "--hub-url", required=True, help=f"leafnode URL of the hub, e.g. tls://HUB:{leaf.LEAF_LISTEN_PORT}"
+    )
+    h.add_argument(
+        "--hub-dir", default=".", help="directory with gen-auth.sh and gen-tls.sh output (default .)"
+    )
+    h.add_argument("-o", "--output", help="output file (default NAME.cpeer-leaf.tar); never overwritten")
+    h = lsub.add_parser("attach", help="hub, as human: feed every leaf and source its items (idempotent)")
+    h.add_argument("--hub-dir", default=".", help="directory with leaves/ and trusted_keys.toml (default .)")
+    h.add_argument(
+        "--new-hub",
+        action="store_true",
+        help="accept empty streams that start at sequence 1 (no leaf ever synced with an earlier hub)",
+    )
+    h.add_argument(
+        "--clients-upgraded",
+        action="store_true",
+        help="every agent and observer runs this version: the log may keep every copy of a key",
+    )
+    h = lsub.add_parser("provision", help="leaf host, as the leaf operator: streams, inboxes, replication")
+    h.add_argument("--leaf-dir", default=".", help="where the leaf bundle was extracted (default .)")
+    h.add_argument("--server", help="the local leaf's URL (default from the bundle: nats://127.0.0.1:4222)")
+    lsub.add_parser(
+        "status", help="replication health of the connected server's streams (exit 1 if stale or stalled)"
+    )
 
     s = sub.add_parser(
         "issue", help="issue-driven coordination: one thread per GitHub issue (docs/ai-sdlc-protocol.md)"
@@ -1255,6 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_init(args)
         if args.command == "admin" and args.admin_cmd == "bundle":
             return cmd_bundle(args)
+        if args.command == "admin" and args.admin_cmd == "leaf":
+            return cmd_leaf(args)
         cfg = load(Path(args.config).expanduser() if args.config else None)
         refuse_observer(args, cfg)
         return COMMANDS[args.command](args, cfg)
