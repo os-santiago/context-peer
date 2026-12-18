@@ -11,14 +11,16 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, bundle, handoff, leaf, tlsinfo
+from . import __version__, bundle, handoff, leaf, rest, tlsinfo
 from .claims import CLAIM_TTL_DEFAULT, new_instance
 from .client import (
     HUMAN,
@@ -365,7 +367,12 @@ def _notify(notify_send: str, env: dict[str, Any]) -> None:
 
 
 async def _exec(
-    argv: list[str], env: dict[str, Any], timeout: float, state: LocalState, owner: str
+    argv: list[str],
+    env: dict[str, Any],
+    timeout: float,
+    state: LocalState,
+    owner: str,
+    output: bytearray | None = None,
 ) -> int | None:
     """Run the handler with the verified message as JSON on stdin. Message content never reaches
     argv, the environment or a shell."""
@@ -376,22 +383,55 @@ async def _exec(
             if not current:
                 return None
             async with asyncio.timeout(EXEC_SPAWN_TIMEOUT):
-                proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE)
+                pipes = (
+                    dict(
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    if output is not None
+                    else {}
+                )
+                proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE, **pipes)
     except (OSError, TimeoutError, StateError) as exc:
         # Committing the launch transaction can fail after the child starts.
         if proc is not None:
             with suppress(ProcessLookupError):
-                proc.kill()
+                if output is None:
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            if output is not None:
+                await rest.capture(proc.stdout, output)
             await proc.wait()
         print(f"warning: --exec spawn failed for {env['id']}: {type(exc).__name__}", file=sys.stderr)
         return -1
+    reader = asyncio.create_task(rest.capture(proc.stdout, output)) if output is not None else None
     try:
-        await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
-    except TimeoutError:
-        proc.kill()
+        async with asyncio.timeout(timeout):
+            if reader:
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    proc.stdin.write(payload)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                await proc.wait()
+                await reader
+            else:
+                await proc.communicate(payload)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
+            if output is None:
+                proc.kill()
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
         await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         print(f"warning: --exec handler timed out after {timeout:.0f}s for {env['id']}", file=sys.stderr)
         return -1
+    finally:
+        if reader:
+            reader.cancel()
     return proc.returncode or 0
 
 
@@ -421,6 +461,8 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
         for env in batch:
             if argv:
                 assert peer.state is not None
+                if rest.current(peer):
+                    return
                 owner = peer.state.claim_exec(env["id"], args.exec_timeout)
                 if not owner:
                     continue
@@ -430,16 +472,34 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
             if argv:
                 if not peer.state.renew_exec(env["id"], owner, args.exec_timeout):
                     continue
-                code = await _exec(argv, env, args.exec_timeout, peer.state, owner)
-                if code is None:
-                    continue
-                if code == 0:
-                    if not peer.state.complete_exec(env["id"], owner, args.ack):
-                        print(f"warning: lost lease for {env['id']}; completion ignored", file=sys.stderr)
-                else:
-                    print(
-                        f"warning: --exec handler exited {code} for {env['id']}; not acked", file=sys.stderr
-                    )
+                with rest.probe(peer) as ready:
+                    if not ready:
+                        peer.state.release_exec(env["id"], owner)
+                        return
+                    work = dict(thread=env["thread"], started=rest.iso(rest.now()), project=env["project"])
+                    await rest.publish(peer, "working", **work)
+                    output = bytearray()
+                    if rest.current(peer):
+                        peer.state.release_exec(env["id"], owner)
+                        return
+                    async with rest.refresh_work(peer, work):
+                        code = await _exec(argv, env, args.exec_timeout, peer.state, owner, output)
+                    if code is None:
+                        await rest.publish(peer)
+                        continue
+                    outcome, until = rest.classify(cfg, code, output)
+                    rest.update(peer, outcome, until)
+                    if outcome == "usage-limit":
+                        peer.state.release_exec(env["id"], owner)
+                    elif code == 0:
+                        if not peer.state.complete_exec(env["id"], owner, args.ack):
+                            print(f"warning: lost lease for {env['id']}; completion ignored", file=sys.stderr)
+                    else:
+                        print(
+                            f"warning: --exec handler exited {code} for {env['id']}; not acked",
+                            file=sys.stderr,
+                        )
+                    await rest.publish(peer)
             elif args.ack:
                 await peer.ack(env["id"])
             else:
@@ -785,6 +845,28 @@ def cmd_decision(args: argparse.Namespace, cfg: Config) -> int:
     return asyncio.run(_with_peer(cfg, run))
 
 
+def cmd_rest(args: argparse.Namespace, cfg: Config) -> int:
+    until = None
+    if not args.clear:
+        try:
+            until = datetime.fromisoformat(args.until)
+            if not until.tzinfo or until <= rest.now():
+                raise ValueError
+            rest.iso(until)
+        except (ValueError, OverflowError):
+            raise CpeerError("--until needs a future ISO timestamp with timezone") from None
+
+    async def run(peer):
+        peer._require_writer("set rest")
+        peer._require_signer()
+        rest.update(peer, "clear" if args.clear else args.reason, until)
+        info = rest.current(peer)
+        await peer.presence_set("resting" if info else "idle", **info)
+        return 0
+
+    return asyncio.run(_with_peer(cfg, run))
+
+
 def cmd_presence(args: argparse.Namespace, cfg: Config) -> int:
     async def run(peer: Peer) -> int:
         if args.presence_cmd == "set":
@@ -799,6 +881,10 @@ def cmd_presence(args: argparse.Namespace, cfg: Config) -> int:
         else:
             for e in entries:
                 note = f" - {neutralize(e['note'], multiline=False)}" if e.get("note") else ""
+                if e.get("until"):
+                    note += f" until {e['until']} ({e['reason']})"
+                if e.get("started"):
+                    note += f" {e['thread']} since {e['started']}"
                 print(f"{e['agent']:<16} {e['status']:<15} {e.get('project') or '-':<20} {e['ts']}{note}")
         return 0
 
@@ -1112,6 +1198,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("project")
     g.add_argument("--json", action="store_true")
 
+    s = sub.add_parser("rest", help="pause or resume local account execution")
+    group = s.add_mutually_exclusive_group(required=True)
+    group.add_argument("--until", metavar="T")
+    group.add_argument("--clear", action="store_true")
+    s.add_argument("--reason", choices=["manual"], default="manual")
+
     s = sub.add_parser("presence", help="publish or list agent presence (expires after 15 minutes)")
     psub = s.add_subparsers(dest="presence_cmd", required=True)
     g = psub.add_parser("set")
@@ -1385,6 +1477,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "handoff": cmd_handoff,
     "decision": cmd_decision,
     "presence": cmd_presence,
+    "rest": cmd_rest,
     "admin": cmd_admin,
     "issue": cmd_issue,
     "task": cmd_task,

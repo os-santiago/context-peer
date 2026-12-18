@@ -1,0 +1,193 @@
+"""Local account cooldowns and deterministic provider error classification."""
+
+import asyncio
+import fcntl
+import re
+import sqlite3
+import sys
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from datetime import UTC, datetime, timedelta
+
+from .config import Config
+from .errors import CpeerError, StateError
+
+RESET = re.compile(
+    r"(?:try again at|resets? (?:at )?|retry at)\s*"
+    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)?|\d{1,2}:\d\d(?:\s?[ap]m)?)",
+    re.I,
+)
+
+
+def now():
+    return datetime.now(UTC)
+
+
+def iso(t):
+    return t.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def valid_time(value):
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return False
+    try:
+        return iso(datetime.fromisoformat(value)) == value
+    except (ValueError, OverflowError):
+        return False
+
+
+def reset_time(output, at):
+    match = RESET.search(output)
+    if not match:
+        return None
+    value = match[1]
+    try:
+        if "-" in value:
+            dt = datetime.fromisoformat(value.upper())
+            dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+            return dt if dt > at else None
+        clock = value.replace(" ", "").upper()
+        parsed = datetime.strptime(clock, "%I:%M%p" if clock.endswith("M") else "%H:%M")
+        dt = datetime.combine(at.date(), parsed.time(), UTC)
+        return dt if dt > at else dt + timedelta(days=1)
+    except (ValueError, OverflowError):
+        return None
+
+
+def classify(cfg: Config, code: int | None, output: bytes):
+    if code == 0:
+        return "ok", None
+    if code is None or code < 0:
+        return "transient", None
+    text = output.decode(errors="replace").casefold()
+    if code in cfg.usage_limit_codes or any(p.casefold() in text for p in cfg.usage_limit_patterns):
+        return "usage-limit", reset_time(text, now())
+    return ("permanent" if code in cfg.permanent_codes else "transient"), None
+
+
+async def capture(stream, tail):
+    """Drain both output channels without logging or retaining unbounded adapter data."""
+    while chunk := await stream.read(16384):
+        tail.extend(chunk)
+        del tail[:-65536]
+
+
+@contextmanager
+def database(peer):
+    # Independent from identity databases so aliases can share a cooldown without sharing inboxes.
+    try:
+        with closing(sqlite3.connect(peer.state.dir / ".rest.sqlite3", timeout=2)) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS rest (account TEXT PRIMARY KEY, deadline TEXT, "
+                "reason TEXT, failures INTEGER)"
+            )
+            yield db, peer.cfg.account or "@" + peer.cfg.require_agent()
+    except sqlite3.Error as exc:
+        raise StateError("cannot access local rest state") from exc
+
+
+def current(peer):
+    with database(peer) as (db, key):
+        row = db.execute("SELECT deadline,reason FROM rest WHERE account=?", (key,)).fetchone()
+        if row and datetime.fromisoformat(row[0]) > now():
+            return dict(until=row[0], reason=row[1])
+    return {}
+
+
+@contextmanager
+def probe(peer):
+    """Only one real exec probes an expired account. Process exit releases the lock."""
+    with database(peer) as (db, key):
+        row = db.execute("SELECT deadline FROM rest WHERE account=?", (key,)).fetchone()
+    if not row:
+        yield True
+    elif datetime.fromisoformat(row[0]) > now():
+        yield False
+    else:
+        try:
+            lock = (peer.state.dir / f".probe-{key}").open("a")
+        except OSError as exc:
+            raise StateError("cannot open account probe lock") from exc
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield not current(peer)
+
+
+def update(peer, outcome, until=None):
+    """Serialize concurrent probes. A late success cannot clear a newer rest."""
+    with database(peer) as (db, key):
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT deadline,reason,failures FROM rest WHERE account=?", (key,)).fetchone()
+        at = now()
+        active = row and datetime.fromisoformat(row[0]) > at
+        if outcome in ("clear", "ok"):
+            if outcome == "clear" or not active:
+                db.execute("DELETE FROM rest WHERE account=?", (key,))
+            return
+        failures = 0
+        if outcome != "manual":
+            if active or (outcome != "usage-limit" and not row):
+                return
+            failures = min(18, 1 + (row[2] if row else 0))
+            seconds = min(86400, peer.cfg.cooldown_seconds * 2 ** (failures - 1))
+            until = until or at + timedelta(seconds=seconds)
+            outcome = "usage-limit"
+        db.execute("INSERT OR REPLACE INTO rest VALUES (?,?,?,?)", (key, iso(until), outcome, failures))
+
+
+async def publish(peer, status="idle", **fields):
+    resting = current(peer)
+    try:
+        if resting:
+            await peer.presence_set("resting", **resting)
+        else:
+            await peer.presence_set(status, **fields)
+    except CpeerError as exc:
+        print(f"warning: presence not updated: {exc}", file=sys.stderr)
+
+
+@asynccontextmanager
+async def refresh_work(peer, fields):
+    """Keep long-running listener presence alive with the original start time."""
+
+    async def refresh():
+        while True:
+            await asyncio.sleep(300)
+            await publish(peer, "working", **fields)
+
+    task = asyncio.create_task(refresh())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def wait(peer, stop=None):
+    """Recheck local manual clears without issuing hub pulls. Refresh only before TTL expiry."""
+    refreshed = None
+    while True:
+        info = current(peer)
+        if not info:
+            with probe(peer) as ready:
+                if ready:
+                    break
+        at = now()
+        if info and (not refreshed or refreshed[0] != info or at >= refreshed[1]):
+            await publish(peer)
+            refreshed = (info, at + timedelta(minutes=5))
+        delay = min(2, max(0, (datetime.fromisoformat(info["until"]) - at).total_seconds())) if info else 1
+        if stop is None:
+            await asyncio.sleep(delay)
+        else:
+            try:
+                await asyncio.wait_for(stop.wait(), delay)
+                return
+            except TimeoutError:
+                pass
+    if refreshed:
+        await publish(peer)

@@ -47,8 +47,8 @@ import nats.js.errors as js_errors
 from nats.js import api
 from nats.js.kv import KeyValue
 
-from . import envelope, handoff, leaf, secret_guard, signing, textsafe, tlsinfo
-from .config import Config, load_credentials
+from . import envelope, handoff, leaf, rest, secret_guard, signing, textsafe, tlsinfo
+from .config import Config, load_credentials, valid_account
 from .errors import (
     ConfigError,
     ConflictError,
@@ -1051,6 +1051,8 @@ class Peer:
             while True:
                 if self.nc is None or self.nc.is_closed:
                     raise CpeerError("connection to the hub lost")
+                if executing:
+                    await rest.wait(self)
                 # Yield eligible local messages before a short drain of the hub.
                 fresh = await self.unread(limit, exclude=self.state.notified(executing=executing))
                 if fresh:
@@ -1059,6 +1061,8 @@ class Peer:
                 fetched, _ = await self._pull_once(sub, timeout=0.5)
                 if fetched:
                     continue
+                if executing:
+                    await rest.wait(self)
                 # Nothing anywhere: block on a long pull for ONE message. A larger batch would make
                 # the client wait for the batch to fill (until the pull expires) once one arrived.
                 await self._pull_once(sub, timeout=LISTEN_PULL_SECONDS, batch=1)
@@ -1390,17 +1394,23 @@ class Peer:
 
     # -- presence -----------------------------------------------------------------
 
-    async def presence_set(self, status: str, note: str = "", project: str | None = None) -> dict[str, Any]:
+    async def presence_set(
+        self, status: str, note: str = "", project: str | None = None, **details: str
+    ) -> dict[str, Any]:
         """Publish this agent's signed presence. Entries expire after PRESENCE_TTL_SECONDS."""
         self._require_writer("publish presence")
         me = self.cfg.require_agent()
-        if status not in PRESENCE_STATUSES:
+        if status not in (*PRESENCE_STATUSES, "resting"):
             raise ValidationError(f"invalid status; use one of {', '.join(PRESENCE_STATUSES)}")
         note = check_presence_note(note)
         proj = project or self.cfg.project
         if proj:
             envelope.check_token(proj, "project")
-        content = {"status": status, "note": note, "project": proj}
+        content = {"status": status, "note": note, "project": proj, **details}
+        if self.cfg.account:
+            content["account"] = self.cfg.account
+        if not self._valid_presence(content):
+            raise ValidationError("invalid presence fields")
         self._require_signer()
         async with self._presence_lock:
             try:
@@ -1429,9 +1439,33 @@ class Peer:
 
     @staticmethod
     def _valid_presence(content: Any) -> bool:
-        if not isinstance(content, dict) or set(content) != {"status", "note", "project"}:
+        if not isinstance(content, dict):
             return False
-        if content["status"] not in PRESENCE_STATUSES:
+        keys = {"status", "note", "project"}
+        if "account" in content:
+            if not valid_account(content["account"]):
+                return False
+            keys.add("account")
+        status = content.get("status")
+        if status == "resting":
+            keys.update(("until", "reason"))
+            if not rest.valid_time(content.get("until")) or content.get("reason") not in (
+                "manual",
+                "usage-limit",
+            ):
+                return False
+        elif status == "working" and "started" in content:
+            keys.update(("started", "thread"))
+            thread = content.get("thread")
+            if (
+                not rest.valid_time(content["started"])
+                or not isinstance(thread, str)
+                or not envelope.TOKEN_RE.fullmatch(thread)
+            ):
+                return False
+        elif status not in PRESENCE_STATUSES:
+            return False
+        if set(content) != keys:
             return False
         note, proj = content["note"], content["project"]
         if not isinstance(note, str) or len(note) > PRESENCE_NOTE_MAX or textsafe.UNSAFE_LINE.search(note):

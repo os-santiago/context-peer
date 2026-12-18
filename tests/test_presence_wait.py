@@ -62,3 +62,24 @@ def test_wait_uses_one_listener(monkeypatch):
     monkeypatch.setattr(cli, "load", lambda path: Config(agent="alice"))
     assert cli.main(["wait", "--json", "--timeout", "1"]) == 0
     assert calls == ["connect", "pull"]
+
+
+async def test_account_transitions_coalesce_and_sign_work_and_rest():
+    peer = Peer(Config(agent="agent", account="openai"))
+    peer.signer, _ = signing.Signer.generate("agent")
+    peer.trust = Mock()
+    peer.trust.verify.return_value = True
+    peer.js = AsyncMock()
+    kv = peer.js.key_value.return_value
+    kv.get.side_effect = errors.KeyNotFoundError()
+    for status, fields in [
+        ("working", dict(thread="cp-29", started="2026-12-18T15:00:00Z")),
+        ("resting", dict(reason="usage-limit", until="2026-12-18T15:40:00Z")),
+        ("idle", {}),
+    ]:
+        first = await peer.presence_set(status, **fields)
+        assert first["account"] == "openai"
+        kv.get.side_effect = None
+        kv.get.return_value = SimpleNamespace(value=kv.put.await_args.args[1])
+        assert await peer.presence_set(status, **fields) == first
+    assert kv.put.await_count == 3

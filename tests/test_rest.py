@@ -1,0 +1,186 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from context_peer import rest
+from context_peer.client import Peer
+from context_peer.config import Config, load
+from context_peer.errors import ConfigError
+from context_peer.state import LocalState
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "expected"),
+    [
+        (0, b"quota", "ok"),
+        (9, b"", "transient"),
+        (None, b"", "transient"),
+        (64, b"", "permanent"),
+        (75, b"", "usage-limit"),
+        *[(1, p.encode(), "usage-limit") for p in Config().usage_limit_patterns],
+    ],
+)
+def test_classify(code, output, expected):
+    assert rest.classify(Config(usage_limit_codes=[75]), code, output)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'account="a@example.org"',
+        'account="openai-12345"',
+        "cooldown_seconds=0",
+        "usage_limit_codes=[0]",
+        'usage_limit_patterns=[""]',
+    ],
+)
+def test_config_rejects_invalid_settings(tmp_path, value):
+    path = tmp_path / "config.toml"
+    path.write_text(value)
+    with pytest.raises(ConfigError):
+        load(path)
+
+
+def test_custom_config(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = Config(account="openai-dev", usage_limit_patterns=["daily cap"], cooldown_seconds=30)
+    path.write_text(cfg.to_toml())
+    assert load(path) == cfg
+    assert rest.classify(cfg, 1, b"DAILY CAP")[0] == "usage-limit"
+    assert rest.classify(cfg, 1, b"quota")[0] == "transient"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(reason="unknown"),
+        dict(until="invalid"),
+        dict(account="private@example.com"),
+        dict(started="extra"),
+        dict(until=[]),
+        dict(status="idle"),
+    ],
+)
+def test_poison_rest_presence(bad):
+    data = dict(status="resting", project=None, note="", until="2026-12-18T15:40:00Z", reason="manual")
+    assert Peer._valid_presence(data)
+    assert not Peer._valid_presence(data | bad)
+
+
+async def test_shared_rest_probe_backoff_and_clear(tmp_path, monkeypatch):
+    at = datetime(2026, 12, 18, 15, 30, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+
+    def peer(agent, account):
+        return SimpleNamespace(
+            cfg=Config(agent=agent, account=account, cooldown_seconds=60),
+            state=SimpleNamespace(dir=tmp_path),
+            presence_set=AsyncMock(),
+        )
+
+    a, b, c = peer("a", "openai"), peer("b", "openai"), peer("c", "google")
+    rest.update(a, *rest.classify(a.cfg, 1, b"usage limit ... try again at 15:40"))
+    assert rest.current(b) == {"reason": "usage-limit", "until": "2026-12-18T15:40:00Z"}
+    assert not rest.current(c)
+
+    async def advance(delay):
+        nonlocal at
+        assert delay > 0
+        at += timedelta(seconds=delay)
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await rest.wait(b)
+    assert at.minute == 40
+    with rest.probe(a) as first, rest.probe(b) as second:
+        assert first and not second
+    assert b.presence_set.await_count == 3
+    rest.update(b, "transient")
+    assert rest.current(a)["until"] == "2026-12-18T15:42:00Z"
+    rest.update(a, "ok")
+    assert rest.current(a)
+    for _ in range(15):
+        at = datetime.fromisoformat(rest.current(a)["until"])
+        rest.update(a, "usage-limit")
+    assert datetime.fromisoformat(rest.current(b)["until"]) - at == timedelta(days=1)
+    at += timedelta(days=1)
+    rest.update(b, "ok")
+    rest.update(a, "usage-limit")
+    assert datetime.fromisoformat(rest.current(b)["until"]) - at == timedelta(minutes=1)
+    rest.update(b, "clear")
+    assert not rest.current(a)
+
+
+def test_release_fenced_by_owner(tmp_path):
+    import time
+    from contextlib import closing
+
+    with closing(LocalState("test", tmp_path)) as state:
+        state.add_unread("m", "a", time.time(), "s", b"{}")
+        first = state.claim_exec("m", 10)
+        assert state.release_exec("m", first)
+        second = state.claim_exec("m", 10)
+        assert second and not state.release_exec("m", first)
+        assert state.complete_exec("m", second, False)
+
+
+async def test_worker_makes_no_fetch_until_expiry(tmp_path, monkeypatch):
+    from context_peer.worker import Worker, WorkerOptions
+
+    at = datetime(2026, 12, 18, 15, 30, tzinfo=UTC)
+    monkeypatch.setattr(rest, "now", lambda: at)
+    peer = Peer(Config(agent="worker", account="qwen"))
+    peer.signer = object()
+    peer.state = SimpleNamespace(dir=tmp_path)
+    peer.js = AsyncMock()
+    peer.nc = SimpleNamespace(is_closed=False)
+    peer.presence_set = AsyncMock()
+    stop = asyncio.Event()
+    worker = Worker(peer, WorkerOptions("demo", "developer", ["true"], "org/repo"), "instance", stop)
+    worker._check_consumer = AsyncMock()
+    sub = peer.js.pull_subscribe_bind.return_value
+    deadline = at + timedelta(minutes=5)
+    rest.update(peer, "manual", deadline)
+
+    async def advance():
+        nonlocal at
+        assert not sub.fetch.called
+        at = deadline
+        raise TimeoutError
+
+    monkeypatch.setattr(stop, "wait", advance)
+
+    async def fetch(**kwargs):
+        assert at == deadline
+        stop.set()
+        return []
+
+    sub.fetch.side_effect = fetch
+    assert await worker.run() == 0
+    sub.fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("hint", "expected"),
+    [
+        ("try again at 15:40", "2026-12-19T15:40:00Z"),
+        ("resets at 5:30 PM", "2026-12-18T17:30:00Z"),
+        ("retry at 2026-12-18T15:40:00-03:00", "2026-12-18T18:40:00Z"),
+        ("try again at 25:60", None),
+    ],
+)
+def test_reset_time(hint, expected):
+    at = datetime(2026, 12, 18, 16, tzinfo=UTC)
+    result = rest.reset_time(hint, at)
+    assert (rest.iso(result) if result else None) == expected
+
+
+async def test_capture_keeps_only_bounded_tail():
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"x" * 100000 + b"quota")
+    stream.feed_eof()
+    tail = bytearray()
+    await rest.capture(stream, tail)
+    assert len(tail) == 65536 and tail.endswith(b"quota")
