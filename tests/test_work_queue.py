@@ -385,7 +385,7 @@ async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_resul
     monkeypatch.setattr(Worker, "_release", delayed_release)
     out = tmp_path / "runs"
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(11))
-    await factory.start("f1", record_cmd(out, 0, 3), retry_delay=0.2)
+    await factory.start("f1", record_cmd(out, 0, 3), retry_delay=0.2, permanent_exit={4})
     entries = await wait_for(lambda: _dlq(factory.boss, factory.project, 1), timeout=60)
     assert [int(a) for a in lines(out)[1::2]] == list(range(1, tasks.TASK_MAX_ATTEMPTS + 1))
     [entry] = entries
@@ -421,7 +421,7 @@ async def test_a_replayed_finished_task_is_acked_without_running_again(factory, 
     out = tmp_path / "runs"
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(13))
     raw = await factory.boss.js.get_msg(tasks.TASKS_STREAM, seq=task["seq"])
-    w = await factory.start("r1", record_cmd(out))
+    w = await factory.start("r1", record_cmd(out), permanent_exit={3})
     await wait_for(lambda: w.processed == 1)
     # A peer replays the signed task bytes (as a direct get reflected onto the task subject would).
     await factory.boss.js.publish(tasks.task_subject(factory.project, "developer"), raw.data)
@@ -594,3 +594,33 @@ async def test_permanent_failure_dead_letters_immediately(factory, tmp_path):
     marker = await wait_for(lambda: factory.outcome(task["id"]))
     assert marker["outcome"] == "dead-lettered"
     assert lines(out) == [task["id"], "1"]
+
+
+async def test_explicit_permanent_exit_reports_code_on_first_run(factory, tmp_path):
+    out = tmp_path / "runs"
+    task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(1))
+    argv = record_cmd(out, 0, 3)
+    argv[2] = "print('HTTP 429')\n" + RECORD  # An explicit exit overrides usage-limit detection.
+    await factory.start("explicit", argv, permanent_exit={1, 3})
+    [entry] = await wait_for(lambda: _dlq(factory.boss, factory.project, 1))
+    [msg] = await wait_for(lambda: factory.boss.thread(factory.project, f"{factory.project}-1"))
+    assert lines(out) == [task["id"], "1"]
+    assert msg["type"] == "blocked"
+    assert "permanent exit status 3" in entry["reason"]
+    assert entry["reason"] in msg["body"]
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_timeout_and_signal_are_not_permanent(factory, tmp_path, timeout):
+    out = tmp_path / "runs"
+    await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(1))
+    argv = record_cmd(out, 30 if timeout else 0)
+    if timeout:
+        argv[2] = "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))\n" + RECORD
+    else:
+        argv[2] = RECORD.rsplit("sys.exit", 1)[0] + "import signal; signal.raise_signal(signal.SIGTERM)"
+    await factory.start("interrupted", argv, permanent_exit={3, 15, 143}, exec_timeout=1, retry_delay=0.1)
+    [entry] = await wait_for(lambda: _dlq(factory.boss, factory.project, 1))
+    assert len(lines(out)) == 2 * tasks.TASK_MAX_ATTEMPTS
+    assert "permanent" not in entry["reason"]
+    assert ("timed out" if timeout else "exit status -15") in entry["reason"]

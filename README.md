@@ -506,6 +506,11 @@ For each task, the worker:
 6. on exit 0, records the outcome (in its local state and in `CPEER_DONE`), acks, posts a signed
    `handoff-ready` to the issue thread (to the submitter) and releases the
    claim. Transient failures retry after 30 s, doubling up to 15 minutes.
+   Use `--permanent-exit 3 --permanent-exit 4` to dead-letter immediately on
+   either exit code and report the permanent failure in a `blocked` message.
+   Each flag accepts one code from 1 to 255 and takes precedence over usage-limit
+   detection. Without the flag, the configured rules still apply (permanent
+   codes 64 and 78 by default). Signals and timeouts never match the flag.
    After 5 runs (counted by
    signed run records, not by deliveries) it dead-letters the task and posts
    `blocked`.
@@ -686,7 +691,9 @@ with a lowercase letter and contains up to 12 lowercase letters, digits or
 hyphens. This label is public in signed presence. Never use a login, account
 ID or secret. Omitting it scopes rest to the individual identity.
 
-* A usage limit takes priority over a permanent code. The listener releases
+* A usage limit takes priority over `permanent_codes` in the configuration.
+  An explicit worker `--permanent-exit` match takes priority over both.
+  The listener releases
   its own lease immediately, leaving the message unread and eligible for
   another attempt within the five-execution limit. Only claims released before
   launch refund an attempt. The worker releases its issue claim and returns the task
@@ -880,7 +887,7 @@ of truth and only the human approves merges.
 | `cpeer issue claim\|release ISSUE_URL [--note N]` / `issue review ISSUE_URL --pr PR_URL --to AGENT` / `issue review-result ISSUE_URL --pr PR_URL --to AGENT --verdict V [--reply-to ID]` / `issue thread ISSUE_URL` / `issue pin [OWNER/REPO] [--project P] [--replace]` | Issue-driven coordination: one thread per issue of the project's pinned repository (`issue_repos`, set with `issue pin`), named `<project>-<number>`, message plus presence; see [docs/ai-sdlc-protocol.md](docs/ai-sdlc-protocol.md) |
 | `cpeer issue claim ISSUE_URL [--ttl S] [--steal]` / `issue claims [--project P] [--json]` | Atomic, signed issue claims; `--steal` is operator-only (see [Work queue and claims](#work-queue-and-claims-agent-factory)) |
 | `cpeer task submit --role R --issue N\|URL [--project P] [--note N\|--file F]` / `task status [--project P]` / `task dlq [--project P]` | Queue a signed task (allowed submitters), watch queues and dead letters |
-| `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--peer-worker ID]... [--exec-user USER] [--env NAME]... [--workdir D] [--exec-timeout S] [--once]` | Take tasks of one project and role, one at a time, and run CMD per task (see [Isolating the command](#work-queue-and-claims-agent-factory)) |
+| `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--peer-worker ID]... [--exec-user USER] [--env NAME]... [--workdir D] [--exec-timeout S] [--permanent-exit CODE]... [--once]` | Take tasks of one project and role, one at a time, and run CMD per task (see [Isolating the command](#work-queue-and-claims-agent-factory)) |
 | `cpeer admin provision [AGENT...] [--queue PROJECT]... [--queue-ack-wait S]` | Operator (`human`): create the stream, buckets and inbox consumers, and with `--queue` the work queue of a project |
 | `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
