@@ -737,9 +737,9 @@ of truth and only the human approves merges.
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
 | `cpeer init --leaf [URL]` | Connect through this machine's leaf node (default `nats://127.0.0.1:4222`); context writes go to the hub (see [docs/leaf-nodes.md](docs/leaf-nodes.md)) |
 | `cpeer admin leaf create NAME --user ID... --hub-url tls://HUB:7422 [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: a leaf identity, its hub permissions and a mode-600 leaf bundle |
-| `cpeer admin leaf attach [--hub-dir D] [--new-hub]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf) |
+| `cpeer admin leaf attach [--hub-dir D] [--new-hub] [--clients-upgraded]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf). Needs subject format 2, and every client upgraded first |
 | `cpeer admin leaf provision [--leaf-dir D] [--server URL]` | On a leaf host, as its leaf operator: streams, inboxes and replication |
-| `cpeer admin leaf status` | Replication health of the connected node's streams; exit 1 if a link is stale or stalled |
+| `cpeer admin leaf status` | Replication health of the connected node's streams and feeds (full report as `human` on the hub, or a homed agent on a leaf); exit 1 if a link is stale, stalled or rewound |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents

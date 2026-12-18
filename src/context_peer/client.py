@@ -82,6 +82,10 @@ MESSAGE_MAX_AGE_SECONDS = 30 * 24 * 3600
 MESSAGE_MAX_BYTES = 256 * 1024 * 1024
 MAX_CTX_VALUE_BYTES = 96 * 1024
 MAX_DOC_BYTES = 224 * 1024
+# The largest mailbox message. The hub's stream enforces it until a leaf node is attached; then the
+# replicated stream accepts larger items (a sourced copy carries an extra header, and a refused copy
+# would stall replication), so clients refuse to send larger ones and readers reject them.
+MESSAGE_MAX_SIZE = 64 * 1024
 CLOCK_SKEW_SECONDS = 600
 CONNECT_DEADLINE_SECONDS = 15
 APPEND_ATTEMPTS = 10
@@ -393,7 +397,7 @@ class Peer:
                         retention=api.RetentionPolicy.LIMITS,
                         storage=api.StorageType.FILE,
                         max_age=MESSAGE_MAX_AGE_SECONDS,
-                        max_msg_size=64 * 1024,
+                        max_msg_size=MESSAGE_MAX_SIZE,
                         duplicate_window=120,
                         allow_direct=True,
                         # No per-subject cap: anyone can make the hub store bytes on any subject, so
@@ -736,6 +740,9 @@ class Peer:
         """Decode and verify one stored message; None (counted) if anything is wrong."""
 
         def check() -> dict[str, Any] | None:
+            if len(data or b"") > MESSAGE_MAX_SIZE:
+                self._reject("message too large")
+                return None
             try:
                 env = envelope.decode(data or b"", subject)
             except ValidationError:
@@ -765,6 +772,9 @@ class Peer:
     def _open_doc_unsafe(
         self, bucket: str, key: str, raw: bytes | None, author: str | None
     ) -> dict[str, Any] | None:
+        if len(raw or b"") > MAX_DOC_BYTES:  # replicated buckets store larger items (MESSAGE_MAX_SIZE)
+            self._reject("document too large")
+            return None
         try:
             doc = envelope.loads_strict(raw or b"")
         except ValidationError:
@@ -845,10 +855,13 @@ class Peer:
         # others neither count against nor block a cooperating sender.
         mine = [m for m in await self.thread(project, thread) if m["from"] == sender]
         check_turn_limit(len(mine), self.cfg.max_thread_messages, thread)
-        try:
-            ack = await self.js.publish(
-                subj, envelope.encode(env), stream=STREAM, headers={"Nats-Msg-Id": env["id"]}
+        data = envelope.encode(env)
+        if len(data) > MESSAGE_MAX_SIZE:
+            raise ValidationError(
+                f"message too large once encoded ({len(data)} bytes, at most {MESSAGE_MAX_SIZE})"
             )
+        try:
+            ack = await self.js.publish(subj, data, stream=STREAM, headers={"Nats-Msg-Id": env["id"]})
         except js_errors.APIError as exc:
             raise CpeerError(f"publish failed: {exc.description or exc}") from None
         except nats.errors.NoRespondersError:
@@ -904,6 +917,9 @@ class Peer:
 
     def _ingest(self, data: bytes | None, subject: str) -> dict[str, Any] | None:
         """The verified envelope newly stored as unread, or None (counted when rejected)."""
+        if len(data or b"") > MESSAGE_MAX_SIZE:
+            self._reject("message too large")
+            return None
         try:
             env = envelope.decode(data or b"", subject)
         except ValidationError:

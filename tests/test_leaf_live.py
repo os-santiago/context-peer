@@ -552,6 +552,15 @@ async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back
     pre_handoff = await ps["gemini"].handoff_write(project, handoff_module.TEMPLATE)
     decision = await ps["gemini"].decision_add(project, "before-the-loss", "kept")
     assert sorted(m["id"] for m in await collect(ps["claude"], project, 5)) == sorted(pre)
+
+    async def on_hub() -> bool:  # only what reached the hub can come back after the loss
+        try:
+            await ps["claude"].handoff_get(pre_handoff)
+        except CpeerError:
+            return False
+        return [x["key"] for x in await ps["claude"].decision_list(project)] == [decision]
+
+    await _until(on_hub, "leaf b's log entries on the hub")
     old_last = {s: (await ps["gemini"].js.stream_info(s)).state.last_seq for s in (STREAM, "KV_CPEER_LOG")}
     await close(ps)
     c, d = topo.leaf_container("b"), topo.leaf_dirs["b"]
@@ -596,6 +605,13 @@ async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back
         assert sorted(m["id"] for m in await collect(ps["claude"], project, 8)) == sorted(post)
         hub_ids = await stream_ids(ps["claude"], STREAM, filt)
         assert sorted(hub_ids) == sorted(pre + post)  # the backfill sent back is stored once
+        # Message ids are deduplicated for 30 days, which would hide history sent back to the hub.
+        # Log entries carry no id: each must be stored exactly once on both nodes (the feed to the
+        # hub starts after the copied history).
+        log_filter = f"$KV.CPEER_LOG.{project}.>"
+        for p in (ps["claude"], ps["gemini"]):
+            entries = await stream_ids(p, "KV_CPEER_LOG", log_filter)
+            assert len(entries) == 2 and len(set(entries)) == 2, entries
     finally:
         await close(ps)
 
@@ -787,6 +803,95 @@ async def test_status_reports_healthy_replication(topo):
     assert domain == "leaf-a"
     assert all(item.ok for item in report), report
     assert {item.stream for item in report} == {r.stream for r in leaf.REPLICAS}
+    # A homed agent also reads its leaf's feeds to the hub.
+    feeds = [what for item in report for what, _ in item.links if what.startswith("feed ")]
+    assert sorted(feeds) == sorted(
+        f"feed {leaf.up_consumer('leaf-a')}" for r in leaf.REPLICAS if r.mode == "source"
+    )
+
+
+def _operator(topo: Topology, name: str) -> Config:
+    return Config(server=topo.urls[name], credentials=str(topo.leaf_dirs[name] / leaf.OPERATOR_CREDENTIALS))
+
+
+async def _feed_state(peer: Peer, consumer: str) -> str:
+    _, report = await leaf.status(peer.nc)
+    states = [
+        st
+        for item in report
+        if item.stream == STREAM
+        for what, st in item.links
+        if what == f"feed {consumer}"
+    ]
+    assert len(states) == 1, report
+    return states[0]
+
+
+async def test_the_largest_item_a_client_can_publish_crosses_every_hop(topo, project):
+    """Re-audit N1 (the auditor's probe, tests/test_audit_leaf2.py): an item that fits its origin
+    stream but not the next hop once the source header is added stalled replication for good, while
+    status said ok. Now every hop accepts the largest payload a client can publish, the items behind
+    it arrive, readers still refuse it (above the mailbox limit), and status stays ok."""
+    ps = await peers(topo, project, "human", "claude", "codex", "gemini")
+    try:
+        # hub -> leaf a, leaf b -> hub, leaf a -> hub -> leaf b
+        for sender, to in (("claude", "codex"), ("gemini", "claude"), ("codex", "gemini")):
+            subject = envelope.subject(project, "big", sender, to)
+            big = b"x" * (ps[sender].nc.max_payload - 1024)  # headers count against max_payload too
+            await ps[sender].js.publish(
+                subject, big, stream=STREAM, headers={"Nats-Msg-Id": uuid.uuid4().hex}
+            )
+            later = await ps[sender].send(
+                to=to, thread="after", type="note", body=f"after the big one from {sender}"
+            )
+            got = await collect(ps[to], project, 1)
+            assert [m["id"] for m in got] == [later["id"]], sender  # arrived; the big one is refused
+            assert ps[to].rejected["message too large"] >= 1
+            assert await _has(ps[to], subject)  # but stored: no hop refused it
+        for user in ("human", "codex", "gemini"):
+            _, report = await leaf.status(ps[user].nc)
+            assert all(item.ok for item in report), (user, report)
+    finally:
+        await close(ps)
+
+
+async def test_status_reports_a_real_stall_in_both_directions_and_its_recovery(topo, project):
+    """Re-audit N1: a stall judged on reality. A hop that refuses an item (here a limit lowered on
+    purpose) leaves the feeding consumer with an unconfirmed item and an ack floor that never moves;
+    status reports STALLED there, and ok again once the hop accepts it."""
+    ps = await peers(topo, project, "human", "claude", "gemini")
+    operator_b = await Peer(_operator(topo, "b")).connect()
+    down, up = leaf.down_consumer("leaf-b"), leaf.up_consumer("leaf-b")
+    ingress = leaf.ingress_stream("leaf-b", STREAM)
+    try:
+        for js, stream, sender, to, watcher, consumer in (
+            (operator_b.js, STREAM, "claude", "gemini", "human", down),  # hub -> leaf b refused on b
+            (ps["human"].js, ingress, "gemini", "claude", "gemini", up),  # leaf b -> hub refused at ingress
+        ):
+            cfg = (await js.stream_info(stream)).config
+            original = cfg.max_msg_size
+            cfg.max_msg_size = 2048
+            await js.update_stream(cfg)
+            try:
+                sent = await ps[sender].send(to=to, thread="stall", type="note", body="y" * 4000)
+
+                async def stalled(watcher=watcher, consumer=consumer) -> bool:
+                    return (await _feed_state(ps[watcher], consumer)).startswith("STALLED")
+
+                # The first readings may still see earlier items being confirmed.
+                await _until(stalled, f"{consumer} to be reported as stalled", timeout=60)
+            finally:
+                cfg.max_msg_size = original
+                await js.update_stream(cfg)
+
+            async def recovered(watcher=watcher, consumer=consumer) -> bool:
+                return (await _feed_state(ps[watcher], consumer)).startswith("ok")
+
+            await _until(recovered, f"{consumer} to recover")
+            assert sent["id"] in [m["id"] for m in await collect(ps[to], project, 1)]
+    finally:
+        await operator_b.close()
+        await close(ps)
 
 
 async def test_hub_feeds_carry_only_other_identities(topo):

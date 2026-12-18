@@ -271,7 +271,12 @@ def cmd_leaf(args: argparse.Namespace) -> int:
         if args.leaf_cmd == "provision":
             result = await leaf.provision(peer, manifest)
         else:
-            result = await leaf.attach(peer, Path(args.hub_dir).expanduser().absolute(), new_hub=args.new_hub)
+            result = await leaf.attach(
+                peer,
+                Path(args.hub_dir).expanduser().absolute(),
+                new_hub=args.new_hub,
+                clients_upgraded=args.clients_upgraded,
+            )
         for name, state in result.items():
             print(f"ok {name}: {state}")
         return 0
@@ -1135,6 +1140,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--new-hub",
         action="store_true",
         help="accept empty streams that start at sequence 1 (no leaf ever synced with an earlier hub)",
+    )
+    h.add_argument(
+        "--clients-upgraded",
+        action="store_true",
+        help="every agent and observer runs this version: the log may keep every copy of a key",
     )
     h = lsub.add_parser("provision", help="leaf host, as the leaf operator: streams, inboxes, replication")
     h.add_argument("--leaf-dir", default=".", help="where the leaf bundle was extracted (default .)")

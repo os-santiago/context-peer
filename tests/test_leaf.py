@@ -13,8 +13,9 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from nats.js import api
 
-from context_peer import cli, leaf
+from context_peer import cli, client, leaf
 from context_peer.client import Peer
 from context_peer.config import Config, load
 from context_peer.errors import ConfigError, CpeerError
@@ -139,12 +140,16 @@ def test_the_leaf_identity_carries_no_mailbox_bucket_or_foreign_subject():
             assert (
                 ".CONSUMER.RESET." in subject
                 and subject.endswith((".repl-leaf-a-down", ".repl-leaf-a-hist"))
+                or (".CONSUMER.INFO." in subject and subject.endswith(".repl-leaf-a-hist"))  # backfill
                 or (subject == "$JS.hub.API.$KV.CPEER_CTX.*.environment")
             )
         if subject.startswith("$JS.leaf-a.API."):
             assert ".CONSUMER.RESET." in subject and subject.endswith(".repl-leaf-a-up")
     assert "$JS.hub.API.$KV.CPEER_CTX.*.environment" in publish
     assert "_INBOX_codex.>" in subscribe and "_INBOX_tiamos.>" not in subscribe
+    assert [s for s in subscribe if s.startswith("_INBOX_") and not s.startswith("_INBOX_codex.")] == [
+        "_INBOX_LEAF_leaf-a.>"  # answers to the leaf operator's backfill requests, nothing else
+    ]
     assert f"{leaf.REPL_PREFIX}.leaf-a.up.>" in publish and f"{leaf.REPL_PREFIX}.leaf-a.down.>" in subscribe
 
 
@@ -159,6 +164,12 @@ def test_local_permissions_are_the_hub_permissions_plus_the_same_writes_through_
     publish, subscribe = leaf.local_permissions(codex)
     assert publish == AGENT_PUBLISH + ["$JS.hub.API.$KV.CPEER_CTX.*.environment"]
     assert subscribe == ["_INBOX_codex.>"]
+    # On its leaf, also read-only state of the leaf's feeds to the hub (for status), nothing else.
+    publish, _ = leaf.local_permissions(codex, "leaf-a")
+    extra = publish[len(AGENT_PUBLISH) + 1 :]
+    assert extra == [
+        f"$JS.API.CONSUMER.INFO.{r.stream}.repl-leaf-a-up" for r in leaf.REPLICAS if r.mode == "source"
+    ]
     human_like = block("human", ["$KV.CPEER_CTX.*.context"])
     assert leaf.local_permissions(human_like)[0][-1] == "$JS.hub.API.$KV.CPEER_CTX.*.context"
 
@@ -175,8 +186,10 @@ def test_the_hub_operator_gets_only_this_leafs_feeds_and_ingress():
 def test_the_operator_can_configure_streams_but_not_write_items():
     codex = block("codex", AGENT_PUBLISH)
     publish, subscribe = leaf.operator_permissions("leaf-a", [codex, block("tiamos", ["x"])])
-    assert subscribe == ["_INBOX.>"]
-    assert not [s for s in publish if s.startswith(("cpeer.", "$KV.", "$JS.hub."))]
+    assert subscribe == ["_INBOX.>", "_INBOX_LEAF_leaf-a.>"]
+    assert not [s for s in publish if s.startswith(("cpeer.", "$KV."))]
+    hub = [s for s in publish if s.startswith("$JS.hub.")]  # only start and follow its own backfill
+    assert hub and all(s.endswith(".repl-leaf-a-hist") and (".RESET." in s or ".INFO." in s) for s in hub)
     assert "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.inbox-codex" in publish
     assert not [s for s in publish if "inbox-tiamos" in s]
     assert [s for s in publish if ".DELETE." in s and "STREAM" in s] == ["$JS.API.STREAM.DELETE.KV_CPEER_CTX"]
@@ -273,6 +286,8 @@ async def test_status_flags_stale_and_failing_links():
         async def request(self, subject, payload, timeout):
             if subject == "$JS.API.INFO":
                 body = {"domain": "leaf-a"}
+            elif ".CONSUMER.INFO." in subject:
+                body = {"error": {"code": 404, "description": "consumer not found"}}
             elif subject.endswith("KV_CPEER_CTX"):
                 body = {"state": {"messages": 1}, "mirror": {"name": "x", "lag": 0, "active": 2_000_000_000}}
             elif subject.endswith("KV_CPEER_LOG"):
@@ -408,7 +423,13 @@ def test_create_writes_the_hub_side_and_a_complete_bundle(hub, tmp_path, monkeyp
     assert sorted(local) == ["codex", "tiamos"]
     for user in local:  # the hub permissions, plus only the same writes through the hub domain
         assert local[user].publish[: len(hub_blocks[user].publish)] == hub_blocks[user].publish
-        assert set(local[user].publish) - set(hub_blocks[user].publish) == set(hub_blocks[user].hub_writes)
+        feeds = {
+            f"$JS.API.CONSUMER.INFO.{r.stream}.repl-leaf-a-up" for r in leaf.REPLICAS if r.mode == "source"
+        }
+        assert (
+            set(local[user].publish) - set(hub_blocks[user].publish)
+            == set(hub_blocks[user].hub_writes) | feeds
+        )
         assert local[user].subscribe == hub_blocks[user].subscribe
     assert re.search(r'urls: \["tls://leaf\.a:[^@"]+@192\.0\.2\.1:7422"\]', conf)
     assert 'CPEER_LEAF_DOMAIN: "leaf-a"' in conf
@@ -456,6 +477,7 @@ def test_leaf_files_are_git_ignored(hub, tmp_path, monkeypatch):
     if git is None or not (ROOT / ".git").exists():
         pytest.skip("needs git and the repository checkout")
     monkeypatch.chdir(hub)
+    monkeypatch.delenv("CPEER_HUMAN_DIR", raising=False)  # gen-auth.sh would write there instead
     leaf.create("a", ["codex"], "tls://192.0.2.1:7422", hub)
     generated = [f"deploy/{p.relative_to(hub)}" for p in hub.rglob("*") if p.is_file()]
     generated = [p for p in generated if p.startswith(("deploy/leaves/", "deploy/a.cpeer-leaf.tar"))]
@@ -488,3 +510,207 @@ async def test_work_queue_commands_refuse_behind_a_leaf_and_claims_degrade():
         await records.TaskRecords(peer, "p", "developer", set())._kv()
     with pytest.raises(ClaimsUnavailable, match="leaf node"):
         await Claims(peer)._kv()
+
+
+# -- re-audit round 2 ----------------------------------------------------------------------------
+
+
+def test_every_hop_accepts_what_the_previous_one_stored():
+    """N1: sourcing adds a header; a stream as strict as its origin refuses the copy and stalls."""
+    for r in leaf.REPLICAS:
+        if r.mode != leaf.SOURCE:
+            continue
+        cfg, changes = leaf.replicable_config(r, api.StreamConfig(name=r.stream, max_msg_size=64 * 1024))
+        assert cfg.max_msg_size == leaf.repl_max_msg_size() and changes
+        filters = leaf.origin_filters(r, ["codex", "aider"])
+        hub, _ = leaf.replicable_config(r, api.StreamConfig(name=r.stream, max_msg_size=64 * 1024), filters)
+        # The hub's copy from an ingress stream lists every filter in its header.
+        assert hub.max_msg_size >= leaf.REPL_PAYLOAD_MAX + leaf.REPL_HEADER_ROOM + sum(
+            len(f) for f in filters
+        )
+        unlimited, _ = leaf.replicable_config(r, api.StreamConfig(name=r.stream, max_msg_size=-1))
+        assert unlimited.max_msg_size == -1
+    main = api.StreamConfig(name="CPEER_MSG", max_msg_size=64 * 1024, max_age=10.0, max_bytes=-1)
+    ingress = leaf._ingress_config(main, "IN_leaf-a_CPEER_MSG", leaf._source("CPEER_MSG", "leaf-a", "c", "d"))
+    assert ingress.max_msg_size >= leaf.REPL_PAYLOAD_MAX + leaf.REPL_HEADER_ROOM
+    assert leaf.REPL_HEADER_ROOM >= 4096 + 1024  # the subject (max_control_line) and the names
+    assert client.MESSAGE_MAX_SIZE < leaf.REPL_PAYLOAD_MAX
+
+    class NC:
+        max_payload = leaf.REPL_PAYLOAD_MAX + 1
+
+    with pytest.raises(ConfigError, match="max_payload"):
+        leaf.check_max_payload(NC())
+    NC.max_payload = 256 * 1024
+    leaf.check_max_payload(NC())
+
+
+def test_ingress_streams_are_bounded_and_filtered_by_the_hub():
+    """LOW: a compromised leaf cannot fill the hub; the ingress filter is the leaf's writers only."""
+    for max_bytes, max_age in ((-1, None), (10 * leaf.INGRESS_MAX_BYTES, 0.0), (1000, 5.0)):
+        main = api.StreamConfig(name="KV_CPEER_LOG", max_msg_size=1, max_age=max_age, max_bytes=max_bytes)
+        cfg = leaf._ingress_config(
+            main, "IN_leaf-a_KV_CPEER_LOG", leaf._source("KV_CPEER_LOG", "leaf-a", "c", "d")
+        )
+        assert 0 < cfg.max_bytes <= leaf.INGRESS_MAX_BYTES and cfg.max_bytes <= (
+            max_bytes if max_bytes > 0 else cfg.max_bytes
+        )
+        assert cfg.max_age and cfg.max_age > 0 and cfg.discard == api.DiscardPolicy.OLD
+    log = leaf.REPLICAS[1]
+    src = leaf.ingress_source("IN_leaf-a_KV_CPEER_LOG", log, ["codex"])
+    assert src.name == "IN_leaf-a_KV_CPEER_LOG" and src.external is None
+    assert [(t.src, t.dest) for t in src.subject_transforms] == [
+        (f, "") for f in leaf.origin_filters(log, ["codex"])
+    ]
+
+
+def test_the_new_hub_and_restored_volume_guards():
+    """N5: an empty hub stream at sequence 1, and a leaf stream the hub has read beyond its end."""
+    with pytest.raises(CpeerError, match="--new-hub"):
+        leaf.check_new_hub("CPEER_MSG", 1, 0, new_hub=False)
+    leaf.check_new_hub("CPEER_MSG", 1, 0, new_hub=True)
+    leaf.check_new_hub("CPEER_MSG", leaf.fresh_first_seq(), 0, new_hub=False)  # created by attach
+    leaf.check_new_hub("CPEER_MSG", 1, 5, new_hub=False)  # an existing hub with data
+    with pytest.raises(CpeerError, match="restored"):
+        leaf.check_not_rewound("CPEER_MSG", delivered=11, last_seq=10)
+    leaf.check_not_rewound("CPEER_MSG", delivered=10, last_seq=10)
+    leaf.check_not_rewound("CPEER_MSG", delivered=0, last_seq=0)
+
+
+def test_a_feed_is_stalled_when_the_other_side_confirms_nothing():
+    """N1: judged on the consumer (pending, unacknowledged, ack floor), not on the source's lag."""
+
+    def c(pending, ackp, floor, delivered=None):
+        return {
+            "num_pending": pending,
+            "num_ack_pending": ackp,
+            "ack_floor": {"stream_seq": floor},
+            "delivered": {"stream_seq": delivered if delivered is not None else floor + ackp},
+        }
+
+    assert (
+        leaf._feed_state("repl-leaf-a-down", [c(0, 1, 10), c(0, 1, 10)], None)[1] is False
+    )  # the real stall
+    assert leaf._feed_state("repl-leaf-a-down", [c(0, 2, 10), c(0, 0, 12)], None)[1] is True  # confirmed
+    assert leaf._feed_state("repl-leaf-a-down", [c(0, 0, 10), c(0, 0, 10)], None)[1] is True  # idle
+    assert leaf._feed_state("repl-leaf-a-down", [c(5, 0, 10), c(5, 0, 10)], None)[1] is False  # not taken
+    assert leaf._feed_state("repl-leaf-a-down", [c(0, 1, 10)], None)[1] is True  # one reading: no verdict
+    state, ok = leaf._feed_state("repl-leaf-a-up", [c(0, 0, 20)], 10)
+    assert not ok and state.startswith("REWOUND")
+
+
+async def test_status_checks_the_hub_feeds_of_every_leaf_behind_an_ingress():
+    def reply(body):
+        return type("M", (), {"data": json.dumps(body).encode()})()
+
+    class FakeNC:
+        async def request(self, subject, payload, timeout):
+            name = subject.rsplit(".", 1)[-1]
+            if subject == "$JS.API.INFO":
+                return reply({"domain": "hub"})
+            if ".CONSUMER.INFO." in subject:
+                if name == "repl-leaf-b-down":
+                    raise TimeoutError  # not readable: reported, not a failure
+                stuck = subject.split(".")[-2] == "CPEER_MSG"
+                return reply(
+                    {"num_pending": 0, "num_ack_pending": int(stuck), "ack_floor": {"stream_seq": 7}}
+                )
+            src = {"name": f"IN_leaf-a_{name}", "lag": 0, "active": 1}
+            if name.startswith("IN_"):
+                src = {"name": "x", "lag": 0, "active": 1, "external": {"api": "$JS.leaf-a.API"}}
+            return reply({"state": {"messages": 1, "last_seq": 9}, "sources": [src]})
+
+    _, report = await leaf.status(FakeNC(), samples=2, interval=0)
+    by = {item.stream: item for item in report}
+    assert not by["CPEER_MSG"].ok
+    assert ("feed repl-leaf-a-down" in dict(by["CPEER_MSG"].links)) and any(
+        st.startswith("STALLED") for _, st in by["CPEER_MSG"].links
+    )
+    assert by["KV_CPEER_LOG"].ok, by["KV_CPEER_LOG"].links
+
+
+async def test_backfill_resets_the_hub_consumer_and_waits_for_its_own_count():
+    """N2: a source still retrying its setup looks idle; only the hub's consumer state says done."""
+    sent: list[tuple[str, bytes]] = []
+    pending = iter([4, 1, 0])
+
+    class Sub:
+        def __init__(self, subject):
+            self.subject, self.data = subject, None
+
+        async def next_msg(self, timeout):
+            return type("M", (), {"data": self.data})()
+
+        async def unsubscribe(self):
+            pass
+
+    class FakeNC:
+        subs: dict[str, Sub] = {}
+
+        async def subscribe(self, subject, max_msgs):
+            assert subject.startswith("_INBOX_LEAF_leaf-a.")
+            self.subs[subject] = Sub(subject)
+            return self.subs[subject]
+
+        async def publish(self, subject, payload, reply):
+            sent.append((subject, payload))
+            body = (
+                {"num_pending": next(pending), "num_ack_pending": 0}
+                if ".INFO." in subject
+                else {"reset_seq": 1}
+            )
+            self.subs[reply].data = json.dumps(body).encode()
+
+    await leaf._backfill(FakeNC(), ["CPEER_MSG"], "leaf-a")
+    assert sent[0] == ("$JS.hub.API.CONSUMER.RESET.CPEER_MSG.repl-leaf-a-hist", b'{"seq": 1}')
+    assert [s for s, _ in sent[1:]] == ["$JS.hub.API.CONSUMER.INFO.CPEER_MSG.repl-leaf-a-hist"] * 3
+
+
+async def test_attach_refuses_a_legacy_format_hub_and_unupgraded_log_readers(tmp_path):
+    """N3 and N4: leaf inboxes filter format 2 only; lifting the log's write-once needs new readers."""
+    (tmp_path / "trusted_keys.toml").write_text("")
+    (tmp_path / "auth.conf").write_text("")
+
+    class Info:
+        def __init__(self, name):
+            log = name == "KV_CPEER_LOG"
+            self.config = api.StreamConfig(name=name, discard_new_per_subject=log, max_msgs_per_subject=1)
+            self.state = type("S", (), {"first_seq": leaf.TIME_SEQ_FLOOR, "last_seq": 3, "messages": 3})()
+
+    class JS:
+        async def account_info(self):
+            return type("A", (), {"domain": "hub"})()
+
+        async def stream_info(self, name):
+            return Info(name)
+
+        async def update_stream(self, config):
+            return config
+
+    class FakePeer:
+        js, nc = JS(), type("N", (), {"max_payload": 256 * 1024})()
+        fmt = "2-transition"
+
+        async def provision(self, agents, first_seq=None):
+            return {}
+
+        async def subject_format(self):
+            return self.fmt
+
+    peer = FakePeer()
+    with pytest.raises(CpeerError, match="subject format"):
+        await leaf.attach(peer, tmp_path)
+    peer.fmt = "2"
+    with pytest.raises(CpeerError, match="--clients-upgraded"):
+        await leaf.attach(peer, tmp_path)
+    await leaf.attach(peer, tmp_path, clients_upgraded=True)
+
+
+def test_readers_and_senders_keep_the_mailbox_size_limit():
+    """N1 side effect: replicated streams accept larger items, the clients keep the old limit."""
+    p = client.Peer(Config(agent="codex"))
+    subject = "cpeer.msg.p.t.claude.codex"
+    assert p._check_msg(b"x" * (client.MESSAGE_MAX_SIZE + 1), subject, fresh=True) is None
+    assert p._ingest(b"x" * (client.MESSAGE_MAX_SIZE + 1), subject) is None
+    assert p._open_doc("CPEER_LOG", "k", b"x" * (client.MAX_DOC_BYTES + 1), None) is None
+    assert p.rejected == {"message too large": 2, "document too large": 1}

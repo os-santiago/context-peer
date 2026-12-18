@@ -20,10 +20,11 @@ Replication is data-driven: :data:`REPLICAS` lists every stream and how it cross
   compare-and-set and the newest-verified-wins rule stay exactly as they are. Writes need the hub.
 
 Both directions use durable push consumers created in advance by each side's operator (ADR-60), so
-the leaf connection needs no JetStream API on the hub beyond resetting its own consumers: a leaf
-cannot create, change or read any other consumer. What crosses the link is fixed by the hub-side
-permissions of the leaf identity (:func:`leaf_user_permissions`), which are derived from the homed
-users' own permissions and never exceed them. Which items the hub stores from a leaf is fixed by
+the leaf connection needs no JetStream API on the hub beyond resetting its own consumers and
+reading the state of its backfill consumer: a leaf cannot create, change or read any other
+consumer. What crosses the link is fixed by the hub-side permissions of the leaf identity
+(:func:`leaf_user_permissions`), which are derived from the homed users' own permissions and never
+exceed them. Which items the hub stores from a leaf is fixed by
 the hub's ingress filter. Authenticity still comes only from signatures: a compromised leaf can
 deliver junk under its own writers' subjects, which every reader rejects.
 
@@ -55,6 +56,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from nats import errors as nats_errors
 from nats.js import api
 from nats.js import errors as js_errors
 
@@ -72,6 +74,16 @@ BACKFILL_SECONDS = 120.0  # provision waits this long for a new leaf's history f
 # Sequences at or above this were set by fresh_first_seq (milliseconds since 1970 times 1000).
 TIME_SEQ_FLOOR = 10**12
 KEYED_HISTORY = 10**9  # copies kept per key of a keyed_once stream under replication
+# Every hop must accept what the previous one stored: a refused sourced item stalls its source for
+# good. Sourcing adds a Nats-Stream-Source header (stream, sequence, the source's filters and the
+# item's subject), so replicated streams accept the largest payload a server here may allow plus
+# room for that header; the hub adds the length of its ingress filters (repl_max_msg_size).
+REPL_PAYLOAD_MAX = 1024 * 1024  # the largest server max_payload replication supports
+REPL_HEADER_ROOM = 8 * 1024  # names, hashes and the subject (at most 4 KiB with max_control_line)
+# A compromised leaf cannot fill the hub beyond this per ingress stream. Items normally pass through
+# at once (the hub's copy keeps them); the hub reserves this much of max_file_store per stream.
+INGRESS_MAX_BYTES = 32 * 1024 * 1024
+INGRESS_MAX_AGE = 30 * 24 * 3600.0
 MANIFEST = "leaf.toml"
 OPERATOR_CREDENTIALS = "operator.toml"
 LEAF_CONF = "leaf.conf"
@@ -163,6 +175,12 @@ def hist_subject(domain: str, stream: str) -> str:
     return f"{REPL_PREFIX}.{domain}.down.{stream}.hist"
 
 
+def reply_prefix(domain: str) -> str:
+    """Reply subjects of the leaf operator's requests to the hub (its backfill consumer's state).
+    Upper case: no agent's reply prefix (_INBOX_<agent>, lower case) can overlap it."""
+    return f"_INBOX_LEAF_{domain}"
+
+
 def ingress_stream(domain: str, stream: str) -> str:
     """Hub stream that receives one leaf's deliveries of STREAM, before the hub's filter."""
     return f"IN_{domain}_{stream}"
@@ -191,12 +209,61 @@ def down_filters(replica: Replica, identities: list[str], homed: list[str]) -> l
     return origin_filters(replica, [i for i in identities if i not in set(homed)])
 
 
-def replicable_config(replica: Replica, config: api.StreamConfig) -> tuple[api.StreamConfig, list[str]]:
+def repl_max_msg_size(filters: list[str] | tuple[str, ...] = ()) -> int:
+    """The max_msg_size of a replicated stream whose sources carry FILTERS (subject transforms):
+    the server's payload limit plus the source header, which lists every filter."""
+    return REPL_PAYLOAD_MAX + REPL_HEADER_ROOM + sum(len(f) + 3 for f in filters)
+
+
+def check_max_payload(nc: Any) -> None:
+    """Refuse a server whose payload limit is above what replicated streams accept."""
+    limit = getattr(nc, "max_payload", 0) or 0
+    if limit > REPL_PAYLOAD_MAX:
+        raise ConfigError(
+            f"this server allows payloads of {limit} bytes; leaf replication supports at most "
+            f"{REPL_PAYLOAD_MAX}: lower max_payload in its configuration"
+        )
+
+
+def check_new_hub(stream: str, first_seq: int, last_seq: int, new_hub: bool) -> None:
+    """An empty hub stream at a low first sequence would make leaves that synced with a lost hub
+    skip its first items (they remember a higher position)."""
+    if last_seq == 0 and first_seq < TIME_SEQ_FLOOR and not new_hub:
+        raise CpeerError(
+            f"{stream} on this hub is empty and starts at sequence 1. If this hub replaces one that "
+            "leaf nodes synced with, they would skip its first items: recreate it with an empty data "
+            "volume and run 'cpeer admin leaf attach' before 'cpeer admin provision'. If no leaf ever "
+            "synced with an earlier hub, pass --new-hub"
+        )
+
+
+def check_not_rewound(stream: str, delivered: int, last_seq: int) -> None:
+    """The hub has read a leaf stream beyond its last sequence: the data volume was restored from an
+    older copy, and items written since are skipped until the sequence passes that point."""
+    if delivered > last_seq:
+        raise CpeerError(
+            f"the hub has read {stream} up to sequence {delivered}, beyond this leaf's last "
+            f"({last_seq}): this data volume was restored from an older copy, and new items would be "
+            "skipped. Stop the leaf, remove its data volume (never restore one), start it and run "
+            "provision again"
+        )
+
+
+def replicable_config(
+    replica: Replica, config: api.StreamConfig, filters: list[str] | tuple[str, ...] = ()
+) -> tuple[api.StreamConfig, list[str]]:
     """The stream configuration replication needs, and what changed. A source stream must never
-    refuse an item: a refused sourced item is retried forever and stalls everything behind it."""
+    refuse an item: a refused sourced item is retried forever and stalls everything behind it.
+    FILTERS: the subject transforms of this stream's sources (the hub's ingress filters)."""
     changes: list[str] = []
     if replica.mode != SOURCE:
         return config, changes
+    size = config.max_msg_size
+    if size is not None and size >= 0 and size < repl_max_msg_size(filters):
+        # Larger than the payload any client can publish: a copy with its source header still fits.
+        # Readers keep refusing items above the application limits (client.MESSAGE_MAX_SIZE).
+        config.max_msg_size = repl_max_msg_size(filters)
+        changes.append("accepts sourced copies with their replication header")
     if config.discard_new_per_subject:
         if not replica.keyed_once:
             raise CpeerError(
@@ -414,10 +481,12 @@ def render_block(
     )
 
 
-def local_permissions(block: UserBlock) -> tuple[list[str], list[str]]:
+def local_permissions(block: UserBlock, domain: str | None = None) -> tuple[list[str], list[str]]:
     """A homed user's permissions on its leaf: exactly its hub permissions, plus the hub-domain form
-    of its own writes to hub-written buckets (the same keys, reached through the hub)."""
-    return list(block.publish) + block.hub_writes, list(block.subscribe)
+    of its own writes to hub-written buckets (the same keys, reached through the hub), plus reading
+    the state of the leaf's consumers that feed the hub (for 'cpeer admin leaf status')."""
+    feeds = [f"$JS.API.CONSUMER.INFO.{r.stream}.{up_consumer(domain)}" for r in REPLICAS if r.mode == SOURCE]
+    return list(block.publish) + block.hub_writes + (feeds if domain else []), list(block.subscribe)
 
 
 def leaf_user_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str], list[str]]:
@@ -437,12 +506,15 @@ def leaf_user_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str
         publish.append(f"$JS.FC.{r.stream}.{down_consumer(domain)}.*")
         if r.backfill and writers:
             publish.append(f"$JS.{HUB_DOMAIN}.API.CONSUMER.RESET.{r.stream}.{hist_consumer(domain)}")
+            publish.append(f"$JS.{HUB_DOMAIN}.API.CONSUMER.INFO.{r.stream}.{hist_consumer(domain)}")
             publish.append(f"$JS.FC.{r.stream}.{hist_consumer(domain)}.*")
         if r.mode == SOURCE and writers:
             subscribe.append(f"$JS.{domain}.API.CONSUMER.RESET.{r.stream}.{up_consumer(domain)}")
             subscribe.append(f"$JS.FC.{r.stream}.{up_consumer(domain)}.*")
     publish += [f"{REPL_PREFIX}.{domain}.up.>", "$JSC.R.*"]
     subscribe += [f"{REPL_PREFIX}.{domain}.down.>", "$JSC.R.*", "$LDS.>"]
+    if writers and any(r.backfill for r in REPLICAS):
+        subscribe.append(f"{reply_prefix(domain)}.>")  # answers to the leaf operator's backfill requests
     hub_writers = [b for b in homed if b.hub_writes]
     publish += sorted({s for b in hub_writers for s in b.hub_writes})
     subscribe += sorted({s for b in hub_writers for s in b.subscribe})
@@ -453,13 +525,19 @@ def operator_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str]
     """The leaf-local provisioning identity: create and configure the replicated streams, the
     replication consumers and the homed users' inboxes on this leaf. No message or bucket write."""
     publish = ["$JS.API.INFO"]
+    writers = any(b.signs for b in homed)
     for r in REPLICAS:
         publish += [f"$JS.API.STREAM.{op}.{r.stream}" for op in ("INFO", "CREATE", "UPDATE")]
         if r.mode == MIRROR:
             publish.append(f"$JS.API.STREAM.DELETE.{r.stream}")  # replace the empty copy with a mirror
-        elif any(b.signs for b in homed):
+        elif writers:
             publish += [
                 f"$JS.API.CONSUMER.{op}.{r.stream}.{up_consumer(domain)}" for op in ("DURABLE.CREATE", "INFO")
+            ]
+        if r.backfill and writers:  # start and follow the backfill (the hub's consumer)
+            publish += [
+                f"$JS.{HUB_DOMAIN}.API.CONSUMER.{op}.{r.stream}.{hist_consumer(domain)}"
+                for op in ("RESET", "INFO")
             ]
     for b in homed:
         if b.has_inbox:
@@ -467,7 +545,7 @@ def operator_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str]
                 f"$JS.API.CONSUMER.{op}.CPEER_MSG.inbox-{b.user}"
                 for op in ("DURABLE.CREATE", "INFO", "DELETE")
             ]
-    return publish, ["_INBOX.>"]
+    return publish, ["_INBOX.>", f"{reply_prefix(domain)}.>"]
 
 
 def hub_operator_extra(domain: str) -> list[str]:
@@ -643,7 +721,7 @@ def create(
 
     local_blocks = []
     for b in homed:
-        pub, sub = local_permissions(b)
+        pub, sub = local_permissions(b, domain)
         local_blocks.append(render_block(b.user, b.password, pub, sub, _types_line(b.connection_types)))
     op_pub, op_sub = operator_permissions(domain, homed)
     local_blocks.append(
@@ -768,44 +846,57 @@ def read_manifest(leaf_dir: Path) -> dict[str, Any]:
     return data
 
 
-async def _source_info(js: Any, stream: str, deliver: str) -> dict[str, Any] | None:
-    """The state of STREAM's only source, if it is the one that delivers on DELIVER. The server
-    reports sources without their consumer and in no fixed order, so a backfill runs alone."""
-    info = await _admin(js.stream_info(stream), stream)
-    configured = info.config.sources or []
-    reported = info.sources or []
-    if len(configured) != 1 or len(reported) != 1 or configured[0].consumer.deliver_subject != deliver:
-        return None
-    state = reported[0]
-    active = state.active / 1e9 if isinstance(state.active, int) and state.active >= 0 else None
-    return {"lag": state.lag or 0, "active": active, "messages": info.state.messages}
+async def _hub_request(nc: Any, domain: str, subject: str, payload: bytes = b"") -> dict[str, Any]:
+    """A JetStream API request to the hub through the leaf, answered on this leaf's reply prefix
+    (the only reply subject the leaf identity lets through for the operator)."""
+    inbox = f"{reply_prefix(domain)}.{secrets.token_hex(8)}"
+    sub = await nc.subscribe(inbox, max_msgs=1)
+    try:
+        await nc.publish(subject, payload, reply=inbox)
+        msg = await sub.next_msg(timeout=5)
+    finally:
+        with contextlib.suppress(Exception):
+            await sub.unsubscribe()
+    data = json.loads(msg.data)
+    if "error" in data:
+        raise CpeerError(f"{subject}: {data['error'].get('description', 'error')}")
+    return data
 
 
-async def _backfill(js: Any, streams: list[str], domain: str) -> None:
-    """Wait until every STREAM holds the hub's history for this leaf: its backfill source is active,
-    reports no lag, and the stream stopped growing for longer than a heartbeat."""
+async def _backfill(nc: Any, streams: list[str], domain: str) -> None:
+    """Copy this leaf's homed identities' history from the hub into STREAMS, whose only source is
+    the hub's backfill consumer, and wait until the hub's consumer has delivered everything and this
+    leaf has confirmed storing it (nothing pending, nothing unacknowledged).
+
+    The consumer is first reset to the start of the stream: it may remember a position from an
+    earlier copy of this leaf (lost, or wiped). Judging by the hub's own count, not by the source's
+    view, means a source still retrying its setup (silent, no lag) is never taken for done."""
+    hist = hist_consumer(domain)
+    api_prefix = f"$JS.{HUB_DOMAIN}.API.CONSUMER"
     deadline = time.monotonic() + BACKFILL_SECONDS
-    last: dict[str, Any] = {}
-    stable_since: float | None = None
+    reset: set[str] = set()
+    problem = "no answer from the hub"
     while True:
-        now = {s: await _source_info(js, s, hist_subject(domain, s)) for s in streams}
-        done = all(
-            v is not None and v["active"] is not None and v["active"] <= STALE_SECONDS and v["lag"] == 0
-            for v in now.values()
-        )
-        counts = {s: v and v["messages"] for s, v in now.items()}
-        if done and counts == last:
-            stable_since = stable_since or time.monotonic()
-            if time.monotonic() - stable_since > HEARTBEAT_SECONDS + 1:
-                return
-        else:
-            stable_since = None
-        last = counts
+        waiting: dict[str, int] = {}
+        for s in streams:
+            try:
+                if s not in reset:
+                    await _hub_request(nc, domain, f"{api_prefix}.RESET.{s}.{hist}", b'{"seq": 1}')
+                    reset.add(s)
+                info = await _hub_request(nc, domain, f"{api_prefix}.INFO.{s}.{hist}")
+                waiting[s] = (info.get("num_pending") or 0) + (info.get("num_ack_pending") or 0)
+            except (CpeerError, TimeoutError, ValueError, nats_errors.Error) as exc:
+                problem = str(exc) or type(exc).__name__
+                waiting[s] = -1
+        if all(v == 0 for v in waiting.values()):
+            return
         if time.monotonic() > deadline:
             raise CpeerError(
-                "the history of this leaf's identities did not arrive from the hub. Check that the hub is "
-                "reachable ('cpeer admin leaf status') and that the operator ran 'cpeer admin leaf attach', "
-                "then run provision again (it continues where it stopped)"
+                f"the history of this leaf's identities did not arrive from the hub ({problem}; still "
+                f"waiting: {', '.join(s for s, v in waiting.items() if v)}). Check that the hub is "
+                "reachable ('cpeer admin leaf status'), and that the operator re-ran 'cpeer admin leaf "
+                "create' with this version, recreated the hub and ran 'cpeer admin leaf attach'; then "
+                "run provision again (it continues where it stopped)"
             )
         await asyncio.sleep(1)
 
@@ -825,6 +916,7 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
             f"connected to JetStream domain {actual!r}, expected this leaf's {domain!r}: point --server at "
             "the local leaf (never at the hub)"
         )
+    check_max_payload(peer.nc)
     result = await peer.provision(list(manifest["inboxes"]), first_seq=fresh_first_seq(), claims_bucket=False)
     writers = list(manifest["writers"])
     hub = manifest["hub_domain"]
@@ -866,13 +958,7 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
                     sources = [_source(r.stream, hub, hist_consumer(domain), hist_subject(domain, r.stream))]
             else:
                 delivered = existing.delivered.stream_seq if existing.delivered else 0
-                if delivered > info.state.last_seq:
-                    raise CpeerError(
-                        f"the hub has read {r.stream} up to sequence {delivered}, beyond this leaf's last "
-                        f"({info.state.last_seq}): this data volume was restored from an older copy, and new "
-                        "items would be skipped. Stop the leaf, remove its data volume (never restore one), "
-                        "start it and run provision again"
-                    )
+                check_not_rewound(r.stream, delivered, info.state.last_seq)
                 cfg = existing.config
                 cfg.filter_subjects = origin_filters(r, writers)
                 cfg.filter_subject = None
@@ -883,7 +969,7 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
     if pending:
         backfill = [r.stream for r in pending if r.backfill]
         if backfill:
-            await _backfill(js, backfill, domain)
+            await _backfill(peer.nc, backfill, domain)
         for r in pending:
             info = await _admin(js.stream_info(r.stream), r.stream)
             if r.backfill:  # history is in: back to the regular feed (the history must not loop)
@@ -918,15 +1004,17 @@ def trusted_identities(hub_dir: Path) -> list[str]:
 
 def _ingress_config(main: api.StreamConfig, name: str, source: api.StreamSource) -> api.StreamConfig:
     """A hub stream that only receives one leaf's deliveries: no subjects (nobody publishes to it),
-    nothing refused, the main stream's size limits, and a time-based first sequence."""
+    nothing refused (discard old), bounded in size and age (a compromised leaf cannot fill the
+    hub's disk), and a time-based first sequence."""
+    limits = [b for b in (main.max_bytes, INGRESS_MAX_BYTES) if b and b > 0]
     return api.StreamConfig(
         name=name,
         description=f"context-peer leaf ingress for {main.name} (unfiltered; cpeer admin leaf attach)",
         retention=api.RetentionPolicy.LIMITS,
         storage=api.StorageType.FILE,
-        max_age=main.max_age,
-        max_bytes=main.max_bytes,
-        max_msg_size=main.max_msg_size,
+        max_age=main.max_age or INGRESS_MAX_AGE,
+        max_bytes=min(limits),
+        max_msg_size=repl_max_msg_size(),
         discard=api.DiscardPolicy.OLD,
         duplicate_window=min(120, main.max_age) if main.max_age else 120,
         deny_delete=True,
@@ -934,6 +1022,15 @@ def _ingress_config(main: api.StreamConfig, name: str, source: api.StreamSource)
         allow_rollup_hdrs=False,
         sources=[source],
         first_seq=fresh_first_seq(),
+    )
+
+
+def ingress_source(ingress: str, replica: Replica, writers: list[str]) -> api.StreamSource:
+    """How a hub stream takes in one leaf's ingress stream: the hub's server applies this filter, so
+    only the subjects of the leaf's homed writers get in, whatever the leaf delivers."""
+    return api.StreamSource(
+        name=ingress,
+        subject_transforms=[api.SubjectTransform(src=f, dest="") for f in origin_filters(replica, writers)],
     )
 
 
@@ -945,7 +1042,9 @@ def _is_leaf_source(source: api.StreamSource) -> bool:
     return source.external is None and source.name.startswith("IN_leaf-")
 
 
-async def attach(peer: Any, hub_dir: Path, new_hub: bool = False) -> dict[str, str]:
+async def attach(
+    peer: Any, hub_dir: Path, new_hub: bool = False, clients_upgraded: bool = False
+) -> dict[str, str]:
     """On the hub, as the operator: for every leaf in HUB_DIR/leaves, the consumers that feed it, its
     ingress streams, and the filtered sources that bring its items in. Run again after adding an
     identity or a leaf. Missing streams are created with a time-based first sequence."""
@@ -956,21 +1055,47 @@ async def attach(peer: Any, hub_dir: Path, new_hub: bool = False) -> dict[str, s
             f"connected to JetStream domain {actual!r}, expected {HUB_DOMAIN!r}: run the hub with "
             "nats-hub-leaf.conf and connect to it"
         )
+    from .client import FORMAT_V2  # client imports this module
+
+    check_max_payload(peer.nc)
     leaves = load_hub_leaves(hub_dir)
     identities = trusted_identities(hub_dir)
     blocks = parse_auth((hub_dir / "auth.conf").read_text())
     result = await peer.provision([], first_seq=fresh_first_seq())
+    fmt = await peer.subject_format()
+    if fmt != FORMAT_V2:
+        raise CpeerError(
+            f"this hub's mailbox uses subject format {fmt!r}; leaf nodes need format '2' (inboxes on a "
+            "leaf filter per-recipient subjects only). Finish 'Upgrading to per-recipient subjects' in "
+            "the README ('cpeer admin migrate --finish' and gen-auth.sh --no-legacy-subjects) first"
+        )
+    # The longest ingress filter list of each stream: its source header lists them.
+    ingress_filters: dict[str, list[str]] = {}
+    for data in leaves.values():
+        writers = [u for u in data["users"] if u in blocks and blocks[u].signs]
+        for r in REPLICAS:
+            if r.mode == SOURCE and writers:
+                filters = origin_filters(r, writers)
+                if sum(map(len, filters)) > sum(map(len, ingress_filters.get(r.stream, []))):
+                    ingress_filters[r.stream] = filters
     mains: dict[str, api.StreamConfig] = {}
     for r in REPLICAS:
         info = await _admin(js.stream_info(r.stream), r.stream)
-        if info.state.last_seq == 0 and info.state.first_seq < TIME_SEQ_FLOOR and not new_hub:
+        check_new_hub(r.stream, info.state.first_seq, info.state.last_seq, new_hub)
+        if (
+            r.keyed_once
+            and info.config.discard_new_per_subject
+            and info.state.messages
+            and not clients_upgraded
+        ):
+            # Clients before this version read the first entry of a key with a plain KV get: once the
+            # hub keeps every copy, a reflected later copy would hide the genuine entry from them.
             raise CpeerError(
-                f"{r.stream} on this hub is empty and starts at sequence 1. If this hub replaces one that "
-                "leaf nodes synced with, they would skip its first items: recreate it with an empty data "
-                "volume and run 'cpeer admin leaf attach' before 'cpeer admin provision'. If no leaf ever "
-                "synced with an earlier hub, pass --new-hub"
+                f"{r.stream} holds entries that clients before this version read as write-once. Upgrade "
+                "cpeer for every agent and observer (and restart their MCP servers and 'cpeer listen'), "
+                "then run attach again with --clients-upgraded"
             )
-        config, changes = replicable_config(r, info.config)
+        config, changes = replicable_config(r, info.config, ingress_filters.get(r.stream, ()))
         if changes:
             await _admin(js.update_stream(config), r.stream)
             result[r.stream] = "; ".join(changes)
@@ -1004,23 +1129,18 @@ async def attach(peer: Any, hub_dir: Path, new_hub: bool = False) -> dict[str, s
                 )
             ingress = ingress_stream(domain, r.stream)
             feed = _source(r.stream, domain, up_consumer(domain), up_subject(domain, r.stream))
+            wanted_cfg = _ingress_config(mains[r.stream], ingress, feed)
             try:
                 current = await js.stream_info(ingress)
             except js_errors.NotFoundError:
-                await _admin(js.add_stream(_ingress_config(mains[r.stream], ingress, feed)), ingress)
+                await _admin(js.add_stream(wanted_cfg), ingress)
             else:
                 cfg = current.config
                 cfg.sources = [feed]
+                cfg.max_msg_size = wanted_cfg.max_msg_size
+                cfg.max_bytes, cfg.max_age = wanted_cfg.max_bytes, wanted_cfg.max_age
                 await _admin(js.update_stream(cfg), ingress)
-            # The hub's server applies this filter: only the leaf's homed writers' subjects get in.
-            sources[r.stream].append(
-                api.StreamSource(
-                    name=ingress,
-                    subject_transforms=[
-                        api.SubjectTransform(src=f, dest="") for f in origin_filters(r, writers)
-                    ],
-                )
-            )
+            sources[r.stream].append(ingress_source(ingress, r, writers))
         result[f"leaf {name}"] = f"domain {domain}, homes {', '.join(homed)}"
     for stream, wanted in sources.items():
         config = mains[stream]
@@ -1048,17 +1168,43 @@ def _link_key(src: dict[str, Any]) -> tuple[str, str]:
     return src.get("name", ""), (src.get("external") or {}).get("api") or ""
 
 
+def _feed_state(name: str, infos: list[dict[str, Any]], last_seq: int | None) -> tuple[str, bool]:
+    """The health of one feeding consumer from its readings (oldest first).
+
+    The other side confirms what it stored (flow-control acknowledgements move the ack floor). A
+    feed is STALLED when items wait in every reading and the ack floor never moves: the other side
+    refuses an item, or does not take any. The source's own view (lag, activity) shows nothing of
+    that: it stays active, and its lag can stay 0. A leaf's feed that has read beyond the stream's
+    last sequence means the data volume was restored (REWOUND)."""
+    last = infos[-1]
+    waiting = [(i.get("num_pending") or 0) + (i.get("num_ack_pending") or 0) for i in infos]
+    floors = [(i.get("ack_floor") or {}).get("stream_seq", 0) for i in infos]
+    delivered = (last.get("delivered") or {}).get("stream_seq", 0)
+    state = f"{waiting[-1]} waiting, confirmed up to {floors[-1]}"
+    if last_seq is not None and name.endswith("-up") and delivered > last_seq:
+        return (
+            f"REWOUND: read up to {delivered}, beyond the stream's last {last_seq} (restored data volume)",
+            False,
+        )
+    if len(infos) > 1 and all(waiting) and len(set(floors)) == 1:
+        return f"STALLED (the other side stores nothing): {state}", False
+    return f"ok: {state}", True
+
+
 async def status(
-    nc: Any, samples: int = 2, interval: float = HEARTBEAT_SECONDS / 2
+    nc: Any, samples: int = 2, interval: float = HEARTBEAT_SECONDS + 1
 ) -> tuple[str | None, list[StreamHealth]]:
     """Replication health of this server's streams: every source and mirror with its lag and the
-    time since it was last active, including the leaf links behind the hub's ingress streams. Any
-    identity may run it. An observer may read the main streams but not the hub's ingress streams or
-    the domain: those show as not readable, which is not a failure.
+    time since it was last active, including the leaf links behind the hub's ingress streams, and
+    the consumers on this server that feed the other side. Any identity may run it. An observer may
+    read the main streams but not the hub's ingress streams, the feeds or the domain: those show as
+    not readable, which is not a failure. The feeds are readable by the hub's operator (on the hub)
+    and by every homed identity (on a leaf).
 
-    A link is STALE when it reports an error or has been silent for longer than STALE_SECONDS, and
-    STALLED when it has a lag that never shrinks across SAMPLES readings INTERVAL seconds apart: a
-    source retrying an item the stream refuses stays active while nothing behind it arrives."""
+    A link is STALE when it reports an error or has been silent for longer than STALE_SECONDS. A
+    feed is STALLED when items wait in every one of SAMPLES readings INTERVAL seconds apart and the
+    other side confirms nothing (see _feed_state); INTERVAL is longer than a heartbeat, after which
+    a healthy link has confirmed what it got."""
 
     async def request(subject: str) -> dict[str, Any]:
         return json.loads((await nc.request(subject, b"", timeout=5)).data)
@@ -1077,10 +1223,42 @@ async def status(
         out = [("mirror", data["mirror"])] if data.get("mirror") else []
         return out + [("source", s) for s in data.get("sources") or []]
 
+    def feeds_of(reading: dict[str, dict[str, Any]]) -> list[tuple[str, str]]:
+        """The consumers on this server that feed the other side: on a leaf, its feed to the hub; on
+        the hub, the feed of every leaf behind an ingress stream (a leaf with only observers has
+        none, and its feed is not checked)."""
+        if domain and domain.startswith("leaf-"):
+            return [(r.stream, up_consumer(domain)) for r in REPLICAS if r.mode == SOURCE]
+        if domain != HUB_DOMAIN:
+            return []
+        leaves = sorted(
+            {
+                n.removeprefix("IN_").removesuffix(f"_{r.stream}")
+                for r in REPLICAS
+                for _, s in links_of(reading.get(r.stream, {}))
+                if (n := s.get("name", "")).startswith("IN_leaf-") and n.endswith(f"_{r.stream}")
+            }
+        )
+        return [(r.stream, down_consumer(d)) for d in leaves for r in REPLICAS]
+
     domain = None
     with contextlib.suppress(Exception):
         domain = (await request("$JS.API.INFO")).get("domain")
+    feeds_unreadable: set[str] = set()
+
+    async def feed(stream: str, consumer: str) -> dict[str, Any] | None:
+        """A feeding consumer's state; None if it does not exist or this identity may not read it."""
+        if consumer in feeds_unreadable:
+            return None
+        try:
+            data = await request(f"$JS.API.CONSUMER.INFO.{stream}.{consumer}")
+        except Exception:  # noqa: BLE001 - not readable with this identity
+            feeds_unreadable.add(consumer)
+            return None
+        return None if "error" in data else data
+
     readings: list[dict[str, dict[str, Any]]] = []
+    feed_readings: list[dict[tuple[str, str], dict[str, Any]]] = []
     for n in range(max(1, samples)):
         if n:
             await asyncio.sleep(interval)
@@ -1092,6 +1270,10 @@ async def status(
                 if not src.get("external") and name.startswith("IN_") and name not in reading:
                     reading[name] = await info(name)
         readings.append(reading)
+        feed_readings.append({})
+        for stream, consumer in feeds_of(reading):
+            if (data := await feed(stream, consumer)) is not None:
+                feed_readings[-1][(stream, consumer)] = data
 
     def health(stream: str, nested: bool = False) -> tuple[list[tuple[str, str]], bool]:
         last = readings[-1][stream]
@@ -1142,6 +1324,18 @@ async def status(
     for r in REPLICAS:
         last = readings[-1][r.stream]
         links, ok = health(r.stream)
+        last_seq = (last.get("state") or {}).get("last_seq")
+        for stream, consumer in sorted(feed_readings[-1]):
+            if stream != r.stream:
+                continue
+            infos = [f[(stream, consumer)] for f in feed_readings if (stream, consumer) in f]
+            state, feed_ok = _feed_state(consumer, infos, last_seq)
+            links.append((f"feed {consumer}", state))
+            ok = ok and feed_ok
+        if feeds_unreadable and r is REPLICAS[0]:
+            links.append(
+                ("feeds", "not readable with this identity (run status as the operator or a homed agent)")
+            )
         if "error" in last:
             report.append(StreamHealth(r.stream, 0, links, False))
             continue
