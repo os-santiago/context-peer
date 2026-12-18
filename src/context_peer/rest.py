@@ -218,8 +218,14 @@ async def wait(peer, stop=None):
         info = current(peer)
         if not info:
             with probe(peer) as ready:
-                if ready:
-                    break
+                if ready and not refreshed:
+                    return
+            if ready:
+                await publish(peer)
+                if not current(peer):
+                    return
+                refreshed = None
+                continue
         at = now()
         if info and (not refreshed or refreshed[0] != info or at >= refreshed[1]):
             await publish(peer)
@@ -233,5 +239,3 @@ async def wait(peer, stop=None):
                 return
             except TimeoutError:
                 pass
-    if refreshed:
-        await publish(peer)

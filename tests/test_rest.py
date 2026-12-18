@@ -329,3 +329,23 @@ def test_del_round_trip(tmp_path):
     cfg = Config(usage_limit_patterns=["\x7f", "🌐", "\x01"])
     path.write_text(cfg.to_toml())
     assert load(path) == cfg
+
+
+async def test_wait_observes_renewal_during_idle_publish(tmp_path, monkeypatch):
+    peer = SimpleNamespace(cfg=Config(agent="a"), state=SimpleNamespace(dir=tmp_path))
+    statuses = []
+
+    async def publish(status, **fields):
+        statuses.append(status)
+        if statuses == ["resting", "idle"]:
+            rest.update(peer, "usage-limit")
+
+    async def clear(delay):
+        rest.update(peer, "clear")
+
+    peer.presence_set = publish
+    monkeypatch.setattr(asyncio, "sleep", clear)
+    rest.update(peer, "usage-limit")
+    await rest.wait(peer)
+    assert statuses == ["resting", "idle", "resting", "idle"]
+    assert not rest.current(peer)
