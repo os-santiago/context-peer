@@ -17,7 +17,7 @@ import pytest
 from context_peer import cli, leaf
 from context_peer.client import Peer
 from context_peer.config import Config, load
-from context_peer.errors import ConfigError
+from context_peer.errors import ConfigError, CpeerError
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
@@ -54,6 +54,66 @@ def test_the_plan_covers_the_streams_and_only_the_context_is_hub_written():
             assert t.count("{u}") == 1 and t.endswith(("{u}", "{u}.*"))
 
 
+def test_the_hub_never_feeds_a_leaf_its_own_identities():
+    """Loop prevention: an item written on a leaf must never come back to it (a down feed that
+    included homed identities would bounce every item between the two nodes)."""
+    everyone = ["aider", "claude", "codex", "gemini", "human"]
+    for r in leaf.REPLICAS:
+        filters = leaf.down_filters(r, everyone, ["codex", "aider"])
+        if r.mode == leaf.MIRROR:
+            assert filters is None
+            continue
+        assert filters == leaf.origin_filters(r, ["claude", "gemini", "human"])
+        assert not [f for f in filters if ".codex" in f or ".aider" in f]
+    assert leaf.down_filters(leaf.REPLICAS[0], ["codex"], ["codex"]) == []
+
+
+def test_a_source_stream_never_refuses_a_sourced_item():
+    """A refused sourced item is retried forever and stalls everything behind it (audit finding 1)."""
+    from nats.js import api
+
+    log = next(r for r in leaf.REPLICAS if r.stream == "KV_CPEER_LOG")
+    cfg = api.StreamConfig(
+        name="KV_CPEER_LOG",
+        max_msgs_per_subject=1,
+        discard=api.DiscardPolicy.NEW,
+        discard_new_per_subject=True,
+    )
+    fixed, changes = leaf.replicable_config(log, cfg)
+    assert (
+        fixed.discard_new_per_subject is False
+        and fixed.max_msgs_per_subject == leaf.KEYED_HISTORY
+        and changes
+    )
+    # A write-once stream that readers do not resolve by "first verified copy" is refused.
+    once = leaf.Replica("CPEER_DONE", leaf.SOURCE, ("$KV.CPEER_DONE.{u}",))
+    with pytest.raises(CpeerError, match="mirror"):
+        leaf.replicable_config(once, api.StreamConfig(name="CPEER_DONE", discard_new_per_subject=True))
+    queue = leaf.Replica("CPEER_TASKS", leaf.SOURCE, ("cpeer.tasks.{u}",))
+    with pytest.raises(CpeerError, match="discard old"):
+        leaf.replicable_config(
+            queue, api.StreamConfig(name="CPEER_TASKS", max_msgs=10, discard=api.DiscardPolicy.NEW)
+        )
+    msg = leaf.REPLICAS[0]
+    fixed, _ = leaf.replicable_config(
+        msg, api.StreamConfig(name="CPEER_MSG", max_age=86400.0, duplicate_window=120.0)
+    )
+    assert fixed.duplicate_window == 86400.0  # ids remembered for the whole retention
+    for r in leaf.REPLICAS:
+        if r.mode == leaf.SOURCE and not r.keyed_once:
+            leaf.replicable_config(r, api.StreamConfig(name=r.stream, max_msgs_per_subject=1))  # allowed
+
+
+def test_fresh_first_seq_is_above_any_earlier_incarnation():
+    """A recreated stream must start above every sequence a peer remembers (audit finding 2)."""
+    old_start = leaf.fresh_first_seq(1_700_000_000.0)
+    one_hour_later = leaf.fresh_first_seq(1_700_003_600.0)
+    assert old_start >= leaf.TIME_SEQ_FLOOR
+    assert one_hour_later > old_start + 1_000_000  # an old copy with a million items is still below
+    assert leaf.fresh_first_seq(1_700_000_000.0) > 10_000_000  # and so is a hub that started at 1
+    assert leaf.fresh_first_seq() < 2**63  # fits a JetStream sequence
+
+
 def test_origin_filters_name_the_writer_and_never_overlap():
     msg = leaf.REPLICAS[0]
     filters = leaf.origin_filters(msg, ["codex", "aider", "codex"])
@@ -78,7 +138,7 @@ def test_the_leaf_identity_carries_no_mailbox_bucket_or_foreign_subject():
         if subject.startswith("$JS.hub.API."):
             assert (
                 ".CONSUMER.RESET." in subject
-                and subject.endswith(".repl-leaf-a-down")
+                and subject.endswith((".repl-leaf-a-down", ".repl-leaf-a-hist"))
                 or (subject == "$JS.hub.API.$KV.CPEER_CTX.*.environment")
             )
         if subject.startswith("$JS.leaf-a.API."):
@@ -101,6 +161,15 @@ def test_local_permissions_are_the_hub_permissions_plus_the_same_writes_through_
     assert subscribe == ["_INBOX_codex.>"]
     human_like = block("human", ["$KV.CPEER_CTX.*.context"])
     assert leaf.local_permissions(human_like)[0][-1] == "$JS.hub.API.$KV.CPEER_CTX.*.context"
+
+
+def test_the_hub_operator_gets_only_this_leafs_feeds_and_ingress():
+    extra = leaf.hub_operator_extra("leaf-a")
+    assert "$JS.API.STREAM.CREATE.IN_leaf-a_CPEER_MSG" in extra
+    assert "$JS.API.CONSUMER.DURABLE.CREATE.KV_CPEER_LOG.repl-leaf-a-hist" in extra
+    assert not [s for s in extra if "leaf-b" in s or s.endswith((".>", ".*"))]
+    assert not [s for s in extra if ".DELETE." in s and "STREAM" in s]
+    assert not [s for s in extra if "KV_CPEER_PRESENCE.repl-leaf-a-hist" in s]  # no presence history
 
 
 def test_the_operator_can_configure_streams_but_not_write_items():
@@ -136,6 +205,28 @@ def test_parse_auth_refuses_settings_it_cannot_carry():
     )
     with pytest.raises(ConfigError, match="cannot carry"):
         leaf.parse_auth(text)
+    allow = '      permissions: {{\n        publish: {{ allow: ["a"] }}\n{extra}'
+    base = '        subscribe: {{ allow: ["_INBOX_codex.>"] }}\n      }}\n    }}\n  ]\n}}\n'
+    head = 'authorization {{\n  users = [\n    {{\n      user: "codex"\n      password: "h"\n{top}'
+    for top, extra in (
+        ("", "        allow_responses: true\n"),  # inside permissions, next to valid allow lists
+        ('      account: "other"\n', ""),  # an unknown key next to user and password
+        ('      allowed_connection_types: ["STANDARD"]\n      bearer_token: true\n', ""),
+    ):
+        text = (head + allow + base).format(top=top, extra=extra)
+        with pytest.raises(ConfigError, match="cannot carry"):
+            leaf.parse_auth(text)
+    ok = (head + allow + base).format(top='      allowed_connection_types: ["STANDARD"]\n', extra="")
+    assert leaf.parse_auth(ok)["codex"].connection_types == ("STANDARD",)
+
+
+def test_gen_auth_flags_keep_the_hub_without_legacy_subjects():
+    legacy = block("codex", ["cpeer.msg.*.*.codex.*", "cpeer.msg.*.*.codex"])
+    current = block("codex", ["cpeer.msg.*.*.codex.*"])
+    human = block("human", ["cpeer.msg.*.*.human.*"])
+    assert leaf.gen_auth_flags({"codex": legacy, "human": human}) == []
+    assert leaf.gen_auth_flags({"codex": current, "human": human}) == ["--no-legacy-subjects"]
+    assert leaf.gen_auth_flags({"human": human}) == []  # nothing to tell: keep the default
 
 
 def test_hub_domain_setting_and_init_leaf(tmp_path, monkeypatch):
@@ -195,11 +286,43 @@ async def test_status_flags_stale_and_failing_links():
                 }
             return type("M", (), {"data": json.dumps(body).encode()})()
 
-    domain, report = await leaf.status(FakeNC())
+    domain, report = await leaf.status(FakeNC(), samples=1)
     assert domain == "leaf-a"
     ok = {item.stream: item.ok for item in report}
     assert ok == {"CPEER_MSG": True, "KV_CPEER_LOG": False, "KV_CPEER_PRESENCE": False, "KV_CPEER_CTX": True}
     assert report[0].links == [("source $JS.hub.API", "ok: lag 0, active 0.0s ago")]
+
+
+async def test_status_flags_a_stalled_source_and_looks_behind_the_ingress():
+    """A source retrying an item its stream refuses stays active, but its lag never shrinks."""
+
+    def reply(body):
+        return type("M", (), {"data": json.dumps(body).encode()})()
+
+    class FakeNC:
+        sample = 0
+
+        async def request(self, subject, payload, timeout):
+            name = subject.rsplit(".", 1)[-1]
+            if subject == "$JS.API.INFO":
+                return reply({"domain": "hub"})
+            if name == "CPEER_MSG":  # catching up: the lag shrinks
+                self.sample += 1
+                src = {"name": "IN_leaf-a_CPEER_MSG", "lag": 5 if self.sample == 1 else 1, "active": 1}
+            elif name == "KV_CPEER_LOG":  # stalled: the same lag, and always active
+                src = {"name": "IN_leaf-a_KV_CPEER_LOG", "lag": 3, "active": 1}
+            elif name.startswith("IN_leaf-a"):
+                src = {"name": "x", "lag": 0, "active": 1, "external": {"api": "$JS.leaf-a.API"}}
+            else:
+                return reply({"state": {"messages": 0}})
+            return reply({"state": {"messages": 9}, "sources": [src]})
+
+    _, report = await leaf.status(FakeNC(), samples=2, interval=0)
+    by = {item.stream: item for item in report}
+    assert by["CPEER_MSG"].ok, by["CPEER_MSG"].links
+    assert not by["KV_CPEER_LOG"].ok
+    assert any("STALLED" in state for _, state in by["KV_CPEER_LOG"].links)
+    assert any("$JS.leaf-a.API" in what for what, _ in by["CPEER_MSG"].links)  # behind the ingress
 
 
 @pytest.fixture
@@ -274,6 +397,28 @@ def test_create_writes_the_hub_side_and_a_complete_bundle(hub, tmp_path, monkeyp
         leaf.create("b", ["nobody"], "tls://192.0.2.1:7422", hub, output=tmp_path / "b.tar")
     with pytest.raises(ConfigError, match="hub-url"):
         leaf.create("b", ["aider"], "nats://192.0.2.1:7422", hub, output=tmp_path / "b.tar")
+    assert local["codex"].connection_types == ("STANDARD",)  # no leaf or websocket logins on the leaf
+
+
+@needs_tools
+def test_create_keeps_the_hub_without_legacy_subjects(hub, tmp_path, monkeypatch):
+    """Rerunning gen-auth.sh without the hub's --no-legacy-subjects would widen every agent again."""
+    monkeypatch.delenv("CPEER_HUMAN_DIR", raising=False)
+    env = {k: v for k, v in os.environ.items() if k != "CPEER_HUMAN_DIR"}
+    out = subprocess.run(
+        ["./gen-auth.sh", "codex", "--no-legacy-subjects"],
+        cwd=hub,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert out.returncode == 0, out.stderr
+    leaf.create("a", ["codex"], "tls://192.0.2.1:7422", hub, output=tmp_path / "a.tar")
+    blocks = leaf.parse_auth((hub / "auth.conf").read_text())
+    for name in ("claude", "codex", "aider"):
+        assert f"cpeer.msg.*.*.{name}" not in blocks[name].publish, name
+        assert blocks[name].connection_types == ("STANDARD",)
 
 
 @needs_tools

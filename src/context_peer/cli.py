@@ -252,14 +252,14 @@ def cmd_leaf(args: argparse.Namespace) -> int:
             domain, report = await leaf.status(peer.nc)
             print(f"JetStream domain: {domain or 'none'}")
             for item in report:
-                print(f"{'ok' if item.ok else 'STALE'} {item.stream}: {item.messages} messages")
+                print(f"{'ok' if item.ok else 'PROBLEM'} {item.stream}: {item.messages} messages")
                 for what, state in item.links:
                     print(f"  {what}: {state}")
             return 0 if all(item.ok for item in report) else 1
         if args.leaf_cmd == "provision":
             result = await leaf.provision(peer, manifest)
         else:
-            result = await leaf.attach(peer, Path(args.hub_dir).expanduser().absolute())
+            result = await leaf.attach(peer, Path(args.hub_dir).expanduser().absolute(), new_hub=args.new_hub)
         for name, state in result.items():
             print(f"ok {name}: {state}")
         return 0
@@ -834,10 +834,17 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("-o", "--output", help="output file (default NAME.cpeer-leaf.tar); never overwritten")
     h = lsub.add_parser("attach", help="hub, as human: feed every leaf and source its items (idempotent)")
     h.add_argument("--hub-dir", default=".", help="directory with leaves/ and trusted_keys.toml (default .)")
+    h.add_argument(
+        "--new-hub",
+        action="store_true",
+        help="accept empty streams that start at sequence 1 (no leaf ever synced with an earlier hub)",
+    )
     h = lsub.add_parser("provision", help="leaf host, as the leaf operator: streams, inboxes, replication")
     h.add_argument("--leaf-dir", default=".", help="where the leaf bundle was extracted (default .)")
     h.add_argument("--server", help="the local leaf's URL (default from the bundle: nats://127.0.0.1:4222)")
-    lsub.add_parser("status", help="replication health of the connected server's streams (exit 1 if stale)")
+    lsub.add_parser(
+        "status", help="replication health of the connected server's streams (exit 1 if stale or stalled)"
+    )
 
     s = sub.add_parser(
         "issue", help="issue-driven coordination: one thread per GitHub issue (docs/ai-sdlc-protocol.md)"

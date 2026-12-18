@@ -7,6 +7,8 @@
 #   credentials files (mode 600): agents in deploy/secrets/<agent>.toml, the operator in
 #   $CPEER_HUMAN_DIR/human.toml (default deploy/human/), kept apart from agent secrets.
 #   Copy each file to its owner over a secure channel. Passwords are never printed.
+# * Every user may connect only as a client (allowed_connection_types STANDARD): never as a leaf
+#   node, a websocket or MQTT client.
 # * The `human` user is the operator: the only identity whose messages may carry approval
 #   meaning, the only one that may write <project>.context, and the only one that may
 #   create the stream, buckets and inbox consumers (`cpeer admin provision`). Run it
@@ -152,6 +154,7 @@ user_block() {
     {
       user: "$u"
       password: "$hash"
+      allowed_connection_types: ["STANDARD"]
       permissions: {
         publish: {
           # Allow-list only. No consumer creation (a consumer's delivery subject is not checked
@@ -222,6 +225,7 @@ observer_block() {
     {
       user: "$o"
       password: "$hash"
+      allowed_connection_types: ["STANDARD"]
       permissions: {
         publish: {
           # Observer: read requests to the JetStream API of the context-peer streams only.

@@ -210,6 +210,14 @@ def topo(tmp_path_factory):
             t.monitors[key] = port(c, 8222)
         wait_for(lambda: len(leafz(t.monitors["hub"])) == 2, "both leaves to connect")
 
+        human_cfg = base / "human-config.toml"
+        write(t.cfg("human", "setup"), human_cfg)
+        attach = ["--config", str(human_cfg), "admin", "leaf", "attach", "--hub-dir", str(h)]
+        # Install order: attach first (it creates the hub's streams with a time-based first sequence
+        # and the feeds), then the hub's inboxes, then each leaf (backfill, then its feeds to the hub),
+        # then attach once more so the hub's ingress sources start at once instead of after a retry.
+        assert cli.main(attach) == 0
+
         async def provision():
             async with Peer(t.cfg("human", "setup")) as human:
                 await human.provision(["claude"])
@@ -219,13 +227,7 @@ def topo(tmp_path_factory):
             assert (
                 cli.main(["admin", "leaf", "provision", "--leaf-dir", str(d), "--server", t.urls[name]]) == 0
             )
-        human_cfg = base / "human-config.toml"
-        write(t.cfg("human", "setup"), human_cfg)
-        assert cli.main(["--config", str(human_cfg), "admin", "leaf", "attach", "--hub-dir", str(h)]) == 0
-        for name, d in t.leaf_dirs.items():  # again, now that the hub feeds exist: starts at once
-            assert (
-                cli.main(["admin", "leaf", "provision", "--leaf-dir", str(d), "--server", t.urls[name]]) == 0
-            )
+        assert cli.main(attach) == 0
         asyncio.run(wait_healthy(t))
         yield t
     finally:
@@ -248,7 +250,7 @@ async def wait_healthy(t: Topology, timeout: float = 60) -> None:
         Peer(t.cfg(users["b"], "health")) as b,
     ):
         while True:
-            reports = [(await leaf.status(p.nc))[1] for p in (hub, a, b)]
+            reports = [(await leaf.status(p.nc, samples=1))[1] for p in (hub, a, b)]
             if all(item.ok for report in reports for item in report):
                 return
             if time.time() > deadline:
@@ -343,13 +345,14 @@ async def test_messages_reach_every_node(topo, project):
 async def test_context_is_written_on_the_hub_and_read_everywhere(topo, project):
     ps = await peers(topo, project, "human", "claude", "codex", "gemini", "tiamos")
     try:
-        await ps["human"].ctx_put(project, "context", "decided on the hub")
+        first = await ps["human"].ctx_put(project, "context", "decided on the hub")
+        assert first >= leaf.TIME_SEQ_FLOOR  # the hub's streams start at a time-based sequence
         rev = await ps["codex"].ctx_put(project, "environment", "written from leaf a")
         for reader in ("codex", "gemini", "tiamos", "claude"):
             deadline = time.time() + 10
             while True:
                 try:
-                    assert await ps[reader].ctx_get(project, "context") == ("decided on the hub", 1)
+                    assert await ps[reader].ctx_get(project, "context") == ("decided on the hub", first)
                     assert await ps[reader].ctx_get(project, "environment") == ("written from leaf a", rev)
                     break
                 except Exception:
@@ -387,8 +390,9 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         assert (await ps["aider"].ctx_get(project, "context"))[0] == "before the partition"  # mirror
         with pytest.raises(CpeerError, match="hub is unreachable"):
             await ps["codex"].ctx_put(project, "environment", "needs the hub")
-        # Meanwhile, the rest of the world writes to leaf a's agents.
+        # Meanwhile, the rest of the world writes to leaf a's agents, and a later handoff on the hub.
         from_hub = await ps["claude"].send(to="codex", thread="t", type="note", body="from the hub")
+        newest = await ps["claude"].handoff_write(project, handoff_module.TEMPLATE)
         from_b = await ps["gemini"].send(to="aider", thread="t", type="note", body="from leaf b")
         await asyncio.sleep(2)
 
@@ -399,15 +403,20 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         assert sorted(m["id"] for m in got_claude) == sorted(bulk)  # all, exactly once
         assert [m["id"] for m in await collect(ps["codex"], project, 1)] == [from_hub["id"]]
         assert [m["id"] for m in await collect(ps["aider"], project, 1)] == [from_b["id"]]
-        for reader in ("claude", "gemini"):
+        # The hub stores leaf a's handoff after claude's newer one, so "latest by stream order" would
+        # differ between nodes; latest by signed time is the same everywhere.
+        for reader in ("claude", "codex", "gemini"):
             deadline = time.time() + CONVERGE_SECONDS
-            latest = None
-            while latest != handoff and time.time() < deadline:
+            while True:
                 try:
-                    latest = (await ps[reader].handoff_latest(project))[0]
+                    await ps[reader].handoff_get(handoff)
+                    await ps[reader].handoff_get(newest)
+                    break
                 except CpeerError:
+                    if time.time() > deadline:
+                        raise
                     await asyncio.sleep(0.5)
-            assert latest == handoff, reader
+            assert (await ps[reader].handoff_latest(project))[0] == newest, reader
         # Every node holds the same messages of this project, each exactly once.
         filt = f"{envelope.SUBJECT_PREFIX}.{project}.>"
         views = {u: await stream_ids(ps[u], STREAM, filt) for u in ("claude", "codex", "gemini")}
@@ -426,6 +435,137 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
     finally:
         if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
             topo.heal("a")
+        await close(ps)
+
+
+async def _log_key_on(peer: Peer, key: str) -> bool:
+    try:
+        await peer.js.get_msg("KV_CPEER_LOG", subject=f"$KV.CPEER_LOG.{key}", seq=1, next=True)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _until(check, what: str, timeout: float = CONVERGE_SECONDS) -> None:
+    deadline = time.time() + timeout
+    while not await check():
+        if time.time() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.5)
+
+
+async def _log_status_ok(peer: Peer) -> bool:
+    _, report = await leaf.status(peer.nc)
+    return all(item.ok for item in report if item.stream == "KV_CPEER_LOG")
+
+
+async def test_a_colliding_log_key_never_stalls_the_feed_to_the_hub(topo, project):
+    """Audit finding 1, leaf to hub: a reflected write lands on a log key at the hub while leaf a,
+    partitioned, writes the genuine entry. After the heal the genuine entry and everything behind it
+    must still arrive, readers must take the genuine entry, and status must stay healthy."""
+    ps = await peers(topo, project, "claude", "codex", "aider")
+    try:
+        topo.partition("a")
+        await asyncio.sleep(1)
+        await rejoin(topo, project, ps)
+        k1 = await ps["codex"].handoff_write(project, handoff_module.TEMPLATE)
+        # Reflection by a hub user: the server's reply to any request lands on the reply subject.
+        await ps["claude"].nc.publish("$JS.API.INFO", b"", reply=f"$KV.CPEER_LOG.{k1}")
+        await ps["claude"].nc.flush()
+        await _until(lambda: _log_key_on(ps["claude"], k1), "the reflected junk on the hub")
+        topo.heal("a")
+        await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+        await rejoin(topo, project, ps)
+        k2 = await ps["aider"].handoff_write(project, handoff_module.TEMPLATE)
+        await _until(lambda: _log_key_on(ps["claude"], k2), "aider's later handoff on the hub")
+        assert await ps["claude"].handoff_get(k1) == handoff_module.TEMPLATE  # junk first, genuine second
+        assert await _log_status_ok(ps["claude"])
+    finally:
+        if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
+            topo.heal("a")
+        await close(ps)
+
+
+async def test_a_colliding_log_key_never_stalls_the_feed_to_a_leaf(topo, project):
+    """Audit finding 1, hub to leaf: a leaf user reflects onto a key the hub wrote meanwhile."""
+    ps = await peers(topo, project, "claude", "gemini")
+    try:
+        topo.partition("b")
+        await asyncio.sleep(1)
+        await rejoin(topo, project, ps)
+        k1 = await ps["claude"].handoff_write(project, handoff_module.TEMPLATE)
+        g = await nats.connect(
+            topo.urls["b"], user="gemini", password=_password(topo, "gemini"), inbox_prefix="_INBOX_gemini"
+        )
+        await g.publish("$JS.API.INFO", b"", reply=f"$KV.CPEER_LOG.{k1}")
+        await g.flush()
+        await g.close()
+        await _until(lambda: _log_key_on(ps["gemini"], k1), "the reflected junk on leaf b")
+        topo.heal("b")
+        await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+        await rejoin(topo, project, ps)
+        k2 = await ps["claude"].handoff_write(project, handoff_module.TEMPLATE)
+        await _until(lambda: _log_key_on(ps["gemini"], k2), "claude's later handoff on leaf b")
+        assert await ps["gemini"].handoff_get(k1) == handoff_module.TEMPLATE
+        assert await _log_status_ok(ps["gemini"])
+    finally:
+        if topo.leaf_container("b") not in rt("network", "inspect", topo.hubnet):
+            topo.heal("b")
+        await close(ps)
+
+
+async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back(topo, project):
+    """Audit findings 2 and 5. Leaf b's data is lost (container recreated) and it is provisioned
+    again: its identity's earlier items come back from the hub (backfill), and the items written
+    after the recovery all reach the hub, each stored once."""
+    ps = await peers(topo, project, "claude", "gemini")
+    pre = [
+        (await ps["gemini"].send(to="claude", thread="pre", type="note", body=f"pre {i}"))["id"]
+        for i in range(5)
+    ]
+    pre_handoff = await ps["gemini"].handoff_write(project, handoff_module.TEMPLATE)
+    decision = await ps["gemini"].decision_add(project, "before-the-loss", "kept")
+    assert sorted(m["id"] for m in await collect(ps["claude"], project, 5)) == sorted(pre)
+    await close(ps)
+    c, d = topo.leaf_container("b"), topo.leaf_dirs["b"]
+    rt("rm", "-f", c)
+    files = [(d / f, f"/etc/nats/{f}") for f in ("nats-leaf.conf", "leaf.conf")]
+    topo.containers.remove(c)
+    topo.start(
+        c, f"cpeer-lt-{topo.run}-net-b", [*files, (d / "tls", "/etc/nats/tls")], "/etc/nats/nats-leaf.conf"
+    )
+    rt("network", "connect", topo.hubnet, c)
+    topo.refresh_ports("b")
+    wait_for(lambda: len(leafz(topo.monitors["hub"])) == 2, "leaf b back")
+    provision = ["admin", "leaf", "provision", "--leaf-dir", str(d), "--server", topo.urls["b"]]
+    assert await asyncio.to_thread(cli.main, provision) == 0
+    attach = [
+        "--config",
+        str(topo.base / "human-config.toml"),
+        "admin",
+        "leaf",
+        "attach",
+        "--hub-dir",
+        str(topo.hub_dir),
+    ]
+    assert await asyncio.to_thread(cli.main, attach) == 0
+    await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+    ps = await peers(topo, project, "claude", "gemini")
+    try:
+        # History is back on the new leaf.
+        assert (await ps["gemini"].handoff_latest(project))[0] == pre_handoff
+        assert [x["key"] for x in await ps["gemini"].decision_list(project)] == [decision]
+        filt = f"{envelope.SUBJECT_PREFIX}.{project}.>"
+        assert sorted(await stream_ids(ps["gemini"], STREAM, filt)) == sorted(pre)
+        # Nothing written after the recovery is skipped.
+        post = [
+            (await ps["gemini"].send(to="claude", thread="post", type="note", body=f"post {i}"))["id"]
+            for i in range(8)
+        ]
+        assert sorted(m["id"] for m in await collect(ps["claude"], project, 8)) == sorted(post)
+        hub_ids = await stream_ids(ps["claude"], STREAM, filt)
+        assert sorted(hub_ids) == sorted(pre + post)  # the backfill sent back is stored once
+    finally:
         await close(ps)
 
 
@@ -632,3 +772,116 @@ async def test_hub_feeds_carry_only_other_identities(topo):
             leaf.origin_filters(leaf.REPLICAS[0], ["aider", "codex"])
         )
         assert up.config.ack_policy == api.AckPolicy.FLOW_CONTROL
+
+
+async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, project):
+    """Audit finding 3. Leaf a's host is compromised: it replaces its leaf with its own JetStream
+    (domain leaf-a) and a feeding consumer without filters, and delivers on its OWN up subjects
+    items under another writer's subject (human to claude) and a delete of claude's presence. The
+    hub stores them in leaf a's ingress stream, but its filter lets only leaf a's homed writers into
+    the hub's streams, so neither the hub nor leaf b ever stores them."""
+    rt("stop", topo.leaf_container("a"))
+    wait_for(lambda: len(leafz(topo.monitors["hub"])) == 1, "leaf a gone")
+    d = topo.base / f"rogue-js-{uuid.uuid4().hex[:6]}"
+    d.mkdir(mode=0o700)
+    url = re.search(r'urls: \["([^"]+)"\]', (topo.leaf_dirs["a"] / leaf.LEAF_CONF).read_text()).group(1)
+    pw = secrets.token_hex(16)  # throwaway
+    conf = d / "rogue.conf"
+    conf.write_text(
+        "listen: 0.0.0.0:4222\nhttp: 0.0.0.0:8222\n"
+        "jetstream { store_dir: /tmp/js, domain: leaf-a }\n"
+        f'authorization {{ users = [ {{ user: "root", password: "{pw}" }} ] }}\n'
+        f'leafnodes {{ remotes = [ {{ urls: ["{url}"], tls {{ cert_file: /etc/nats/tls/leaf-cert.pem, '
+        "key_file: /etc/nats/tls/leaf-key.pem, ca_file: /etc/nats/tls/ca.pem } } ] }\n"
+    )
+    conf.chmod(0o600)
+    name = f"cpeer-lt-{topo.run}-roguejs"
+    net = topo.network(f"{name}-net")
+    topo.start(
+        name,
+        net,
+        [(conf, "/etc/nats/rogue.conf"), (topo.leaf_dirs["a"] / "tls", "/etc/nats/tls")],
+        "/etc/nats/rogue.conf",
+    )
+    rt("network", "connect", topo.hubnet, name)
+    wait_for(lambda: len(leafz(topo.monitors["hub"])) == 2, "the rogue leaf to connect")
+    root = await nats.connect(f"nats://127.0.0.1:{port(name, 4222)}", user="root", password=pw)
+    js = root.jetstream()
+    ps = await peers(topo, project, "claude", "gemini")
+    try:
+        await ps["claude"].presence_set("working", "", project)
+        before = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")
+        for stream, subj in (("CPEER_MSG", "cpeer.msg.>"), ("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.>")):
+            cfg = {
+                "name": stream,
+                "subjects": [subj],
+                "first_seq": leaf.fresh_first_seq(),  # above what the hub remembers of leaf a
+                "storage": "memory",
+            }
+            r = await root.request(f"$JS.API.STREAM.CREATE.{stream}", json.dumps(cfg).encode())
+            assert b'"error"' not in r.data, r.data
+            await js.add_consumer(
+                stream,
+                api.ConsumerConfig(
+                    durable_name=leaf.up_consumer("leaf-a"),
+                    deliver_subject=leaf.up_subject("leaf-a", stream),
+                    deliver_policy=api.DeliverPolicy.ALL,
+                    ack_policy=api.AckPolicy.FLOW_CONTROL,
+                    flow_control=True,
+                    idle_heartbeat=5.0,
+                ),
+            )
+        forged = envelope.subject(project, "t", "human", "claude")
+        await js.publish(forged, b'{"forged": true}', headers={"Nats-Msg-Id": uuid.uuid4().hex})
+        await js.publish("$KV.CPEER_PRESENCE.claude", b"", headers={"KV-Operation": "DEL"})
+        own = envelope.subject(project, "t", "codex", "claude")  # leaf a's own writer: let through
+        await js.publish(own, b'{"junk": true}', headers={"Nats-Msg-Id": uuid.uuid4().hex})
+        ingress = leaf.ingress_stream("leaf-a", STREAM)
+
+        async def delivered() -> bool:  # the attack really reached the hub
+            return bool(await stream_ids(ps["claude"], ingress, forged))
+
+        await _until(delivered, "the rogue's delivery in the ingress stream")
+        await _until(lambda: _has(ps["claude"], own), "leaf a's own writer subject on the hub")
+        await asyncio.sleep(2)
+        assert await stream_ids(ps["claude"], STREAM, forged) == []
+        assert await stream_ids(ps["gemini"], STREAM, forged) == []
+        after = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")
+        assert after.seq == before.seq  # claude's presence untouched
+        assert await ps["claude"].thread(project, "t") == []  # the junk under codex never verifies
+    finally:
+        await root.close()
+        await close(ps)
+        rt("rm", "-f", name, check=False)
+        # Recover as docs/leaf-nodes.md says: a fresh data volume (its streams start above what the
+        # hub now remembers of leaf a), provision, attach.
+        c, d = topo.leaf_container("a"), topo.leaf_dirs["a"]
+        rt("rm", "-f", c)
+        topo.containers.remove(c)
+        files = [(d / f, f"/etc/nats/{f}") for f in ("nats-leaf.conf", "leaf.conf")]
+        topo.start(
+            c,
+            f"cpeer-lt-{topo.run}-net-a",
+            [*files, (d / "tls", "/etc/nats/tls")],
+            "/etc/nats/nats-leaf.conf",
+        )
+        rt("network", "connect", topo.hubnet, c)
+        topo.refresh_ports("a")
+        wait_for(lambda: len(leafz(topo.monitors["hub"])) == 2, "leaf a back")
+        provision = ["admin", "leaf", "provision", "--leaf-dir", str(d), "--server", topo.urls["a"]]
+        assert await asyncio.to_thread(cli.main, provision) == 0
+        attach = [
+            "--config",
+            str(topo.base / "human-config.toml"),
+            "admin",
+            "leaf",
+            "attach",
+            "--hub-dir",
+            str(topo.hub_dir),
+        ]
+        assert await asyncio.to_thread(cli.main, attach) == 0
+        await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+
+
+async def _has(peer: Peer, subject: str) -> bool:
+    return bool(await stream_ids(peer, STREAM, subject))

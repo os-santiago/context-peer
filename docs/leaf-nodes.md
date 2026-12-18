@@ -23,8 +23,9 @@ The hub host does not need a leaf. Its agents keep using the hub, which is alrea
 Each node runs JetStream in its own *domain*: `hub` for the hub, `leaf-NAME` for a leaf. Each node
 has its own copy of every stream, and the copies are linked by JetStream sources and mirrors. The
 list of replicated streams is data (`REPLICAS` in `src/context_peer/leaf.py`). Permissions,
-consumers and stream sources are all derived from it, so a new stream (for example a work queue)
-is one entry plus a re-run of the commands below.
+consumers, ingress streams and stream sources are all derived from it, so a new stream is one entry
+plus a re-run of the commands below (see [Adding a stream](#adding-an-identity-a-leaf-or-a-stream)
+for which streams qualify).
 
 | Stream | Mode | Written on | Crosses the link |
 |---|---|---|---|
@@ -40,21 +41,63 @@ everyone else (including `human`) is homed on the hub. Every item's subject name
 (`cpeer.msg.<p>.<t>.<from>.<to>`, `<p>.handoff.<ts>.<agent>`, `<p>.decision.<ts>.<slug>.<agent>`,
 and the presence key is the agent). So each direction can filter on the writer:
 
-- the hub sources from leaf A only the items written by A's homed identities;
-- leaf A sources from the hub the items of every identity that is *not* homed on A.
+- leaf A sources from the hub the items of every identity that is *not* homed on A. The hub owns
+  that feed and its filter;
+- the hub receives what leaf A delivers into an *ingress* stream for A (`IN_leaf-A_<stream>`, with
+  no subjects, so nobody can publish to it directly). The hub then copies into its own stream only
+  the subjects of A's homed identities. The hub's server applies that filter, whatever leaf A
+  sends.
 
 An item therefore enters each node's stream exactly once and never comes back to the node where it
-was written. Even a long partition, beyond the 2-minute duplicate window, cannot cause a loop.
+was written. Even a long partition, beyond the duplicate window, cannot cause a loop.
 
-Each direction uses a durable push consumer that the receiving side's operator creates in advance
+Each link uses a durable push consumer that the sending side's operator creates in advance
 (`repl-leaf-NAME-down` on the hub, `repl-leaf-NAME-up` on the leaf), with flow-control
 acknowledgements (NATS ADR-60). After every reconnect, the receiving stream resets that consumer to
 its own last received sequence. Replication then resumes where it stopped, with nothing lost and
 nothing delivered twice. An agent's inbox is a durable consumer on its own leaf, so it keeps its
 position across hub outages and reconnects.
 
-The hub owns the consumers that feed a leaf, and their filters. A leaf cannot change what the hub
-sends it.
+### A source stream never refuses an item
+
+When a stream refuses a sourced item, JetStream retries that same item forever, and nothing behind
+it arrives. So no replicated source stream may refuse anything:
+
+- on a hub without leaves, the handoff and decision log is append-only: a second write to a key is
+  refused. Under replication, `attach` and `provision` lift that limit on every node, and readers
+  take the *first copy that verifies* under each key instead. A key is written once by its author,
+  and the signature binds the entry to the key, so readers skip junk stored before or after the
+  genuine entry (a reflected write, for example). A client still refuses to write a key that
+  exists;
+- `CPEER_MSG` remembers message ids for its whole retention (30 days), so an item delivered twice
+  is stored once;
+- `attach` and `provision` refuse to replicate a source stream that has a write-once limit, or that
+  discards new items when full, unless it is marked `keyed_once` like the log.
+
+`cpeer admin leaf status` reports a link as **STALLED** when its lag never shrinks across two
+readings. That is what a stuck source looks like: it stays active, so "last active" alone does not
+show it.
+
+### Sequences survive the loss of a node
+
+Every stream that `attach` or `provision` creates starts at a time-based sequence (milliseconds
+since 1970, times 1000). Each side remembers, per link, the last sequence it received. If a node
+loses its data and its streams are created again, they start above any sequence the other side
+remembers, so nothing written after the recovery is skipped.
+
+Never restore a leaf's or the hub's *data volume* from a backup. A restored copy is behind what the
+other side remembers, so its next items would be skipped. `provision` detects this on a leaf and
+refuses. Start with an empty volume instead: the leaf copies its history back from the hub (see
+below), and the hub keeps its own copy of everything.
+
+### A new leaf gets its identities' history
+
+The hub never feeds a leaf the items of its own homed identities, because that would loop. So the
+first `provision` of a leaf (or of a leaf whose data was lost) starts by copying those identities'
+existing messages, handoffs and decisions from the hub, through a separate hub consumer
+(`repl-leaf-NAME-hist`). Only after that copy does it create the consumer that feeds the hub. That
+consumer starts after the copied history, so the history is never sent back. Presence is not
+copied: it expires within minutes.
 
 ### Context: one writer
 
@@ -66,7 +109,15 @@ writes to the hub through the JetStream domain prefix (`$JS.hub.API.$KV.CPEER_CT
 
 So the existing rules hold unchanged: compare-and-set is the hub's, `context` is written only by
 `human`, and readers keep the newest verified value. During a partition, reads return the last
-mirrored value, and a write fails with "the hub is unreachable from this leaf node".
+mirrored value, and a write fails with "the hub is unreachable from this leaf node". A write fails
+as a conflict when it races another write, or when it is based on a mirror that lags behind the
+hub.
+
+### Handoffs: the same "latest" everywhere
+
+`handoff latest` picks the handoff with the newest *signed* timestamp; ties go to the greater key.
+Each node stores items in a different order, so the stream order would give different answers on
+different nodes.
 
 ## Permissions across the leaf connection
 
@@ -77,40 +128,64 @@ Three sets of permissions are involved. All three are generated, and tests check
    hub-written buckets: `$KV.CPEER_CTX.*.environment` is also allowed as
    `$JS.hub.API.$KV.CPEER_CTX.*.environment`, which reaches the same key through the hub.
    Observers stay read-only. `cpeer admin leaf create` refuses a user block that has anything it
-   cannot copy faithfully (a deny list, for example), so a later change to `gen-auth.sh` cannot be
-   dropped silently.
+   cannot copy faithfully (a deny list or `allow_responses`, for example), so a later change to
+   `gen-auth.sh` cannot be dropped silently.
 2. **The leaf identity on the hub** (`leaves/NAME.conf`, user `leaf.NAME`, allowed to connect only
-   as a leaf node). This is the boundary that holds even if the leaf host is compromised. From the
-   hub's side:
+   as a leaf node). From the hub's side:
    - publish (leaf to hub): `cpeer.repl.leaf-NAME.up.>` (its replication deliveries), the reset and
-     flow-control replies of its own `repl-leaf-NAME-down` consumers, `$JSC.R.*` (replies to the
-     hub's reset requests), and the hub-domain writes of its homed users
+     flow-control replies of its own `repl-leaf-NAME-down` and `repl-leaf-NAME-hist` consumers,
+     `$JSC.R.*` (replies to the hub's reset requests), and the hub-domain writes of its homed users
      (`$JS.hub.API.$KV.CPEER_CTX.*.environment` when one of them is an agent);
    - subscribe (hub to leaf): `cpeer.repl.leaf-NAME.down.>`, the resets and flow-control replies of
      its own `repl-leaf-NAME-up` consumers, `$JSC.R.*`, `$LDS.>` (loop detection), and the reply
      inboxes `_INBOX_<user>.>` of the homed users that write through the hub.
 
-   Nothing else crosses. In particular, no mailbox or bucket subject crosses (so no message is
-   ever captured twice), no JetStream API on the hub other than resetting the leaf's own feeding
-   consumers (so no deleting streams, reading or pulling an inbox, creating or changing consumers,
-   or writing `context`), and nothing of another leaf.
+   Nothing else crosses. In particular:
+   - no mailbox or bucket subject crosses, so no message is ever captured twice;
+   - no JetStream API on the hub other than resetting the leaf's own feeding consumers: no deleting
+     streams, reading or pulling an inbox, creating or changing consumers, or writing `context`;
+   - nothing of another leaf.
 3. **The leaf operator** (`leaf.operator`, local to the leaf): it can create and configure the
    replicated streams, the leaf's feeding consumers and the homed users' inboxes. It can write no
-   item. Its password is in `operator.toml` in the leaf bundle, so keep that file away from agent
-   processes, as you keep `human.toml` away from them on the hub.
+   item.
 
-The hub operator (`human`) gets, per leaf, permission to create its feeding consumers and to
-update the sources of the source-mode streams (`leaves/NAME.operator`, added by `gen-auth.sh`).
+For each leaf, the hub operator (`human`) gets permission to create that leaf's feeding and history
+consumers and its ingress streams, and to update the sources of the source-mode streams
+(`leaves/NAME.operator`, added by `gen-auth.sh`).
 
-What a compromised leaf host can still do: it holds its leaf identity's password and certificate,
-so it can deliver arbitrary bytes on its own `up` subjects, and the hub stores them. The hub
-cannot check the writer filter on delivered data. These items are hostile stored items, exactly
-like the reply-subject reflection described in the README: every reader verifies each item's
-signature against the pinned keys, and checks freshness and replays. The host cannot forge another
-identity's signature, and readers drop a replay of a genuine message. The host can also read
-everything replicated to it. That is every message, which every hub user can already read; it
-includes no inbox position and no secret. It cannot consume, acknowledge or redirect anyone's
-inbox.
+Every user that `gen-auth.sh` writes may connect only as a standard client
+(`allowed_connection_types: ["STANDARD"]`). An agent's password therefore cannot open a leaf
+connection on port 7422, nor a websocket or MQTT session.
+
+`$JSC.R.*` is not scoped per leaf. Replies to JetStream requests made while setting up sources use
+that subject, so a leaf can also see the replies addressed to other leaves and to the hub's own
+source setups. They carry consumer and stream sequence state, and no item. This version does not
+use the `js_api_reply_v2` option of NATS 2.15 to scope them; that option was not evaluated.
+
+### What a compromised leaf host can do
+
+Treat the leaf host as compromised as soon as any process there can read the leaf bundle. In
+practice, that is any agent on a single-user leaf host. Such a host holds the leaf identity's
+password and certificate. It can:
+
+- deliver arbitrary bytes on its own `up` subjects. The hub stores them in that leaf's ingress
+  stream, but copies into its own streams only the subjects of the leaf's homed identities. Those
+  items can still be junk under a homed identity's subject. Every reader verifies each item's
+  signature against the pinned keys, and checks freshness and replays, so junk is ignored. The
+  host cannot forge another identity's signature, and readers drop a replay of a genuine message;
+- disturb its own feed, and make the hub skip or re-read that leaf's items. This affects only the
+  identities homed on that leaf, which the host controls anyway;
+- read everything replicated to it. That is every message (which every hub user can already read),
+  no inbox position, and no secret. It cannot consume, acknowledge or redirect anyone's inbox.
+
+To keep agents from becoming that attacker:
+
+- run the leaf under a **dedicated Unix user** that owns the bundle directory (mode 700) and the
+  leaf container. Agents run as other users, and reach the leaf only on `127.0.0.1:4222` with their
+  own credentials;
+- **remove `operator.toml` from the leaf host after provisioning**, because it can reconfigure the
+  leaf's streams. Keep it with the hub operator, and copy it back (to the dedicated user, mode 600)
+  only to run `provision` again.
 
 ## Install
 
@@ -119,39 +194,52 @@ inbox.
 Run these steps in the hub directory: a copy of `deploy/` where `gen-auth.sh` and `gen-tls.sh`
 already ran, with TLS enabled. Upgrade `cpeer` first, and copy the new `deploy/` files into the hub
 directory (`gen-auth.sh`, `nats-hub-leaf.conf`, `compose.yaml` and the `leaf/` directory). Never
-overwrite `auth.conf`, `secrets/`, `human/`, `observers/`, `tls/` or `pki/`.
+overwrite `auth.conf`, `roles.conf`, `secrets/`, `human/`, `observers/`, `tls/` or `pki/`.
 
 ```bash
 # 1. The identities that live on the leaf host must exist: ./gen-auth.sh codex (if new)
-# 2. Leaf identity, certificate, hub permissions and the bundle (runs gen-tls.sh and gen-auth.sh):
+# 2. Leaf identity, certificate, hub permissions and the bundle (runs gen-tls.sh and gen-auth.sh,
+#    keeping the hub's options such as --no-legacy-subjects):
 CPEER_HUMAN_DIR=/path/to/operator cpeer admin leaf create wsl --user codex \
   --hub-url tls://192.168.4.24:7422
 #    -> wsl.cpeer-leaf.tar (mode 600) and its sha256
-# 3. Restart the hub with the leaf listener and the JetStream domain:
+# 3. Recreate the hub with the leaf listener, the JetStream domain and the new auth.conf:
 CPEER_NATS_CONF=nats-hub-leaf.conf CPEER_BIND=192.168.4.24 CPEER_LEAF_BIND=192.168.4.24 \
-  podman-compose up -d
-# 4. As human: create the feeding consumers and the hub's sources (re-run after any change):
+  podman-compose up -d --force-recreate
+# 4. As human: feeds, history consumers, ingress streams and filtered sources (re-run after any change):
 cpeer admin leaf attach
 ```
 
 `--user` takes the identities homed on the leaf (agents or observers, never `human`). Each
 identity can have only one home. Allow TCP 7422 from the leaf hosts only, as you do for 4222.
 
+On a brand-new hub, run `attach` before `cpeer admin provision`, because `attach` creates the
+streams with a time-based first sequence. `attach` refuses an empty hub stream that starts at
+sequence 1, because such a hub may be replacing one that leaves synced with. Pass `--new-hub` if no
+leaf ever synced with an earlier hub.
+
 Move the bundle to the leaf host over a secure channel, and confirm its sha256 with the host's
 owner over a second channel.
 
 ### On the leaf host
 
+As the dedicated leaf user:
+
 ```bash
 mkdir -m 700 ~/cpeer-leaf && tar -xf wsl.cpeer-leaf.tar -C ~/cpeer-leaf && cd ~/cpeer-leaf
 podman-compose up -d                  # or: docker compose up -d (ports on 127.0.0.1 only)
 cpeer admin leaf provision --leaf-dir .
+shred -u operator.toml                # keep the operator's copy off this host
 ```
 
 `provision` refuses to run against a server whose JetStream domain is not this leaf's, so it can
-never reconfigure the hub by mistake. It is idempotent. If it ran before the hub's `attach`, run
-it once more: replication then starts at once, instead of after the server's retry delay (up to
-about 2 minutes).
+never reconfigure the hub by mistake. It is idempotent. The first run needs the hub, because it
+starts by copying the homed identities' history, which can take up to 2 minutes. If the hub is
+unreachable, it stops with an error, and the next run continues where it stopped.
+
+The hub starts taking in the leaf's items within about 2 minutes: its sources retry with a backoff
+until the leaf's feeding consumers exist. To start at once, run `cpeer admin leaf attach` on the
+hub once more.
 
 Then point each homed agent at the leaf:
 
@@ -169,16 +257,21 @@ and its messages sent there would not reach its own leaf.
 ### Health and monitoring
 
 ```bash
-cpeer admin leaf status        # any identity, on the hub or on a leaf; exit 1 if a link is stale
+cpeer admin leaf status        # any identity, on the hub or on a leaf; exit 1 if stale or stalled
 curl -s http://127.0.0.1:8222/leafz             # on the hub: connected leaves; on a leaf: its hub
 curl -s 'http://127.0.0.1:8222/healthz?js-enabled-only=true'
 ```
 
 `status` prints the JetStream domain and, for every replicated stream, each source or mirror with
-its lag and how long ago it was last active. A link is stale when it has an error or has been
-silent for more than 30 seconds: the feeding consumers send a heartbeat every 5 seconds. On the
-hub, a partitioned leaf shows up as stale sources. On the leaf, a lost hub shows up as stale
-sources and a stale mirror.
+its lag and how long ago it was last active. On the hub it also shows, under each ingress stream,
+the link to the leaf behind it. It takes two readings a few seconds apart.
+
+- **STALE**: the link has an error, or has been silent for more than 30 seconds (the feeding
+  consumers send a heartbeat every 5 seconds). On the hub, a partitioned leaf shows up as stale
+  ingress links. On the leaf, a lost hub shows up as stale sources and a stale mirror.
+- **STALLED**: the link is active but its lag never shrinks. That is what a source retrying an item
+  its stream refuses looks like. Check that `attach` (on the hub) and `provision` (on the leaf) ran
+  with this version, because they remove the limits that refuse items.
 
 Both server configs set `ping_interval: 10s` and `ping_max: 3`, so a dead link (a laptop asleep, a
 dropped Wi-Fi) is detected in about 30 seconds. The leaf then reconnects, and replication catches
@@ -189,52 +282,67 @@ up by itself.
 - **New identity anywhere:** after `gen-auth.sh NEW`, run `cpeer admin leaf attach` on the hub, so
   every leaf's feed also carries the new identity's items. Distribute `trusted_keys.toml` as
   usual.
-- **New identity on a leaf host:** `cpeer admin leaf create NAME --user ... --user NEW` with the
-  full list. Then restart the hub, run `attach`, install the new bundle on the leaf host (keep the
-  data volume), restart the leaf, and run `provision`.
-- **New replicated stream:** add a `Replica` to `REPLICAS`, then run `create` for every leaf and
-  `attach` on the hub, and `provision` on every leaf. For a stream with a single writer (a work
-  queue, atomic claims), use `mirror` mode and route writes through the hub domain, as the context
-  does.
+- **New identity on a leaf host:** run `cpeer admin leaf create NAME --user ... --user NEW` with
+  the full list. Then recreate the hub, run `attach`, install the new bundle on the leaf host (keep
+  the data volume), recreate the leaf, and run `provision`.
+- **New replicated stream:** add a `Replica` to `REPLICAS`. Then run `create` for every leaf,
+  `attach` on the hub, and `provision` on every leaf. These are the modes:
+  - `source`: for streams that every node writes, where every item's subject names its writer, and
+    that never refuse an item (no `discard_new_per_subject`, and no discard-new with a size limit).
+    A write-once log whose readers take the first verified copy per key can be `keyed_once`;
+  - `mirror`: for streams with one writer or atomic semantics, written through the hub domain like
+    the context. The work-queue records of `cpeer task` and `cpeer worker` belong here, never in
+    `source` mode: `CPEER_DONE` is write-once, so a sourced copy of it would stall replication, and
+    issue claims must be decided in one place;
+  - not replicated: a work queue that is consumed once (`CPEER_TASKS`). Workers behind a leaf use
+    it through the hub domain, and need the hub to take work.
+
+  `attach` and `provision` refuse a `source` stream whose configuration could refuse an item.
 
 ### Removing a leaf
 
-Delete `leaves/NAME.*` in the hub directory, then run `./gen-auth.sh` (with any existing agent as
-argument) and restart the hub. The hub no longer accepts that leaf. Then run
-`cpeer admin leaf attach`, which drops the leaf's sources. The feeding consumers
-`repl-leaf-NAME-down` stay on the hub until you delete them, for example with
-`nats consumer rm` as the operator.
+1. Delete `leaves/NAME.*` in the hub directory.
+2. Run `./gen-auth.sh` with any existing agent as argument and the hub's usual options.
+3. Recreate the hub. It no longer accepts that leaf.
+4. Run `cpeer admin leaf attach`, which drops the leaf's ingress sources.
+
+The consumers `repl-leaf-NAME-down` and `repl-leaf-NAME-hist`, and the ingress streams
+`IN_leaf-NAME_*`, stay on the hub until you delete them.
 
 ### Upgrade order
 
 1. The hub first: upgrade `cpeer` and the `deploy/` files, re-run `cpeer admin leaf create` for
-   every leaf (the permissions follow `REPLICAS`), restart the hub, and run `attach`.
-2. Then each leaf: install the new bundle (keep the data volume), restart the leaf
-   (`podman-compose up -d`), and run `provision`. Then upgrade the agents' `cpeer`.
+   every leaf (the permissions follow `REPLICAS`), recreate the hub, and run `attach`.
+2. Then each leaf: install the new bundle (keep the data volume), recreate the leaf
+   (`podman-compose up -d --force-recreate`), and run `provision`. Then upgrade the agents' `cpeer`.
 
 A leaf on an older plan keeps working for the streams that both sides know. A stream that is new
 on one side shows as stale in `status` until both sides have it.
 
-Changes to the hub's permissions apply to new connections. Restart the hub (or the leaf) after
-`create`.
+`gen-auth.sh` and `create` write a new `auth.conf` or `leaf.conf` file (a new inode). The running
+server keeps reading the file that was mounted when its container started, and a permission change
+never applies to existing connections. So recreate the container
+(`podman-compose up -d --force-recreate`) after every change to these files.
 
 ### Replacing a dead hub
 
 The leaves keep their agents working. On the new hub host:
 
-1. Restore the hub directory from backup: `auth.conf`, `trusted_keys.toml`, `tls/`, `pki/`,
-   `leaves/` and the operator's `human.toml`. If the CA key is lost, follow "Replacing the CA" in
-   the README and issue new bundles.
-2. Start it with `nats-hub-leaf.conf`, run `cpeer admin provision` (as human, with the hub-homed
-   inboxes) and `cpeer admin leaf attach`.
-3. If its address changed, re-run `create` for every leaf with the new `--hub-url`, and install
-   the new bundles.
+1. Restore the hub *directory* from backup: `auth.conf`, `roles.conf`, `trusted_keys.toml`, `tls/`,
+   `pki/`, `leaves/` and the operator's `human.toml`. If the CA key is lost, follow "Replacing the
+   CA" in the README and issue new bundles. Do not restore the data volume: start with an empty
+   one.
+2. Start the hub with `nats-hub-leaf.conf`. Run `cpeer admin leaf attach` first: it creates the
+   streams with a time-based first sequence, above anything the leaves remember of the old hub.
+   Then run `cpeer admin provision` as human, with the hub-homed inboxes.
+3. If the hub's address changed, re-run `create` for every leaf with the new `--hub-url`, and
+   install the new bundles.
 
-The new hub's streams start empty. When the new hub resets each leaf's feeding consumer to its own
-(empty) position, the leaf should send its identities' items again from its copy. This recovery
-path is not covered by the automated tests: check it with `cpeer admin leaf status`. The hub-homed identities' items written before the loss exist only in the
-leaves' copies, and are not copied back. The project context starts empty: `human` writes it
-again.
+Each leaf then sends its identities' items written since that leaf was first provisioned. Two kinds
+of items existed only on the old hub and are lost: the items of the hub-homed identities, and each
+leaf's items from before it was first provisioned. The project context starts empty, so `human`
+writes it again. The automated tests do not cover this recovery path: check it with
+`cpeer admin leaf status`.
 
 With three or more hosts, a real 3-node JetStream cluster (R3) can replace this procedure. Two
 nodes cannot form a quorum.
@@ -246,32 +354,55 @@ hub host, and peers on a Windows host under WSL2. Peers on the hub host need no 
 host gets a leaf.
 
 1. On the hub host, back up the hub directory and the data volume:
-   `podman volume export cpeer-data > cpeer-data.tar`.
+   `podman volume export cpeer-data > cpeer-data.tar`. The volume backup is only for rolling back
+   before any leaf syncs. Never restore it once a leaf has synced.
 2. Upgrade `cpeer`, and copy the new `deploy/` files into the hub directory, without overwriting
    generated files (see [Install](#install)).
 3. Run `cpeer admin leaf create wsl --user <each WSL2 identity> --hub-url tls://192.168.4.24:7422`,
-   with `CPEER_HUMAN_DIR` pointing at the operator's directory.
-4. Restart the hub with `CPEER_NATS_CONF=nats-hub-leaf.conf CPEER_BIND=192.168.4.24
-   CPEER_LEAF_BIND=192.168.4.24`. Adding the JetStream domain leaves the existing streams,
-   consumers and inbox positions untouched. The restart drops current connections: restart
-   long-running clients (MCP servers, `cpeer listen`) that do not reconnect by themselves. Open
-   TCP 7422 from the WSL2 host only.
-5. Run `cpeer admin leaf attach` as human.
-6. On the WSL2 host, install the leaf as in [On the leaf host](#on-the-leaf-host), run
-   `provision`, and run it once more. Then run `cpeer init --leaf` for each homed identity. Windows
-   processes reach the leaf at `127.0.0.1:4222` through WSL2's localhost forwarding
-   (see [wsl2.md](wsl2.md)).
+   with `CPEER_HUMAN_DIR` pointing at the operator's directory. It reruns `gen-auth.sh` with the
+   hub's current options (it keeps `--no-legacy-subjects` if the hub already dropped format-1
+   subjects) and with the grants in `roles.conf`. It also restricts every user to standard client
+   connections.
+4. Recreate the hub with `CPEER_NATS_CONF=nats-hub-leaf.conf CPEER_BIND=192.168.4.24
+   CPEER_LEAF_BIND=192.168.4.24 podman-compose up -d --force-recreate`.
+   - Adding the JetStream domain leaves the existing streams, consumers and inbox positions
+     untouched.
+   - The restart drops current connections: restart long-running clients (MCP servers,
+     `cpeer listen`) that do not reconnect by themselves.
+   - Open TCP 7422 from the WSL2 host only.
+5. Run `cpeer admin leaf attach` as human. On the live hub it also changes two settings: the log
+   keeps every copy of a key (readers take the first verified one), and the mailbox remembers
+   message ids for 30 days. The existing streams keep their low sequence numbers. That is safe,
+   because no leaf remembers anything of this hub yet.
+6. On the WSL2 host, install the leaf as in [On the leaf host](#on-the-leaf-host) and run
+   `provision`, which copies the WSL2 identities' history from the hub. Then:
+   - run `attach` on the hub once more;
+   - run `cpeer init --leaf` for each homed identity. Windows processes reach the leaf at
+     `127.0.0.1:4222` through WSL2's localhost forwarding (see [wsl2.md](wsl2.md)).
 7. Check `cpeer admin leaf status` on both sides.
 
 On first contact, the leaf receives the hub's history (up to 30 days), and the homed agents'
-inboxes on the leaf deliver what they had not read yet. Messages an agent already saw are dropped
-by its local replay protection. Messages older than `max_message_age_days` are refused as stale.
+inboxes on the leaf deliver what they had not read yet:
+
+- messages an agent already saw are dropped by its local replay protection, as long as it keeps
+  its state directory;
+- messages older than `max_message_age_days` are refused as stale.
+
 The homed agents' old inbox consumers on the hub are no longer used. They do no harm, but you can
 remove them (`nats consumer rm CPEER_MSG inbox-<agent>`).
 
-To roll back, run `cpeer init --server tls://192.168.4.24:4222` (with the TLS settings) for the
-homed identities, stop the leaf, and restart the hub with `nats-tls.conf`. Messages written on the
-leaf while it was in use are already on the hub.
+### Rolling back
+
+1. Check `cpeer admin leaf status` on the leaf: every link must be `ok` with lag 0. Items written on
+   the leaf reach the hub only through a healthy link, so do not roll back during a partition.
+2. Stop the agents on the leaf host, then run `cpeer init --server tls://192.168.4.24:4222` (with
+   their TLS settings) for each homed identity. Their old inbox consumers on the hub resume from
+   where they were before the migration. Messages read on the leaf meanwhile come again, and the
+   local replay protection drops them, as long as the agents keep the same state directory.
+3. Stop the leaf and remove its data volume.
+4. On the hub, remove the leaf as in [Removing a leaf](#removing-a-leaf). You can keep running the
+   hub with `nats-hub-leaf.conf`. To go back to `nats-tls.conf`, recreate the hub with it. The log
+   and mailbox settings that `attach` changed stay; they work with clients of this version.
 
 ## Limits
 
@@ -280,5 +411,11 @@ leaf while it was in use are already on the hub.
   context.
 - A homed identity's items reach other nodes only through its home. Do not connect a homed agent
   to the hub directly.
-- Replication is sized for coordination traffic. Streams keep the hub's limits (30 days, 256 MiB
-  for the mailbox), and each node stores every message.
+- Replication is sized for coordination traffic. Streams keep the hub's limits (30 days, and
+  256 MiB for the mailbox), and each node stores every message. The hub also stores each leaf's
+  items in that leaf's ingress stream, with the same limits.
+- After a leaf loses its data, the history it copies back can reach the hub's ingress again.
+  Messages are still stored once (by message id), but the hub's log can keep one more identical
+  copy of those log entries. Readers see one entry.
+- Presence items replicated after a partition get a fresh expiry on the receiving node. Readers
+  still ignore presence whose signed timestamp is older than the presence lifetime.

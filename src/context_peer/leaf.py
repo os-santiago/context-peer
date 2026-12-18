@@ -8,9 +8,13 @@ Replication is data-driven: :data:`REPLICAS` lists every stream and how it cross
 
 * ``source`` streams (the mailbox, handoffs and decisions, presence) are written on every node.
   Every item's subject names its writer, and every identity is homed on exactly one node, so each
-  direction carries only the items written by identities homed on the sending side. The hub sources
-  each leaf's items; each leaf sources the hub's items of every identity that is not homed on it. An
-  item therefore enters every stream exactly once and never loops back to where it was written.
+  direction carries only the items written by identities homed on the sending side. Each leaf
+  sources the hub's items of every identity that is not homed on it, through consumers the hub owns.
+  The hub receives each leaf's deliveries into a per-leaf ingress stream (untrusted: a compromised
+  leaf decides what it delivers) and copies into its own streams only the subjects of that leaf's
+  homed writers, with a filter the hub's server enforces. An item therefore enters every stream
+  exactly once and never loops back to where it was written. A source stream never refuses an item
+  (no write-once or discard-new limit), because a refused sourced item stalls everything behind it.
 * ``mirror`` streams (the project context) have one writer: the hub. A leaf keeps a read-only mirror,
   and a write from a leaf goes to the hub through the JetStream domain prefix, so the existing
   compare-and-set and the newest-verified-wins rule stay exactly as they are. Writes need the hub.
@@ -19,7 +23,12 @@ Both directions use durable push consumers created in advance by each side's ope
 the leaf connection needs no JetStream API on the hub beyond resetting its own consumers: a leaf
 cannot create, change or read any other consumer. What crosses the link is fixed by the hub-side
 permissions of the leaf identity (:func:`leaf_user_permissions`), which are derived from the homed
-users' own permissions and never exceed them. Authenticity still comes only from signatures.
+users' own permissions and never exceed them. Which items the hub stores from a leaf is fixed by
+the hub's ingress filter. Authenticity still comes only from signatures: a compromised leaf can
+deliver junk under its own writers' subjects, which every reader rejects.
+
+Streams created for replication start at a time-based sequence (:func:`fresh_first_seq`), so a node
+whose data was lost and recreated continues above every sequence its peers remember.
 
 To add a stream (for example a work queue), add a :class:`Replica`; the permissions, the consumers
 and the stream sources of the hub and of every leaf follow from it after re-running ``cpeer admin
@@ -28,6 +37,7 @@ leaf create`` (hub side), ``cpeer admin leaf attach`` and ``cpeer admin leaf pro
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import io
@@ -58,6 +68,10 @@ OPERATOR_USER = "leaf.operator"  # leaf-local provisioning identity; a dot never
 REPL_PREFIX = "cpeer.repl"
 HEARTBEAT_SECONDS = 5.0
 STALE_SECONDS = 30.0  # a source or mirror silent for longer than this is reported as stale
+BACKFILL_SECONDS = 120.0  # provision waits this long for a new leaf's history from the hub
+# Sequences at or above this were set by fresh_first_seq (milliseconds since 1970 times 1000).
+TIME_SEQ_FLOOR = 10**12
+KEYED_HISTORY = 10**9  # copies kept per key of a keyed_once stream under replication
 MANIFEST = "leaf.toml"
 OPERATOR_CREDENTIALS = "operator.toml"
 LEAF_CONF = "leaf.conf"
@@ -77,11 +91,24 @@ class Replica:
 
     ``origin``: subject templates of the items one identity writes (``{u}`` is the identity), for
     ``source`` streams. They must cover every subject a writer may publish to that stream.
+
+    ``keyed_once``: each key is written once by its author, and readers take the first copy that
+    verifies. Replication then lifts the server-side write-once limit of this stream (a refused
+    sourced copy would stall the source); other streams with such a limit are refused.
+
+    ``backfill``: a new leaf first copies its homed identities' existing items from the hub, so
+    their history (handoffs, decisions, messages) is there too. Not for presence (ephemeral).
+
+    A stream with a single writer or atomic claims (write-once records, a work queue) cannot be a
+    ``source``: replicate it as a ``mirror`` written through the hub domain, or not at all (clients
+    behind a leaf then use it through the hub domain).
     """
 
     stream: str
     mode: str
     origin: tuple[str, ...] = ()
+    keyed_once: bool = False
+    backfill: bool = False
 
     @property
     def bucket(self) -> str | None:
@@ -89,8 +116,14 @@ class Replica:
 
 
 REPLICAS: tuple[Replica, ...] = (
-    Replica("CPEER_MSG", SOURCE, ("cpeer.msg.*.*.{u}.*", "cpeer.msg.*.*.{u}")),
-    Replica("KV_CPEER_LOG", SOURCE, ("$KV.CPEER_LOG.*.handoff.*.{u}", "$KV.CPEER_LOG.*.decision.*.*.{u}")),
+    Replica("CPEER_MSG", SOURCE, ("cpeer.msg.*.*.{u}.*", "cpeer.msg.*.*.{u}"), backfill=True),
+    Replica(
+        "KV_CPEER_LOG",
+        SOURCE,
+        ("$KV.CPEER_LOG.*.handoff.*.{u}", "$KV.CPEER_LOG.*.decision.*.*.{u}"),
+        keyed_once=True,
+        backfill=True,
+    ),
     Replica("KV_CPEER_PRESENCE", SOURCE, ("$KV.CPEER_PRESENCE.{u}",)),
     Replica("KV_CPEER_CTX", MIRROR),
 )
@@ -121,12 +154,73 @@ def down_subject(domain: str, stream: str) -> str:
     return f"{REPL_PREFIX}.{domain}.down.{stream}"
 
 
+def hist_consumer(domain: str) -> str:
+    """Durable consumer on a hub stream with the leaf's homed identities' items (backfill)."""
+    return f"repl-{domain}-hist"
+
+
+def hist_subject(domain: str, stream: str) -> str:
+    return f"{REPL_PREFIX}.{domain}.down.{stream}.hist"
+
+
+def ingress_stream(domain: str, stream: str) -> str:
+    """Hub stream that receives one leaf's deliveries of STREAM, before the hub's filter."""
+    return f"IN_{domain}_{stream}"
+
+
+def fresh_first_seq(now: float | None = None) -> int:
+    """A first sequence above any sequence an earlier incarnation of the stream can have reached
+    (it would need more than 1000 items per millisecond of its life), so peers that remember a
+    position in a lost copy never skip items of the new one."""
+    return int((time.time() if now is None else now) * 1000) * 1000
+
+
 def up_subject(domain: str, stream: str) -> str:
     return f"{REPL_PREFIX}.{domain}.up.{stream}"
 
 
 def origin_filters(replica: Replica, identities: list[str] | tuple[str, ...]) -> list[str]:
     return [t.format(u=u) for u in sorted(set(identities)) for t in replica.origin]
+
+
+def down_filters(replica: Replica, identities: list[str], homed: list[str]) -> list[str] | None:
+    """What the hub feeds a leaf: every trusted identity's items except those homed on the leaf
+    (they come from the leaf itself). None for a mirror (everything); [] means nothing to feed."""
+    if replica.mode != SOURCE:
+        return None
+    return origin_filters(replica, [i for i in identities if i not in set(homed)])
+
+
+def replicable_config(replica: Replica, config: api.StreamConfig) -> tuple[api.StreamConfig, list[str]]:
+    """The stream configuration replication needs, and what changed. A source stream must never
+    refuse an item: a refused sourced item is retried forever and stalls everything behind it."""
+    changes: list[str] = []
+    if replica.mode != SOURCE:
+        return config, changes
+    if config.discard_new_per_subject:
+        if not replica.keyed_once:
+            raise CpeerError(
+                f"{replica.stream} refuses a second item per subject (discard_new_per_subject); a "
+                "sourced copy could stall replication. Replicate it as a mirror written through the hub, "
+                "or not at all"
+            )
+        config.discard_new_per_subject = False
+        # Effectively unbounded (KV clients refuse a bucket with no per-key limit): a bound that
+        # could be reached would let junk evict the genuine entry.
+        config.max_msgs_per_subject = KEYED_HISTORY
+        changes.append("keeps every copy of a key (readers take the first verified one)")
+    limited = any((v or 0) > 0 for v in (config.max_msgs, config.max_bytes))
+    if config.discard == api.DiscardPolicy.NEW and limited:
+        raise CpeerError(
+            f"{replica.stream} refuses new items when full (discard new); a sourced copy could stall "
+            "replication. Use discard old"
+        )
+    if replica.backfill and config.max_age and (config.duplicate_window or 0) < config.max_age:
+        # Message ids are remembered for the whole retention, so an item delivered again (after a
+        # node's data loss, or a backfill sent back) is stored once.
+        config.duplicate_window = config.max_age
+        changes.append("remembers message ids for the whole retention")
+    return config, changes
 
 
 def hub_write_subject(subject: str, hub_domain: str = HUB_DOMAIN) -> str | None:
@@ -169,6 +263,7 @@ class UserBlock:
     password: str = field(repr=False)
     publish: tuple[str, ...]
     subscribe: tuple[str, ...]
+    connection_types: tuple[str, ...] = ()
 
     @property
     def hub_writes(self) -> list[str]:
@@ -186,14 +281,17 @@ class UserBlock:
 
 _QUOTED = r'"((?:[^"\\]|\\.)*)"'
 _BLOCK_SKELETON = "{user:password:permissions:{publish:{allow:[]}subscribe:{allow:[]}}}"
+_TYPES_SKELETON = (
+    "{user:password:allowed_connection_types:[]permissions:{publish:{allow:[]}subscribe:{allow:[]}}}"
+)
 
 
 def parse_auth(text: str) -> dict[str, UserBlock]:
     """The user blocks of an auth.conf written by gen-auth.sh, by user name.
 
-    Parsing is strict: a block with anything besides user, password and the two allow lists (a deny
-    list, allow_responses, another key) is refused, so a future change to gen-auth.sh cannot be
-    silently dropped (which could widen a user on a leaf)."""
+    Parsing is strict: a block with anything besides user, password, allowed_connection_types and the
+    two allow lists (a deny list, allow_responses, another key) is refused, so a future change to
+    gen-auth.sh cannot be silently dropped (which could widen a user on a leaf)."""
     users: dict[str, UserBlock] = {}
     for start in [m.start() for m in re.finditer(r"(?m)^    \{\n", text)]:
         end = text.find("\n    }\n", start)
@@ -204,6 +302,7 @@ def parse_auth(text: str) -> dict[str, UserBlock]:
         password = re.search(r"password:\s*" + _QUOTED, raw)
         publish = re.search(r"publish:\s*\{\s*allow:\s*\[([^\]]*)\]\s*\}", raw)
         subscribe = re.search(r"subscribe:\s*\{\s*allow:\s*\[([^\]]*)\]\s*\}", raw)
+        types = re.search(r"allowed_connection_types:\s*\[([^\]]*)\]", raw)
         if not user:
             raise ConfigError("auth.conf: a user block without a user name")
         name = user.group(1)
@@ -215,14 +314,15 @@ def parse_auth(text: str) -> dict[str, UserBlock]:
                 "regenerate it with the matching gen-auth.sh or upgrade cpeer"
             )
         rest = raw
-        for m in sorted((user, password, publish, subscribe), key=lambda m: m.start(), reverse=True):
+        found = [m for m in (user, password, publish, subscribe, types) if m]
+        for m in sorted(found, key=lambda m: m.start(), reverse=True):
             inner_start = m.start(1)
             inner_end = m.end(1)
             rest = rest[:inner_start] + rest[inner_end:]
         skeleton = re.sub(r'[\s"]', "", rest).replace(",", "")
         if name.startswith("leaf."):
             continue  # leaf identities (generated here) are not users that can be homed
-        if skeleton != _BLOCK_SKELETON:
+        if skeleton != (_TYPES_SKELETON if types else _BLOCK_SKELETON):
             raise ConfigError(
                 f"auth.conf: the block of {name!r} has settings this version cannot carry to a leaf; "
                 "regenerate it with the matching gen-auth.sh or upgrade cpeer"
@@ -232,12 +332,29 @@ def parse_auth(text: str) -> dict[str, UserBlock]:
             password.group(1),
             tuple(re.findall(_QUOTED, publish.group(1))),
             tuple(re.findall(_QUOTED, subscribe.group(1))),
+            tuple(re.findall(_QUOTED, types.group(1))) if types else (),
         )
     return users
 
 
+def gen_auth_flags(blocks: dict[str, UserBlock]) -> list[str]:
+    """The gen-auth.sh options that the existing auth.conf was generated with, so a rerun never widens
+    a permission back. --no-legacy-subjects: no agent may publish format-1 subjects any more."""
+    agents = [b for name, b in blocks.items() if name != "human" and b.signs]
+    if agents and not any(f"cpeer.msg.*.*.{b.user}" in b.publish for b in agents):
+        return ["--no-legacy-subjects"]
+    return []
+
+
 def _quote(values: list[str] | tuple[str, ...]) -> str:
     return ",\n            ".join(f'"{v}"' for v in values)
+
+
+def _types_line(types: tuple[str, ...] | list[str]) -> str:
+    if not types:
+        return ""
+    quoted = ", ".join(f'"{t}"' for t in types)
+    return f"      allowed_connection_types: [{quoted}]\n"
 
 
 def render_block(
@@ -285,6 +402,9 @@ def leaf_user_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str
     for r in REPLICAS:
         publish.append(f"$JS.{HUB_DOMAIN}.API.CONSUMER.RESET.{r.stream}.{down_consumer(domain)}")
         publish.append(f"$JS.FC.{r.stream}.{down_consumer(domain)}.*")
+        if r.backfill and writers:
+            publish.append(f"$JS.{HUB_DOMAIN}.API.CONSUMER.RESET.{r.stream}.{hist_consumer(domain)}")
+            publish.append(f"$JS.FC.{r.stream}.{hist_consumer(domain)}.*")
         if r.mode == SOURCE and writers:
             subscribe.append(f"$JS.{domain}.API.CONSUMER.RESET.{r.stream}.{up_consumer(domain)}")
             subscribe.append(f"$JS.FC.{r.stream}.{up_consumer(domain)}.*")
@@ -318,16 +438,23 @@ def operator_permissions(domain: str, homed: list[UserBlock]) -> tuple[list[str]
 
 
 def hub_operator_extra(domain: str) -> list[str]:
-    """Extra permissions of the hub operator ('human') for one leaf: its feeding consumers and the
-    sources of the hub streams. Written to leaves/NAME.operator and added by gen-auth.sh."""
+    """Extra permissions of the hub operator ('human') for one leaf: its feeding consumers, its
+    ingress streams and the sources of the hub streams. Written to leaves/NAME.operator and added
+    by gen-auth.sh."""
     extra: list[str] = []
     for r in REPLICAS:
+        consumers = [down_consumer(domain)] + ([hist_consumer(domain)] if r.backfill else [])
         extra += [
-            f"$JS.API.CONSUMER.{op}.{r.stream}.{down_consumer(domain)}"
+            f"$JS.API.CONSUMER.{op}.{r.stream}.{c}"
+            for c in consumers
             for op in ("DURABLE.CREATE", "INFO", "DELETE")
         ]
         if r.mode == SOURCE:
             extra.append(f"$JS.API.STREAM.UPDATE.{r.stream}")
+            extra += [
+                f"$JS.API.STREAM.{op}.{ingress_stream(domain, r.stream)}"
+                for op in ("CREATE", "INFO", "UPDATE")
+            ]
     return extra
 
 
@@ -466,21 +593,24 @@ def create(
         hub_dir / "leaves" / f"{name}.operator",
         "".join(f',\n            "{s}"' for s in hub_operator_extra(domain)),
     )
-    # Regenerate auth.conf so it includes the leaf identity and the operator's extra permissions.
+    # Regenerate auth.conf so it includes the leaf identity and the operator's extra permissions,
+    # with the hub's current options (gen-auth.sh keeps users and grants, but not its flags).
     observers = {p.stem for p in (hub_dir / "observers").glob("*.toml")}
     args: list[str] = []
     for u in users:
         args += ["--observer", u] if u in observers else [u]
-    _run_script(hub_dir, "gen-auth.sh", *args)
+    _run_script(hub_dir, "gen-auth.sh", *args, *gen_auth_flags(blocks))
     blocks = parse_auth((hub_dir / "auth.conf").read_text())  # the same users with fresh hashes
     homed = [blocks[u] for u in users]
 
     local_blocks = []
     for b in homed:
         pub, sub = local_permissions(b)
-        local_blocks.append(render_block(b.user, b.password, pub, sub))
+        local_blocks.append(render_block(b.user, b.password, pub, sub, _types_line(b.connection_types)))
     op_pub, op_sub = operator_permissions(domain, homed)
-    local_blocks.append(render_block(OPERATOR_USER, _bcrypt(operator_password), op_pub, op_sub))
+    local_blocks.append(
+        render_block(OPERATOR_USER, _bcrypt(operator_password), op_pub, op_sub, _types_line(("STANDARD",)))
+    )
     host = urlsplit(hub_url)
     remote = f"tls://{hub_user(name)}:{password}@{host.netloc}"
     leaf_conf = (
@@ -570,11 +700,6 @@ def _source(stream: str, api_domain: str, consumer: str, deliver: str) -> api.St
     )
 
 
-def _is_leaf_source(source: api.StreamSource) -> bool:
-    ext = source.external.api if source.external else ""
-    return bool(re.fullmatch(r"\$JS\.leaf-[a-z0-9_-]+\.API", ext or ""))
-
-
 async def _domain(js: Any) -> str | None:
     return (await js.account_info()).domain
 
@@ -605,9 +730,54 @@ def read_manifest(leaf_dir: Path) -> dict[str, Any]:
     return data
 
 
+async def _source_info(js: Any, stream: str, deliver: str) -> dict[str, Any] | None:
+    """The state of the source of STREAM that delivers on DELIVER, as the server reports it."""
+    info = await _admin(js.stream_info(stream), stream)
+    configured = info.config.sources or []
+    for i, src in enumerate(configured):  # the server reports sources in configuration order
+        if src.consumer and src.consumer.deliver_subject == deliver and i < len(info.sources or []):
+            state = info.sources[i]
+            active = state.active / 1e9 if isinstance(state.active, int) and state.active >= 0 else None
+            return {"lag": state.lag or 0, "active": active, "messages": info.state.messages}
+    return None
+
+
+async def _backfill(js: Any, streams: list[str], domain: str) -> None:
+    """Wait until every STREAM holds the hub's history for this leaf: its backfill source is active,
+    reports no lag, and the stream stopped growing for longer than a heartbeat."""
+    deadline = time.monotonic() + BACKFILL_SECONDS
+    last: dict[str, Any] = {}
+    stable_since: float | None = None
+    while True:
+        now = {s: await _source_info(js, s, hist_subject(domain, s)) for s in streams}
+        done = all(
+            v is not None and v["active"] is not None and v["active"] <= STALE_SECONDS and v["lag"] == 0
+            for v in now.values()
+        )
+        counts = {s: v and v["messages"] for s, v in now.items()}
+        if done and counts == last:
+            stable_since = stable_since or time.monotonic()
+            if time.monotonic() - stable_since > HEARTBEAT_SECONDS + 1:
+                return
+        else:
+            stable_since = None
+        last = counts
+        if time.monotonic() > deadline:
+            raise CpeerError(
+                "the history of this leaf's identities did not arrive from the hub. Check that the hub is "
+                "reachable ('cpeer admin leaf status') and that the operator ran 'cpeer admin leaf attach', "
+                "then run provision again (it continues where it stopped)"
+            )
+        await asyncio.sleep(1)
+
+
 async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
     """On the leaf, as the leaf operator: streams, inboxes, the consumers that feed the hub, and the
-    sources and mirrors that bring the hub's items in. Idempotent."""
+    sources and mirrors that bring the hub's items in. Idempotent.
+
+    On the first run (no feeding consumer yet) a new leaf first copies its homed identities' items
+    from the hub (backfill); the consumers that feed the hub then start after that history, so it
+    is never sent back."""
     js = peer.js
     domain = manifest["domain"]
     actual = await _admin(_domain(js), "reading the JetStream domain")
@@ -616,9 +786,10 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
             f"connected to JetStream domain {actual!r}, expected this leaf's {domain!r}: point --server at "
             "the local leaf (never at the hub)"
         )
-    result = await peer.provision(list(manifest["inboxes"]))
+    result = await peer.provision(list(manifest["inboxes"]), first_seq=fresh_first_seq())
     writers = list(manifest["writers"])
     hub = manifest["hub_domain"]
+    pending: list[Replica] = []  # source replicas whose feeding consumer does not exist yet
     for r in REPLICAS:
         info = await _admin(js.stream_info(r.stream), r.stream)
         config = info.config
@@ -630,28 +801,70 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
                 await _admin(js.delete_stream(r.stream), r.stream)
                 config.subjects = None
                 config.mirror = want
+                config.first_seq = None
                 await _admin(js.add_stream(config), r.stream)
                 result[r.stream] = f"mirror of the hub's {r.stream}"
             elif (config.mirror.consumer and config.mirror.consumer.name) != want.consumer.name:
                 raise CpeerError(
-                    f"{r.stream} mirrors something else; remove the leaf's data volume and retry"
+                    f"{r.stream} mirrors another source than this leaf's feed from the hub. This data "
+                    "volume belongs to another leaf: stop the leaf, remove its data volume (never restore "
+                    "one from a backup), start it and run provision again"
                 )
             else:
                 result[r.stream] = "mirror (exists)"
             continue
+        config, changes = replicable_config(r, config)
+        sources = [_source(r.stream, hub, down_consumer(domain), down_subject(domain, r.stream))]
+        existing = None
         if writers:
-            await _admin(
-                js.add_consumer(
-                    r.stream,
-                    _feed_consumer(
-                        up_consumer(domain), up_subject(domain, r.stream), origin_filters(r, writers)
-                    ),
-                ),
-                f"{r.stream} consumer {up_consumer(domain)}",
-            )
-        config.sources = [_source(r.stream, hub, down_consumer(domain), down_subject(domain, r.stream))]
+            try:
+                existing = await js.consumer_info(r.stream, up_consumer(domain))
+            except js_errors.NotFoundError:
+                existing = None
+            if existing is None:
+                pending.append(r)
+                if r.backfill:
+                    sources.append(
+                        _source(r.stream, hub, hist_consumer(domain), hist_subject(domain, r.stream))
+                    )
+            else:
+                delivered = existing.delivered.stream_seq if existing.delivered else 0
+                if delivered > info.state.last_seq:
+                    raise CpeerError(
+                        f"the hub has read {r.stream} up to sequence {delivered}, beyond this leaf's last "
+                        f"({info.state.last_seq}): this data volume was restored from an older copy, and new "
+                        "items would be skipped. Stop the leaf, remove its data volume (never restore one), "
+                        "start it and run provision again"
+                    )
+                cfg = existing.config
+                cfg.filter_subjects = origin_filters(r, writers)
+                cfg.filter_subject = None
+                await _admin(js.add_consumer(r.stream, cfg), f"{r.stream} consumer {up_consumer(domain)}")
+        config.sources = sources
         await _admin(js.update_stream(config), r.stream)
-        result[r.stream] = "sourced from the hub" + (f", feeding {', '.join(writers)}" if writers else "")
+        result[r.stream] = "sourced from the hub" + (f"; {', '.join(changes)}" if changes else "")
+    if pending:
+        backfill = [r.stream for r in pending if r.backfill]
+        if backfill:
+            await _backfill(js, backfill, domain)
+        for r in pending:
+            info = await _admin(js.stream_info(r.stream), r.stream)
+            if r.backfill:  # history is in: stop the backfill source (its items must not loop)
+                config = info.config
+                config.sources = [s for s in config.sources or [] if s.consumer.name != hist_consumer(domain)]
+                await _admin(js.update_stream(config), r.stream)
+            start = _feed_consumer(
+                up_consumer(domain), up_subject(domain, r.stream), origin_filters(r, writers)
+            )
+            start.deliver_policy = api.DeliverPolicy.BY_START_SEQUENCE
+            start.opt_start_seq = info.state.last_seq + 1
+            await _admin(js.add_consumer(r.stream, start), f"{r.stream} consumer {up_consumer(domain)}")
+            result[r.stream] += (
+                f"; history copied ({info.state.messages} items)" if r.backfill else ""
+            ) + f"; feeding the hub with {', '.join(writers)}"
+    for r in REPLICAS:
+        if r.mode == SOURCE and writers and r not in pending:
+            result[r.stream] += f"; feeding the hub with {', '.join(writers)}"
     return result
 
 
@@ -664,9 +877,39 @@ def trusted_identities(hub_dir: Path) -> list[str]:
         raise ConfigError(f"{path} not found: run gen-auth.sh first") from None
 
 
-async def attach(peer: Any, hub_dir: Path) -> dict[str, str]:
-    """On the hub, as the operator: for every leaf in HUB_DIR/leaves, the consumers that feed it and
-    the sources that bring its items in. Run again after adding an identity or a leaf."""
+def _ingress_config(main: api.StreamConfig, name: str, source: api.StreamSource) -> api.StreamConfig:
+    """A hub stream that only receives one leaf's deliveries: no subjects (nobody publishes to it),
+    nothing refused, the main stream's size limits, and a time-based first sequence."""
+    return api.StreamConfig(
+        name=name,
+        description=f"context-peer leaf ingress for {main.name} (unfiltered; cpeer admin leaf attach)",
+        retention=api.RetentionPolicy.LIMITS,
+        storage=api.StorageType.FILE,
+        max_age=main.max_age,
+        max_bytes=main.max_bytes,
+        max_msg_size=main.max_msg_size,
+        discard=api.DiscardPolicy.OLD,
+        duplicate_window=min(120, main.max_age) if main.max_age else 120,
+        deny_delete=True,
+        deny_purge=True,
+        allow_rollup_hdrs=False,
+        sources=[source],
+        first_seq=fresh_first_seq(),
+    )
+
+
+def _is_leaf_source(source: api.StreamSource) -> bool:
+    """A source attach manages: a leaf's ingress stream, or (older versions) a leaf domain."""
+    ext = source.external.api if source.external else ""
+    if re.fullmatch(r"\$JS\.leaf-[a-z0-9_-]+\.API", ext or ""):
+        return True
+    return source.external is None and source.name.startswith("IN_leaf-")
+
+
+async def attach(peer: Any, hub_dir: Path, new_hub: bool = False) -> dict[str, str]:
+    """On the hub, as the operator: for every leaf in HUB_DIR/leaves, the consumers that feed it, its
+    ingress streams, and the filtered sources that bring its items in. Run again after adding an
+    identity or a leaf. Missing streams are created with a time-based first sequence."""
     js = peer.js
     actual = await _admin(_domain(js), "reading the JetStream domain")
     if actual != HUB_DOMAIN:
@@ -677,34 +920,77 @@ async def attach(peer: Any, hub_dir: Path) -> dict[str, str]:
     leaves = load_hub_leaves(hub_dir)
     identities = trusted_identities(hub_dir)
     blocks = parse_auth((hub_dir / "auth.conf").read_text())
-    result: dict[str, str] = {}
+    result = await peer.provision([], first_seq=fresh_first_seq())
+    mains: dict[str, api.StreamConfig] = {}
+    for r in REPLICAS:
+        info = await _admin(js.stream_info(r.stream), r.stream)
+        if info.state.last_seq == 0 and info.state.first_seq < TIME_SEQ_FLOOR and not new_hub:
+            raise CpeerError(
+                f"{r.stream} on this hub is empty and starts at sequence 1. If this hub replaces one that "
+                "leaf nodes synced with, they would skip its first items: recreate it with an empty data "
+                "volume and run 'cpeer admin leaf attach' before 'cpeer admin provision'. If no leaf ever "
+                "synced with an earlier hub, pass --new-hub"
+            )
+        config, changes = replicable_config(r, info.config)
+        if changes:
+            await _admin(js.update_stream(config), r.stream)
+            result[r.stream] = "; ".join(changes)
+        mains[r.stream] = config
     sources: dict[str, list[api.StreamSource]] = {r.stream: [] for r in REPLICAS if r.mode == SOURCE}
     for name, data in leaves.items():
         domain = domain_of(name)
-        writers = [u for u in data["users"] if u in blocks and blocks[u].signs]
-        others = [i for i in identities if i not in data["users"]]
+        homed = list(data["users"])
+        writers = [u for u in homed if u in blocks and blocks[u].signs]
         for r in REPLICAS:
-            filters = origin_filters(r, others) if r.mode == SOURCE else None
-            if r.mode == SOURCE and not filters:
-                continue
-            await _admin(
-                js.add_consumer(
-                    r.stream, _feed_consumer(down_consumer(domain), down_subject(domain, r.stream), filters)
-                ),
-                f"{r.stream} consumer {down_consumer(domain)}",
-            )
-            if r.mode == SOURCE and writers:
-                sources[r.stream].append(
-                    _source(r.stream, domain, up_consumer(domain), up_subject(domain, r.stream))
+            filters = down_filters(r, identities, homed)
+            if filters != []:
+                await _admin(
+                    js.add_consumer(
+                        r.stream,
+                        _feed_consumer(down_consumer(domain), down_subject(domain, r.stream), filters),
+                    ),
+                    f"{r.stream} consumer {down_consumer(domain)}",
                 )
-        result[f"leaf {name}"] = f"domain {domain}, homes {', '.join(data['users'])}"
+            if r.mode != SOURCE or not writers:
+                continue
+            if r.backfill:
+                await _admin(
+                    js.add_consumer(
+                        r.stream,
+                        _feed_consumer(
+                            hist_consumer(domain), hist_subject(domain, r.stream), origin_filters(r, writers)
+                        ),
+                    ),
+                    f"{r.stream} consumer {hist_consumer(domain)}",
+                )
+            ingress = ingress_stream(domain, r.stream)
+            feed = _source(r.stream, domain, up_consumer(domain), up_subject(domain, r.stream))
+            try:
+                current = await js.stream_info(ingress)
+            except js_errors.NotFoundError:
+                await _admin(js.add_stream(_ingress_config(mains[r.stream], ingress, feed)), ingress)
+            else:
+                cfg = current.config
+                cfg.sources = [feed]
+                await _admin(js.update_stream(cfg), ingress)
+            # The hub's server applies this filter: only the leaf's homed writers' subjects get in.
+            sources[r.stream].append(
+                api.StreamSource(
+                    name=ingress,
+                    subject_transforms=[
+                        api.SubjectTransform(src=f, dest="") for f in origin_filters(r, writers)
+                    ],
+                )
+            )
+        result[f"leaf {name}"] = f"domain {domain}, homes {', '.join(homed)}"
     for stream, wanted in sources.items():
-        info = await _admin(js.stream_info(stream), stream)
-        config = info.config
+        config = mains[stream]
         kept = [s for s in (config.sources or []) if not _is_leaf_source(s)]
         config.sources = kept + wanted or None
         await _admin(js.update_stream(config), stream)
-        result[stream] = f"sourced from {len(wanted)} leaf node(s)"
+        result[stream] = (result.get(stream, "") + "; " if stream in result else "") + (
+            f"sourced from {len(wanted)} leaf node(s) through filtered ingress streams"
+        )
     return result
 
 
@@ -716,42 +1002,90 @@ class StreamHealth:
     ok: bool
 
 
-async def status(nc: Any) -> tuple[str | None, list[StreamHealth]]:
+async def status(
+    nc: Any, samples: int = 2, interval: float = HEARTBEAT_SECONDS / 2
+) -> tuple[str | None, list[StreamHealth]]:
     """Replication health of this server's streams: every source and mirror with its lag and the
-    time since it was last active. Any identity may run it (stream info is readable by everyone)."""
+    time since it was last active, including the leaf links behind the hub's ingress streams. Any
+    identity may run it (stream info is readable by everyone).
+
+    A link is STALE when it reports an error or has been silent for longer than STALE_SECONDS, and
+    STALLED when it has a lag that never shrinks across SAMPLES readings INTERVAL seconds apart: a
+    source retrying an item the stream refuses stays active while nothing behind it arrives."""
 
     async def request(subject: str) -> dict[str, Any]:
         return json.loads((await nc.request(subject, b"", timeout=5)).data)
 
+    async def info(stream: str) -> dict[str, Any]:
+        try:
+            return await request(f"$JS.API.STREAM.INFO.{stream}")
+        except Exception:  # noqa: BLE001 - denied or unavailable: reported, never fatal
+            return {"error": {"description": "no answer"}}
+
+    def links_of(data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        out = [("mirror", data["mirror"])] if data.get("mirror") else []
+        return out + [("source", s) for s in data.get("sources") or []]
+
     domain = None
     with contextlib.suppress(Exception):
         domain = (await request("$JS.API.INFO")).get("domain")
-    report = []
-    for r in REPLICAS:
-        try:
-            info = await request(f"$JS.API.STREAM.INFO.{r.stream}")
-        except Exception:  # noqa: BLE001 - denied or unavailable: reported, never fatal
-            info = {"error": {"description": "no answer"}}
-        if "error" in info:
-            report.append(
-                StreamHealth(r.stream, 0, [("stream", info["error"].get("description", "error"))], False)
-            )
-            continue
-        links = []
+    readings: list[dict[str, dict[str, Any]]] = []
+    for n in range(max(1, samples)):
+        if n:
+            await asyncio.sleep(interval)
+        reading: dict[str, dict[str, Any]] = {}
+        for r in REPLICAS:
+            data = reading[r.stream] = await info(r.stream)
+            for _, src in links_of(data):
+                name = src.get("name", "")
+                if not src.get("external") and name.startswith("IN_") and name not in reading:
+                    reading[name] = await info(name)
+        readings.append(reading)
+
+    def health(stream: str, nested: bool = False) -> tuple[list[tuple[str, str]], bool]:
+        last = readings[-1][stream]
+        if "error" in last:
+            return [
+                (f"stream {stream}" if nested else "stream", last["error"].get("description", "error"))
+            ], False
+        links: list[tuple[str, str]] = []
         ok = True
-        for kind, src in [("mirror", info.get("mirror"))] + [
-            ("source", s) for s in info.get("sources") or []
-        ]:
-            if not src:
-                continue
-            origin = (src.get("external") or {}).get("api") or "local"
+        for i, (kind, src) in enumerate(links_of(last)):
+            name = src.get("name", "")
+            if not src.get("external") and name.startswith("IN_"):
+                origin = f"ingress {name}"
+            else:
+                origin = (src.get("external") or {}).get("api") or "local"
             active_ns = src.get("active")
             active = active_ns / 1e9 if isinstance(active_ns, int) and active_ns >= 0 else None
             error = (src.get("error") or {}).get("description")
-            healthy = error is None and active is not None and active <= STALE_SECONDS
+            lags = []
+            for reading in readings:
+                ls = links_of(reading.get(stream, {}))
+                lags.append(ls[i][1].get("lag", 0) if i < len(ls) else 0)
+            stalled = (
+                len(lags) > 1
+                and lags[-1] > 0
+                and all(b >= a > 0 for a, b in zip(lags, lags[1:], strict=False))
+            )
+            healthy = error is None and active is not None and active <= STALE_SECONDS and not stalled
             ok = ok and healthy
             when = "never active" if active is None else f"active {active:.1f}s ago"
-            state = f"lag {src.get('lag', 0)}, {when}" + (f", error: {error}" if error else "")
-            links.append((f"{kind} {origin}", ("ok: " if healthy else "STALE: ") + state))
-        report.append(StreamHealth(r.stream, info.get("state", {}).get("messages", 0), links, ok))
+            state = f"lag {lags[-1]}, {when}" + (f", error: {error}" if error else "")
+            label = "ok: " if healthy else ("STALLED (lag not shrinking): " if stalled else "STALE: ")
+            links.append((f"{kind} {origin}", label + state))
+            if origin.startswith("ingress ") and not nested:
+                inner, inner_ok = health(name, nested=True)
+                links += [(f"  {name}: {what}", st) for what, st in inner]
+                ok = ok and inner_ok
+        return links, ok
+
+    report = []
+    for r in REPLICAS:
+        last = readings[-1][r.stream]
+        links, ok = health(r.stream)
+        if "error" in last:
+            report.append(StreamHealth(r.stream, 0, links, False))
+            continue
+        report.append(StreamHealth(r.stream, last.get("state", {}).get("messages", 0), links, ok))
     return domain, report

@@ -560,9 +560,9 @@ of truth and only the human approves merges.
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
 | `cpeer init --leaf [URL]` | Connect through this machine's leaf node (default `nats://127.0.0.1:4222`); context writes go to the hub (see [docs/leaf-nodes.md](docs/leaf-nodes.md)) |
 | `cpeer admin leaf create NAME --user ID... --hub-url tls://HUB:7422 [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: a leaf identity, its hub permissions and a mode-600 leaf bundle |
-| `cpeer admin leaf attach [--hub-dir D]` | Operator (`human`), on the hub: feed every leaf and source its items (re-run after adding an identity or a leaf) |
+| `cpeer admin leaf attach [--hub-dir D] [--new-hub]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf) |
 | `cpeer admin leaf provision [--leaf-dir D] [--server URL]` | On a leaf host, as its leaf operator: streams, inboxes and replication |
-| `cpeer admin leaf status` | Replication health of the connected node's streams; exit 1 if a link is stale |
+| `cpeer admin leaf status` | Replication health of the connected node's streams; exit 1 if a link is stale or stalled |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
@@ -762,7 +762,8 @@ Every peer host can run a local NATS leaf node that its agents reach on
 mailbox, handoffs, decisions and presence in both directions, and mirrors the project
 context. Agents on one host keep exchanging messages while the hub is down, and everything
 converges, exactly once, when the link returns. The leaf identity's hub permissions fix what
-crosses the link and never widen any user's rights. Install, operations, the permission
+crosses the link and never widen any user's rights, and the hub stores from each leaf only the
+items of the identities homed there (signatures still decide what is genuine). Install, operations, the permission
 mapping and the migration of a running hub are in [docs/leaf-nodes.md](docs/leaf-nodes.md).
 
 ## Limits
