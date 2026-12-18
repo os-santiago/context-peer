@@ -373,7 +373,16 @@ async def _dlq(peer, project, count):
     return entries if len(entries) >= count else None
 
 
-async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_result(factory, tmp_path):
+async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_result(
+    factory, tmp_path, monkeypatch
+):
+    release = Worker._release
+
+    async def delayed_release(self, task):
+        await asyncio.sleep(0.35)
+        await release(self, task)
+
+    monkeypatch.setattr(Worker, "_release", delayed_release)
     out = tmp_path / "runs"
     task = await tasks.submit(factory.boss, project=factory.project, role="developer", issue=issue(11))
     await factory.start("f1", record_cmd(out, 0, 3), retry_delay=0.2)
@@ -384,9 +393,13 @@ async def test_a_failing_task_is_retried_then_dead_lettered_with_a_blocked_resul
     assert entry["reason"] == "last attempt failed: exit status 3"
     marker = await wait_for(lambda: factory.outcome(task["id"]), timeout=15)  # written after the DLQ
     assert marker["outcome"] == "dead-lettered"
-    thread = await factory.boss.thread(factory.project, f"{factory.project}-11")
+
+    async def released():
+        return await Claims(factory.boss).get(factory.project, 11) is None
+
+    thread = await wait_for(lambda: factory.boss.thread(factory.project, f"{factory.project}-11"), timeout=15)
     assert [m["type"] for m in thread] == ["blocked"]
-    assert await Claims(factory.boss).get(factory.project, 11) is None
+    await wait_for(released, timeout=15)
 
 
 async def test_a_task_for_an_issue_claimed_by_someone_else_waits(factory, tmp_path):
