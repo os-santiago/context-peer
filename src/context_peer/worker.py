@@ -105,23 +105,14 @@ def exec_env(env: dict[str, str], user: ExecUser | None) -> dict[str, str]:
     return {**env, "HOME": user.home, "USER": user.name, "LOGNAME": user.name}
 
 
-async def _leader_exit(proc: asyncio.subprocess.Process) -> None:
-    # Process.wait() may wait for EOF on pipes inherited by descendants.
-    while proc.returncode is None:
-        await asyncio.sleep(0.02)
-
-
-async def _terminate(proc: asyncio.subprocess.Process) -> None:
+async def _terminate(proc: asyncio.subprocess.Process, reader: asyncio.Task) -> None:
     """SIGTERM the command's process group, then SIGKILL after a grace period."""
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(_leader_exit(proc), timeout=TERMINATE_GRACE)
-    # Always: the leader may have exited on SIGTERM while a descendant ignored it.
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    await _leader_exit(proc)
+            await asyncio.wait_for(rest.leader_exit(proc), timeout=TERMINATE_GRACE)
+    await rest.finish_group(proc, reader)
 
 
 async def run_command(
@@ -157,16 +148,9 @@ async def run_command(
     except OSError as exc:  # e.g. not executable or cwd not accessible for --exec-user
         return None, f"could not start the command: {exc.strerror or type(exc).__name__}"
 
-    async def feed() -> None:
-        assert proc.stdin is not None
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            proc.stdin.write(payload)
-            await proc.stdin.drain()
-            proc.stdin.close()
-
     reader = asyncio.create_task(rest.capture(proc.stdout, output if output is not None else bytearray()))
-    feeder = asyncio.create_task(feed())
-    waiter = asyncio.create_task(_leader_exit(proc))
+    feeder = asyncio.create_task(rest.feed(proc, payload))
+    waiter = asyncio.create_task(rest.leader_exit(proc))
     stopper = asyncio.create_task(stop.wait())
     deadline = time.monotonic() + timeout
     try:
@@ -188,12 +172,7 @@ async def run_command(
         stopper.cancel()
         feeder.cancel()
         waiter.cancel()
-        try:
-            await _terminate(proc)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(reader, timeout=0.2)
-        finally:
-            reader.cancel()
+        await _terminate(proc, reader)
 
 
 @dataclass

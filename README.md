@@ -660,8 +660,8 @@ Both `cpeer listen --exec` and `cpeer worker` classify the exit of a headless
 adapter. Exit 0 succeeds even if the output discusses limits. For nonzero
 exits the wrappers check configured exit codes and case-insensitive literal
 substrings in the last 64 KiB of combined stdout and stderr. The wrappers
-consume this output privately. Worker commands must finish their work before
-exiting. The worker kills remaining process group members when the leader exits.
+consume this output privately. Commands must finish their work before
+exiting. Both wrappers kill remaining process group members when the leader exits.
 Keep provider diagnostics separate from untrusted task text and avoid echoing the prompt.
 
 Set these options at the top level of each identity's config. This example

@@ -11,7 +11,6 @@ import os
 import random
 import shlex
 import shutil
-import signal
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -396,42 +395,36 @@ async def _exec(
     except (OSError, TimeoutError, StateError) as exc:
         # Committing the launch transaction can fail after the child starts.
         if proc is not None:
-            with suppress(ProcessLookupError):
-                if output is None:
-                    proc.kill()
-                else:
-                    os.killpg(proc.pid, signal.SIGKILL)
             if output is not None:
-                await rest.capture(proc.stdout, output)
-            await proc.wait()
+                await rest.finish_group(proc, asyncio.create_task(rest.capture(proc.stdout, output)))
+            else:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
         print(f"warning: --exec spawn failed for {env['id']}: {type(exc).__name__}", file=sys.stderr)
         return -1
-    reader = asyncio.create_task(rest.capture(proc.stdout, output)) if output is not None else None
     try:
-        async with asyncio.timeout(timeout):
-            if reader:
-                with suppress(BrokenPipeError, ConnectionResetError):
-                    proc.stdin.write(payload)
-                    await proc.stdin.drain()
-                    proc.stdin.close()
-                await proc.wait()
-                await reader
-            else:
+        if output is None:
+            async with asyncio.timeout(timeout):
                 await proc.communicate(payload)
+        else:
+            reader = asyncio.create_task(rest.capture(proc.stdout, output))
+            feeder = asyncio.create_task(rest.feed(proc, payload))
+            try:
+                async with asyncio.timeout(timeout):
+                    await rest.leader_exit(proc)
+            finally:
+                feeder.cancel()
+                await rest.finish_group(proc, reader)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        with suppress(ProcessLookupError):
-            if output is None:
+        if output is None:
+            with suppress(ProcessLookupError):
                 proc.kill()
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
+            await proc.wait()
         if isinstance(exc, asyncio.CancelledError):
             raise
         print(f"warning: --exec handler timed out after {timeout:.0f}s for {env['id']}", file=sys.stderr)
         return -1
-    finally:
-        if reader:
-            reader.cancel()
     return proc.returncode or 0
 
 

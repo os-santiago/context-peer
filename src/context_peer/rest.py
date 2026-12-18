@@ -2,7 +2,9 @@
 
 import asyncio
 import fcntl
+import os
 import re
+import signal
 import sqlite3
 import sys
 from contextlib import asynccontextmanager, closing, contextmanager, suppress
@@ -64,6 +66,31 @@ def classify(cfg: Config, code: int | None, output: bytes):
     if code in cfg.usage_limit_codes or any(p.casefold() in text for p in cfg.usage_limit_patterns):
         return "usage-limit", reset_time(text, now())
     return ("permanent" if code in cfg.permanent_codes else "transient"), None
+
+
+async def leader_exit(proc: asyncio.subprocess.Process) -> None:
+    # Process.wait() may wait for EOF on pipes inherited by descendants.
+    while proc.returncode is None:
+        await asyncio.sleep(0.02)
+
+
+async def feed(proc, payload):
+    with suppress(BrokenPipeError, ConnectionResetError):
+        proc.stdin.write(payload)
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+
+async def finish_group(proc, reader):
+    """Kill descendants even after leader exit, then drain buffered diagnostics briefly."""
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await leader_exit(proc)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(reader, timeout=0.2)
+    finally:
+        reader.cancel()
 
 
 async def capture(stream, tail):
