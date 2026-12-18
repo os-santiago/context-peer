@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from nats.js import api
 
-from context_peer import cli, client, leaf
+from context_peer import cli, client, leaf, signing
 from context_peer.client import Peer
 from context_peer.config import Config, load
 from context_peer.errors import ConfigError, CpeerError
@@ -147,6 +147,9 @@ def test_the_leaf_identity_carries_no_mailbox_bucket_or_foreign_subject():
             assert ".CONSUMER.RESET." in subject and subject.endswith(".repl-leaf-a-up")
     assert "$JS.hub.API.$KV.CPEER_CTX.*.environment" in publish
     assert "_INBOX_codex.>" in subscribe and "_INBOX_tiamos.>" not in subscribe
+    # The backfill reads its own history consumer's state on the hub (and nothing else's).
+    assert "$JS.hub.API.CONSUMER.INFO.CPEER_MSG.repl-leaf-a-hist" in publish
+    assert "$JS.hub.API.CONSUMER.INFO.KV_CPEER_LOG.repl-leaf-a-hist" in publish
     assert [s for s in subscribe if s.startswith("_INBOX_") and not s.startswith("_INBOX_codex.")] == [
         "_INBOX_LEAF_leaf-a.>"  # answers to the leaf operator's backfill requests, nothing else
     ]
@@ -189,6 +192,7 @@ def test_the_operator_can_configure_streams_but_not_write_items():
     assert subscribe == ["_INBOX.>", "_INBOX_LEAF_leaf-a.>"]
     assert not [s for s in publish if s.startswith(("cpeer.", "$KV."))]
     hub = [s for s in publish if s.startswith("$JS.hub.")]  # only start and follow its own backfill
+    assert "$JS.hub.API.CONSUMER.INFO.CPEER_MSG.repl-leaf-a-hist" in hub
     assert hub and all(s.endswith(".repl-leaf-a-hist") and (".RESET." in s or ".INFO." in s) for s in hub)
     assert "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.inbox-codex" in publish
     assert not [s for s in publish if "inbox-tiamos" in s]
@@ -592,6 +596,8 @@ def test_a_feed_is_stalled_when_the_other_side_confirms_nothing():
         leaf._feed_state("repl-leaf-a-down", [c(0, 1, 10), c(0, 1, 10)], None)[1] is False
     )  # the real stall
     assert leaf._feed_state("repl-leaf-a-down", [c(0, 2, 10), c(0, 0, 12)], None)[1] is True  # confirmed
+    # Busy but moving: items wait in both readings, yet the other side confirms more each time.
+    assert leaf._feed_state("repl-leaf-a-down", [c(3, 2, 10), c(4, 2, 12)], None)[1] is True
     assert leaf._feed_state("repl-leaf-a-down", [c(0, 0, 10), c(0, 0, 10)], None)[1] is True  # idle
     assert leaf._feed_state("repl-leaf-a-down", [c(5, 0, 10), c(5, 0, 10)], None)[1] is False  # not taken
     assert leaf._feed_state("repl-leaf-a-down", [c(0, 1, 10)], None)[1] is True  # one reading: no verdict
@@ -785,3 +791,198 @@ async def test_status_rereads_the_stream_before_calling_a_feed_rewound():
     _, report = await leaf.status(FakeNC(), samples=1)
     msg = report[0]
     assert msg.ok, msg.links
+
+
+# -- re-audit round 3: pin the remaining branches ----------------------------------------------
+
+
+class _HubNC:
+    """A leaf connection whose hub answers the backfill's requests from a script of INFO replies."""
+
+    def __init__(self, infos):
+        self.infos, self.sent, self.subs = iter(infos), [], {}
+
+    async def subscribe(self, subject, max_msgs):
+        nc = self
+
+        class Sub:
+            data = None
+
+            async def next_msg(self, timeout):
+                return type("M", (), {"data": self.data})()
+
+            async def unsubscribe(self):
+                pass
+
+        nc.subs[subject] = Sub()
+        return nc.subs[subject]
+
+    async def publish(self, subject, payload, reply):
+        self.sent.append(subject)
+        body = next(self.infos) if ".INFO." in subject else {"reset_seq": 1}
+        self.subs[reply].data = json.dumps(body).encode()
+
+
+async def test_backfill_waits_for_unconfirmed_items_and_through_errors(monkeypatch):
+    """Delivered is not stored: items the leaf has not confirmed keep the backfill waiting, and a
+    failed request is never taken for done."""
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(leaf.asyncio, "sleep", no_sleep)
+    nc = _HubNC([{"num_pending": 0, "num_ack_pending": 2}, {"num_pending": 0, "num_ack_pending": 0}])
+    await leaf._backfill(nc, ["CPEER_MSG"], "leaf-a")
+    assert nc.sent.count("$JS.hub.API.CONSUMER.INFO.CPEER_MSG.repl-leaf-a-hist") == 2
+    nc = _HubNC([{"error": {"description": "consumer not found"}}, {"num_pending": 0, "num_ack_pending": 0}])
+    await leaf._backfill(nc, ["CPEER_MSG"], "leaf-a")
+    assert nc.sent.count("$JS.hub.API.CONSUMER.INFO.CPEER_MSG.repl-leaf-a-hist") == 2
+    monkeypatch.setattr(leaf, "BACKFILL_SECONDS", -1.0)
+    nc = _HubNC([{"error": {"description": "consumer not found"}}] * 3)
+    with pytest.raises(CpeerError, match="consumer not found"):
+        await leaf._backfill(nc, ["CPEER_MSG"], "leaf-a")
+
+
+async def test_send_refuses_a_message_above_the_mailbox_limit(monkeypatch):
+    p = Peer(Config(agent="codex", project="p"))
+    published = []
+
+    async def fmt():
+        return client.FORMAT_V2
+
+    async def thread(project, thread):
+        return []
+
+    class JS:
+        async def publish(self, *args, **kwargs):
+            published.append(args)
+            return type("Ack", (), {"seq": 1, "duplicate": False, "stream": "CPEER_MSG"})()
+
+    monkeypatch.setattr(p, "_require_writer", lambda what: None)
+    signer, _ = signing.Signer.generate("codex")  # throwaway key
+    monkeypatch.setattr(p, "_require_signer", lambda: signer)
+    monkeypatch.setattr(p, "subject_format", fmt)
+    monkeypatch.setattr(p, "thread", thread)
+    p.js = JS()
+    # The schema caps the body and refs, so lower the limit to reach the check with a valid envelope.
+    monkeypatch.setattr(client, "MESSAGE_MAX_SIZE", 300)
+    with pytest.raises(client.ValidationError, match="too large"):
+        await p.send(to="claude", thread="t", type="note", body="x" * 400)
+    assert published == []
+    await p.send(to="claude", thread="t", type="note", body="short")  # below the limit: published
+    assert len(published) == 1
+
+
+class _Info:
+    def __init__(self, name, last_seq=3, config=None):
+        self.config = config or api.StreamConfig(name=name, max_msg_size=64 * 1024)
+        self.state = type("S", (), {"first_seq": leaf.TIME_SEQ_FLOOR, "last_seq": last_seq, "messages": 3})()
+
+
+class _JS:
+    def __init__(self, domain):
+        self.domain, self.updated, self.reads = domain, [], {}
+
+    async def account_info(self):
+        return type("A", (), {"domain": self.domain})()
+
+    async def stream_info(self, name):
+        self.reads[name] = self.reads.get(name, 0) + 1
+        return self.info(name, self.reads[name])
+
+    def info(self, name, n):
+        return _Info(name)
+
+    async def update_stream(self, config):
+        self.updated.append(config)
+        return config
+
+    async def add_consumer(self, stream, config):
+        return config
+
+
+class _Peer:
+    def __init__(self, js, max_payload=256 * 1024):
+        self.js, self.nc = js, type("N", (), {"max_payload": max_payload})()
+
+    async def provision(self, agents, first_seq=None, claims_bucket=True):
+        return {}
+
+    async def subject_format(self):
+        return "2"
+
+
+MANIFEST = {"domain": "leaf-a", "hub_domain": "hub", "inboxes": ["codex"], "writers": ["codex"]}
+
+
+async def test_attach_and_provision_refuse_a_server_with_a_larger_payload_limit(tmp_path):
+    (tmp_path / "trusted_keys.toml").write_text("")
+    (tmp_path / "auth.conf").write_text("")
+    big = leaf.REPL_PAYLOAD_MAX + 1
+    with pytest.raises(ConfigError, match="max_payload"):
+        await leaf.attach(_Peer(_JS("hub"), big), tmp_path)
+    with pytest.raises(ConfigError, match="max_payload"):
+        await leaf.provision(_Peer(_JS("leaf-a"), big), MANIFEST)
+
+
+async def test_attach_upgrades_an_existing_ingress_stream(tmp_path, monkeypatch):
+    """The upgrade path: an ingress stream made by an earlier version gets the new size and bounds."""
+    (tmp_path / "trusted_keys.toml").write_text("")
+    (tmp_path / "auth.conf").write_text("")
+    monkeypatch.setattr(leaf, "load_hub_leaves", lambda d: {"a": {"users": ["codex"]}})
+    monkeypatch.setattr(leaf, "trusted_identities", lambda d: ["claude", "codex"])
+    monkeypatch.setattr(leaf, "parse_auth", lambda text: {"codex": type("B", (), {"signs": True})()})
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name.startswith("IN_"):  # as an earlier version made it
+                return _Info(name, config=api.StreamConfig(name=name, max_msg_size=64 * 1024, max_bytes=-1))
+            return _Info(name, config=api.StreamConfig(name=name, max_msg_size=64 * 1024, max_age=10.0))
+
+    js = JS("hub")
+    await leaf.attach(_Peer(js), tmp_path)
+    ingress = [c for c in js.updated if c.name.startswith("IN_leaf-a_")]
+    assert {c.name for c in ingress} == {f"IN_leaf-a_{r.stream}" for r in leaf.REPLICAS if r.mode == "source"}
+    for c in ingress:
+        assert c.max_msg_size == leaf.repl_max_msg_size()
+        assert 0 < c.max_bytes <= leaf.INGRESS_MAX_BYTES and c.max_age
+
+
+async def test_provision_reads_the_stream_again_before_calling_it_restored():
+    """An item written between the stream reading and the consumer reading is not a restore."""
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name == "KV_CPEER_CTX":
+                src = leaf._source(name, "hub", leaf.down_consumer("leaf-a"), "d")
+                return _Info(name, config=api.StreamConfig(name=name, mirror=src))
+            return _Info(name, last_seq=10 if n == 1 else 11)
+
+        async def consumer_info(self, stream, name):
+            return type(
+                "C",
+                (),
+                {
+                    "delivered": type("D", (), {"stream_seq": 11})(),
+                    "config": api.ConsumerConfig(durable_name=name),
+                },
+            )()
+
+    result = await leaf.provision(_Peer(JS("leaf-a")), MANIFEST)
+    assert result["CPEER_MSG"].startswith("sourced from the hub")
+
+
+async def test_status_waits_longer_than_a_heartbeat_between_readings(monkeypatch):
+    """A healthy feed confirms within a heartbeat: shorter readings could call it stalled."""
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    class NC:
+        async def request(self, subject, payload, timeout):
+            return type("M", (), {"data": json.dumps({"domain": "x", "state": {}}).encode()})()
+
+    monkeypatch.setattr(leaf.asyncio, "sleep", sleep)
+    await leaf.status(NC())
+    assert slept and min(slept) > leaf.HEARTBEAT_SECONDS

@@ -772,7 +772,7 @@ class Peer:
     def _open_doc_unsafe(
         self, bucket: str, key: str, raw: bytes | None, author: str | None
     ) -> dict[str, Any] | None:
-        if len(raw or b"") > MAX_DOC_BYTES:  # replicated buckets store larger items (MESSAGE_MAX_SIZE)
+        if len(raw or b"") > MAX_DOC_BYTES:  # replicated buckets store up to leaf.repl_max_msg_size()
             self._reject("document too large")
             return None
         try:

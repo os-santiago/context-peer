@@ -242,8 +242,8 @@ name. One residual risk remains: JetStream drops a message whose `Nats-Msg-Id` i
 within the duplicate window, whatever the subject. Under replication that window is 30 days. An
 insider who learns a message's id before that message reaches the hub can publish junk with the
 same id under their own name, and the genuine message is then dropped on the hub and on every other
-leaf. A message id is random and is sent with the message, so this needs a message the insider can
-read (addressed to them, or a broadcast) that is held on a leaf, for example during a partition. The
+leaf. A message id is random and is sent with the message, and every hub user can read every
+message, so this needs only a message that is held on a leaf, for example during a partition. The
 junk itself is ignored by every reader. Treat the identities homed on one leaf as trusting each
 other, and give an untrusted agent its own leaf host.
 
