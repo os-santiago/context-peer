@@ -352,7 +352,10 @@ async def test_inbox_activity_is_local_to_the_leaf(topo, project):
         async with asyncio.TaskGroup() as group:
             group.create_task(ps["codex"].inbox(wait=6))
             await _until(leaf_waiting, "leaf observer to see the local pull", timeout=5)
-            assert {r["agent"] for r in await ps["human"].inbox_activity()} == {"claude"}
+            # The hub reports only its own inboxes (claude and human). human's inbox exists once
+            # another test in this shared topology has created it, so it may or may not be present.
+            hub = {r["agent"] for r in await ps["human"].inbox_activity()}
+            assert "claude" in hub and hub <= {"claude", "human"}
     finally:
         await close(ps)
 
