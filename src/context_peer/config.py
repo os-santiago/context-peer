@@ -117,7 +117,9 @@ class Config:
                 inner = ", ".join(f'{k} = "{v}"' for k, v in sorted(value.items()))
                 lines.append(f"{key} = {{ {inner} }}")
             elif isinstance(value, list):
-                lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+                # JSON escapes C0 controls, but TOML also forbids literal DEL.
+                encoded = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+                lines.append(f"{key} = {encoded}")
             elif isinstance(value, int):
                 lines.append(f"{key} = {value}")
             else:

@@ -322,3 +322,10 @@ def test_late_limit_cannot_replace_expired_row_owned_by_probe(tmp_path, monkeypa
     assert not rest.current(peer)
     with rest.probe(peer) as first, rest.probe(peer) as second:
         assert first and second
+
+
+def test_del_round_trip(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = Config(usage_limit_patterns=["\x7f", "🌐", "\x01"])
+    path.write_text(cfg.to_toml())
+    assert load(path) == cfg
