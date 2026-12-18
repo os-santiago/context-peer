@@ -1022,6 +1022,8 @@ mapping and the migration of a running hub are in [docs/leaf-nodes.md](docs/leaf
 
 This is an MVP. It deliberately does less than you might want:
 
+- New inbox consumers allow eight outstanding pull requests (`max_waiting=8`).
+  Provisioning skips existing consumers, so they retain their previous limits.
 - **No CRDT or real-time co-editing.** Context uses optimistic revision checks.
   Handoffs and decisions are append-only documents.
 - **No file sync.** There is no Syncthing or files bridge yet. Share code

@@ -273,7 +273,7 @@ _observe_clock = time.monotonic
 
 @dataclass
 class _Observation:
-    marker: tuple[Any, int, int] | None = None
+    marker: tuple[Any, int, int, int | None] | None = None
     data: Any = None
     due: float = 0
     delay: int = 10
@@ -1457,7 +1457,8 @@ class Peer:
                 previous = cache.marker
                 cache.marker = None  # A failed refresh must not report an unchanged snapshot.
                 info = await self.js.stream_info(stream)
-                marker = (info.created, info.state.last_seq, info.state.messages)
+                generation = self.trust.generation() if topic == "presence" else None
+                marker = (info.created, info.state.last_seq, info.state.messages, generation)
                 changed = marker != previous
                 if changed:
                     cache.data = await self.presence_list() if topic == "presence" else info.state.last_seq

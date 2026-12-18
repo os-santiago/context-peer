@@ -444,14 +444,28 @@ def _run_reconnecting(
     delay = 1.0
     peers: list[Peer] = []
 
-    async def tracked(peer: Peer) -> int:
-        peers.append(peer)
-        return await session(peer)
+    async def attempt() -> int:
+        async def tracked(peer: Peer) -> int:
+            # The session bounds its own wait. Do not interrupt a running handler.
+            setup.reschedule(None)
+            peers.append(peer)
+            return await session(peer)
+
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise _ListenTimeout
+        try:
+            async with asyncio.timeout(remaining) as setup:
+                return await _with_peer(cfg, tracked)
+        except TimeoutError:
+            if setup.expired():
+                raise _ListenTimeout from None
+            raise
 
     while True:
         peers.clear()
         try:
-            return asyncio.run(_with_peer(cfg, tracked))
+            return asyncio.run(attempt())
         except ConfigError:
             raise  # wrong setup: retrying will not help
         except CpeerError as exc:
