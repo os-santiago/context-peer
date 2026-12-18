@@ -83,7 +83,7 @@ async def test_shared_rest_probe_backoff_and_clear(tmp_path, monkeypatch):
         )
 
     a, b, c = peer("a", "openai"), peer("b", "openai"), peer("c", "google")
-    rest.update(a, *rest.classify(a.cfg, 1, b"API usage limit ... try again at 15:40"))
+    rest.update(a, *rest.classify(a.cfg, 1, b"API usage limit ... try again at 2026-12-18T15:40:00Z"))
     assert rest.current(b) == {"reason": "usage-limit", "until": "2026-12-18T15:40:00Z"}
     assert not rest.current(c)
 
@@ -168,19 +168,36 @@ async def test_worker_makes_no_fetch_until_expiry(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("hint", "expected"),
     [
-        ("try again at 15:40", "2026-12-19T15:40:00Z"),
-        ("resets at 5:30 PM", "2026-12-18T17:30:00Z"),
-        ("retry at 2026-12-18T15:40:00-03:00", "2026-12-18T18:40:00Z"),
-        ("try again at 25:60", None),
+        ("try again at 15:40", None),
+        ("resets at 5:30 PM", None),
+        ("retry at 5:00 PM-03:00", None),
+        ("retry at 17:00 -03:00", None),
+        ("retry at 2026-12-18T17:00:00.500 -03:00", None),
+        ("retry at 2026-12-18T21:00:00+01:99", None),
+        ("retry at 2026-12-18T21:00:00-24:00", None),
+        ("retry at 2026-12-18T21:00:00-00:60", None),
+        ("retry at 2026-12-18T17:00:00", None),
+        ("retry at 2026-12-18T17:00:00Z.", None),
+        ("retry at 2026-12-18T15:00:00Z", None),
+        ("retry at 2026-12-32T17:00:00Z", None),
+        ("retry at tomorrow", None),
+        ("try again at 2026-12-18T17:00:00Z please", "2026-12-18T17:00:00Z"),
+        ("resets at 2026-12-18T19:00:00+02:30", "2026-12-18T16:30:00Z"),
         ("retry at 2026-12-18T17:00:00,500-03:00", "2026-12-18T20:00:00.500000Z"),
-        ("retry at 17:00:00.500-03:00", None),
-        ("retry at 17:00:00,500-03:00", None),
+        ("retry at 2026-12-18T17:00:00.500Z", "2026-12-18T17:00:00.500000Z"),
     ],
 )
-def test_reset_time(hint, expected):
+def test_reset_time(hint, expected, tmp_path, monkeypatch):
     at = datetime(2026, 12, 18, 16, tzinfo=UTC)
-    result = rest.reset_time(hint, at)
-    assert (rest.iso(result) if result else None) == expected
+    monkeypatch.setattr(rest, "now", lambda: at)
+    peer = SimpleNamespace(
+        cfg=Config(account="openai", cooldown_seconds=90), state=SimpleNamespace(dir=tmp_path)
+    )
+    outcome, until = rest.classify(peer.cfg, 1, f"API usage limit {hint}".encode())
+    assert outcome == "usage-limit"
+    assert (rest.iso(until) if until else None) == expected
+    rest.update(peer, outcome, until)
+    assert rest.current(peer)["until"] == (expected or "2026-12-18T16:01:30Z")
 
 
 async def test_capture_keeps_only_bounded_tail():
@@ -214,13 +231,6 @@ def test_automatic_reset_cap(tmp_path):
     assert datetime.fromisoformat(rest.current(peer)["until"]) <= rest.now() + timedelta(days=1)
     rest.update(peer, "manual", future)
     assert rest.current(peer)["until"] == rest.iso(future)
-
-
-def test_fractional_offset():
-    at = datetime(2026, 12, 18, tzinfo=UTC)
-    assert rest.reset_time("retry at 2026-12-18T17:00:00.500-03:00", at) == at + timedelta(
-        hours=20, milliseconds=500
-    )
 
 
 @pytest.mark.parametrize(

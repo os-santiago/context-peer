@@ -694,9 +694,12 @@ ID or secret. Omitting it scopes rest to the individual identity.
   toward the five-run safety limit. A named inbox stays with its recipient.
 * By default a retry hint alone never triggers rest. After detecting a usage
   limit, the wrappers parse a reset following `try again at`, `retry at` or `resets at`.
-  A clock such as `15:40` means the next occurrence in UTC. An ISO date and
-  time may include fractional seconds and an offset. Clock-only hints with
-  seconds or offsets are ignored. Automatic cooldowns
+  The reset must be a future ISO 8601 timestamp in a single whitespace-delimited
+  token with seconds and an explicit offset, such as `2026-12-18T17:00:00Z` or
+  `2026-12-18T17:00:00.500-03:00`. Fractional seconds accept a dot or comma.
+  Clock times, relative phrases, separated offsets and malformed timestamps
+  leave the usage-limit classification unchanged and use the configured
+  cooldown with backoff. Automatic cooldowns
   are capped at 24 hours, even with a later provider reset. Manual deadlines
   set with `cpeer rest --until` may extend beyond that cap. Without a usable
   reset the initial cooldown is 15 minutes by default (configurable from 1 to 86400 seconds).

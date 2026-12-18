@@ -15,10 +15,10 @@ from .config import Config
 from .errors import CpeerError, StateError
 
 RESET = re.compile(
-    r"(?:try again at|resets? (?:at )?|retry at)\s*"
-    r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|[+-]\d\d:\d\d)?|"
-    r"\d{1,2}:\d\d(?:\s?[ap]m)?)(?![\w:+-]|[.,]\d)",
-    re.I,
+    r"\b(?:try again at|resets?(?: at)?|retry at)\s+"
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[.,]\d+)?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))(?=\s|$)",
+    re.I | re.ASCII,
 )
 
 
@@ -43,16 +43,10 @@ def reset_time(output, at):
     match = RESET.search(output)
     if not match:
         return None
-    value = match[1]
+    value = match[1].upper().replace("Z", "+00:00").replace(",", ".")
     try:
-        if "-" in value:
-            dt = datetime.fromisoformat(value.upper())
-            dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
-            return dt if dt > at else None
-        clock = value.replace(" ", "").upper()
-        parsed = datetime.strptime(clock, "%I:%M%p" if clock.endswith("M") else "%H:%M")
-        dt = datetime.combine(at.date(), parsed.time(), UTC)
-        return dt if dt > at else dt + timedelta(days=1)
+        dt = datetime.fromisoformat(value).astimezone(UTC)
+        return dt if dt > at else None
     except (ValueError, OverflowError):
         return None
 
