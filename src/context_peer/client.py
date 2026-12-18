@@ -1398,6 +1398,14 @@ class Peer:
         self, status: str, note: str = "", project: str | None = None, **details: str
     ) -> dict[str, Any]:
         """Publish this agent's signed presence. Entries expire after PRESENCE_TTL_SECONDS."""
+        try:
+            return await self._publish_presence(status, note, project, **details)
+        except nats.errors.Error as exc:
+            raise CpeerError(f"presence unavailable ({type(exc).__name__})") from None
+
+    async def _publish_presence(
+        self, status: str, note: str, project: str | None, **details: str
+    ) -> dict[str, Any]:
         self._require_writer("publish presence")
         me = self.cfg.require_agent()
         if status not in (*PRESENCE_STATUSES, "resting"):

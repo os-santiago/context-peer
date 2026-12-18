@@ -83,3 +83,23 @@ async def test_account_transitions_coalesce_and_sign_work_and_rest():
         kv.get.return_value = SimpleNamespace(value=kv.put.await_args.args[1])
         assert await peer.presence_set(status, **fields) == first
     assert kv.put.await_count == 3
+
+
+async def test_closed_connection_during_final_presence(tmp_path, capsys):
+    import nats.errors
+    import pytest
+
+    from context_peer import rest
+    from context_peer.errors import CpeerError
+
+    peer = Peer(Config(agent="alice", project="p"))
+    peer.state = SimpleNamespace(dir=tmp_path)
+    peer.signer, _ = signing.Signer.generate("alice")
+    peer.js = AsyncMock()
+    kv = peer.js.key_value.return_value
+    kv.get.side_effect = errors.KeyNotFoundError()
+    kv.put.side_effect = nats.errors.ConnectionClosedError()
+    await rest.publish(peer)
+    assert "presence not updated" in capsys.readouterr().err
+    with pytest.raises(CpeerError):
+        await peer.presence_set("idle")
