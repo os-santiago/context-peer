@@ -402,27 +402,30 @@ def cmd_listen(args: argparse.Namespace, cfg: Config) -> int:
         for env in batch:
             if argv:
                 assert peer.state is not None
-                if not peer.state.claim_exec(env["id"], args.exec_timeout):
+                owner = peer.state.claim_exec(env["id"], args.exec_timeout)
+                if not owner:
                     continue
                 print(f"listener {instance} executing {env['id']}", file=sys.stderr, flush=True)
             if notify_send:
                 await asyncio.to_thread(_notify, notify_send, env)
-            ok = True
             if argv:
+                if not peer.state.renew_exec(env["id"], owner, args.exec_timeout):
+                    continue
                 code = await _exec(argv, env, args.exec_timeout)
-                ok = code == 0
-                if not ok:
+                if code == 0:
+                    peer.state.complete_exec(env["id"], owner, args.ack)
+                else:
                     print(
                         f"warning: --exec handler exited {code} for {env['id']}; not acked", file=sys.stderr
                     )
-            if args.ack and ok:
+            elif args.ack:
                 await peer.ack(env["id"])
             else:
                 peer.mark_notified([env])
 
     async def session(peer: Peer) -> int:
         print(f"listening as {cfg.agent} on {cfg.server}", file=sys.stderr, flush=True)
-        stream = peer.listen()
+        stream = peer.listen(executing=bool(argv))
         while True:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:

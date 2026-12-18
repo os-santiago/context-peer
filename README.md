@@ -647,9 +647,19 @@ hub goes away, it reconnects with exponential backoff (1 s up to 60 s).
 Concurrent `--exec` listeners sharing the same local identity database reserve
 each message in one atomic SQLite write before running the command. The winner
 logs its instance and message ID to stderr. Other listeners skip that message
-without acknowledging it. If the winner crashes before recording completion,
+without acknowledging it. After logging and desktop notification the winner
+renews its lease only if it still owns that attempt. Only the current owner
+can record success and clear the lease, optionally marking the message read.
+A plain listener's report never counts as execution. When upgrading, stop old
+listeners first. Previously reported unread messages can run again because
+older report records do not distinguish successful handlers from plain reports.
+
+If the handler times out, exits nonzero or crashes before recording completion,
 another listener can retry on its next normal inbox check after the lease
-expires (`--exec-timeout` plus 30 seconds). No extra hub polling is required.
+expires (`--exec-timeout` plus 30 seconds). With or without
+`--ack`, each local message gets at most five claims (the inbox delivery
+limit), including abandoned attempts. After exhaustion it stays unread for
+manual handling via `cpeer inbox`. No extra hub polling is required.
 Separate state directories do not coordinate. Make handlers idempotent by
 message ID because a crash after a side effect can lead to a retry.
 

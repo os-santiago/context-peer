@@ -382,8 +382,8 @@ async def test_concurrent_exec_claim(make_peer, tmp_path, monkeypatch):
         barrier = threading.Barrier(2)
         listen = cli.Peer.listen
 
-        async def simultaneous(peer):
-            async for batch in listen(peer):
+        async def simultaneous(peer, **kwargs):
+            async for batch in listen(peer, **kwargs):
                 barrier.wait(timeout=5)
                 yield batch
 
@@ -424,7 +424,7 @@ async def test_exec_recovers_abandoned_claim(make_peer, tmp_path, monkeypatch):
         assert state.claim_exec(sent["id"], 1)
         now += 30
         assert not state.claim_exec(sent["id"], 1)
-        assert sent["id"] in state.notified()
+        assert sent["id"] in state.notified(executing=True)
         # The holder disappears without marking or acking. Simulate lease expiry.
         now += 2
         handler = tmp_path / "handler.py"
@@ -445,5 +445,111 @@ async def test_exec_recovers_abandoned_claim(make_peer, tmp_path, monkeypatch):
         assert len(out.read_text().splitlines()) == 1
         assert not await receiver.unread()
         assert not state.claim_exec(sent["id"], 1)
+    finally:
+        await close_all(sender, receiver)
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+@pytest.mark.parametrize("ack", [False, True])
+async def test_failed_exec_retries_after_plain_report(make_peer, tmp_path, capsys, failure, ack):
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        msg = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="retry")
+        await receiver.inbox()
+        args = ["--config", config_file(tmp_path, receiver), "listen", "--once", "--timeout", "2"]
+        assert await asyncio.to_thread(cli.main, args) == 0
+        state = receiver.state
+        assert msg["id"] in state.notified()
+
+        handler = tmp_path / "handler.py"
+        out = tmp_path / "calls"
+        handler.write_text(
+            HANDLER.replace("sys.exit(int(sys.argv[2]))", "import time; time.sleep(10)")
+            if failure == "timeout"
+            else HANDLER
+        )
+        if ack:
+            args.append("--ack")
+        args.extend(["--exec-timeout", "1", "--exec", f"{sys.executable} {handler} {out} 7"])
+        assert await asyncio.to_thread(cli.main, args) == 0
+        assert ("timed out" if failure == "timeout" else "exited 7") in capsys.readouterr().err
+        assert not state.claim_exec(msg["id"], 1)
+        state.db.execute("UPDATE exec_claims SET expires=0")
+        handler.write_text(HANDLER)
+        args[-1] = f"{sys.executable} {handler} {out} 0"
+        assert await asyncio.to_thread(cli.main, args) == 0
+        assert len(out.read_text().splitlines()) == 2
+        assert not state.db.execute("SELECT * FROM exec_claims").fetchall()
+        assert not state.claim_exec(msg["id"], 1)
+        assert bool(await receiver.unread()) != ack
+    finally:
+        await close_all(sender, receiver)
+
+
+async def test_takeover_during_notification(make_peer, tmp_path, monkeypatch):
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        msg = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="pause")
+        await receiver.inbox()
+        args = [
+            "--config",
+            config_file(tmp_path, receiver),
+            "listen",
+            "--once",
+            "--timeout",
+            "2",
+            "--exec",
+            sys.executable,
+        ]
+        calls = []
+
+        async def run(*args):
+            calls.append(1)
+            return 0
+
+        def takeover(*unused):
+            import sqlite3
+
+            with sqlite3.connect(receiver.state.path) as db:
+                db.execute("UPDATE exec_claims SET expires=0")
+            assert cli.main(args) == 0
+
+        monkeypatch.setattr(cli, "_exec", run)
+        monkeypatch.setattr(cli, "_notify", takeover)
+        monkeypatch.setattr(cli.shutil, "which", lambda cmd: sys.executable)
+        assert await asyncio.to_thread(cli.main, args + ["--notify"]) == 0
+        assert calls == [1]
+        assert not receiver.state.claim_exec(msg["id"], 1)
+    finally:
+        await close_all(sender, receiver)
+
+
+async def test_stale_completion_and_retry_limit(make_peer):
+    from context_peer.state import INBOX_MAX_DELIVER
+
+    sender = await make_peer("claude")
+    receiver = await make_peer("codex", project=sender.cfg.project)
+    try:
+        msg = await sender.send(to=receiver.cfg.agent, thread="t", type="note", body="limit")
+        await receiver.inbox()
+        state = receiver.state
+        mid = msg["id"]
+        old = state.claim_exec(mid, 1)
+        assert old
+        for _ in range(INBOX_MAX_DELIVER - 1):
+            state.db.execute("UPDATE exec_claims SET expires=0")
+            current = state.claim_exec(mid, 1)
+            assert current and current != old
+            assert not state.renew_exec(mid, old, 1)
+            assert not state.complete_exec(mid, old, True)
+            assert state.renew_exec(mid, current, 1)
+            old = current
+        state.db.execute("UPDATE exec_claims SET expires=0")
+        assert not state.claim_exec(mid, 1)
+        assert mid in state.notified(executing=True)
+        assert mid not in state.notified()
+        assert await receiver.unread()
     finally:
         await close_all(sender, receiver)

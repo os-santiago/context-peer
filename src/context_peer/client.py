@@ -57,7 +57,7 @@ from .errors import (
     TurnLimitError,
     ValidationError,
 )
-from .state import LocalState
+from .state import INBOX_MAX_DELIVER, LocalState
 
 STREAM = "CPEER_MSG"
 # Subject format of the mailbox, kept in the stream metadata. Only the operator can change stream
@@ -94,7 +94,6 @@ INBOX_MAX_PER_CALL = 500  # deliveries processed per inbox call; the rest is rep
 INBOX_DRAIN_MIN_SECONDS = 3.0
 INBOX_ACK_WAIT = 30
 INBOX_BACKOFF = [30, 60, 300, 900]  # redelivery delays for a message whose processing keeps failing
-INBOX_MAX_DELIVER = 5
 LISTEN_PULL_SECONDS = 30.0  # one long pull; returns as soon as a message arrives
 
 CTX_KEYS = ("context", "environment")
@@ -1010,13 +1009,15 @@ class Peer:
             with contextlib.suppress(nats.errors.Error):
                 await sub.unsubscribe()
 
-    async def listen(self, limit: int = 100) -> AsyncIterator[list[dict[str, Any]]]:
+    async def listen(
+        self, limit: int = 100, *, executing: bool = False
+    ) -> AsyncIterator[list[dict[str, Any]]]:
         """Yield verified unread messages for this agent as soon as they arrive, oldest first.
 
-        Each yielded batch holds unread messages not reported before (first any left over from
-        earlier sessions, then new arrivals). Nothing is acked: messages stay unread until ``ack``.
-        The caller calls ``mark_notified`` once it has handled a batch, so a batch is reported once
-        even if it stays unread. Arrivals are waited for with server-side long pulls (no fixed-sleep
+        Plain listeners call ``mark_notified`` after reporting each batch. With ``executing=True``,
+        only messages eligible for an execution attempt are yielded, regardless of plain reports.
+        The caller must still claim each message atomically before running its handler.
+        Arrivals use server-side long pulls (no fixed-sleep
         polling); only messages that verify are reported, everything else is counted and dropped.
         Connection errors propagate as CpeerError (the caller reconnects)."""
         self._require_writer("listen to an inbox (it has none; read threads instead)")
@@ -1033,9 +1034,8 @@ class Peer:
             while True:
                 if self.nc is None or self.nc.is_closed:
                     raise CpeerError("connection to the hub lost")
-                # Local messages not reported yet go first, batch by batch (the caller marks each
-                # batch notified); then whatever already waits on the hub (a short drain).
-                fresh = await self.unread(limit, exclude=self.state.notified())
+                # Yield eligible local messages before a short drain of the hub.
+                fresh = await self.unread(limit, exclude=self.state.notified(executing=executing))
                 if fresh:
                     yield fresh
                     continue
