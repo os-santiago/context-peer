@@ -11,6 +11,10 @@
 #   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP podman-compose up -d
 # To accept leaf nodes (docs/leaf-nodes.md), use nats-hub-leaf.conf and publish the leafnode port:
 #   CPEER_NATS_CONF=nats-hub-leaf.conf CPEER_BIND=HUB_IP CPEER_LEAF_BIND=HUB_IP podman-compose up -d
+# The onboarding gateway (docs/onboarding.md) is the optional "gateway" profile, next to an mTLS hub:
+#   ./gen-auth.sh gateway --gateway gateway && ./gen-tls.sh gateway   # its identity, then restart the hub
+#   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP CPEER_HUB_URL=tls://HUB_IP:4222 \
+#     CPEER_GATEWAY_BIND=HUB_IP podman-compose --profile gateway up -d
 services:
   nats:
     image: docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
@@ -29,6 +33,32 @@ services:
       - ./auth.conf:/etc/nats/auth.conf:ro,z
       - ./tls:/etc/nats/tls:ro,z
       - cpeer-data:/data
+    restart: unless-stopped
+
+  gateway:
+    # Optional: only with --profile gateway. Holds the CA key and rewrites auth.conf (high value).
+    profiles: ["gateway"]
+    build:
+      context: ..
+      dockerfile: deploy/gateway/Containerfile
+    image: localhost/context-peer-gateway:local
+    container_name: cpeer-gateway
+    # Shares the hub's PID namespace: SIGHUP to PID 1 (nats-server) reloads the hub's users.
+    pid: "service:nats"
+    depends_on: [nats]
+    command:
+      - gateway
+      - --hub-dir=/hub
+      - --hub-url=${CPEER_HUB_URL:-}  # required: the hub URL agents use, e.g. tls://HUB_IP:4222
+      - --identity=${CPEER_GATEWAY_ID:-gateway}
+      - --listen=0.0.0.0
+      - --reload-pid=1
+    ports:
+      - "${CPEER_GATEWAY_BIND:-127.0.0.1}:${CPEER_GATEWAY_PORT:-4223}:4223"
+    volumes:
+      # Read-write: it adds enrolled/, pki/enrolled/, onboarding/ and changes auth.conf (in place),
+      # trusted_keys.toml and roles.conf. Nothing else in this directory is written.
+      - .:/hub:z
     restart: unless-stopped
 
 volumes:

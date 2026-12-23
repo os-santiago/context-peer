@@ -54,6 +54,12 @@ docker (unique names, ports on 127.0.0.1, removed afterwards): set `CPEER_TEST_L
 to `REPLICAS`, the leaf permissions or the replication setup in `src/context_peer/leaf.py` must keep
 them passing; see [docs/leaf-nodes.md](docs/leaf-nodes.md).
 
+The onboarding gateway (`cpeer gateway`, docs/onboarding.md) holds the CA key and rewrites the hub's
+`auth.conf`. Its user blocks must stay equal to what `deploy/gen-auth.sh` generates for the same role
+(`tests/test_gateway.py` compares them), every route must be in its OpenAPI document, and every
+enrollment refusal must keep the same fixed answer. Its live test (`tests/test_gateway_live.py`)
+starts its own TLS hub with podman or docker: set `CPEER_TEST_GATEWAY=1`.
+
 Add or update a focused test beside every behavior change (`tests/test_*.py`).
 
 ## Rules

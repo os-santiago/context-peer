@@ -1,0 +1,32 @@
+# systemd unit for the context-peer onboarding gateway on the hub host (docs/onboarding.md).
+#
+#   sudo cp cpeer-gateway.service /etc/systemd/system/ && sudoedit /etc/systemd/system/cpeer-gateway.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cpeer-gateway
+#
+# Replace HUB_DIR (the deploy/ directory with gen-auth.sh and gen-tls.sh output), HUB_IP and USER.
+# Run it as the user that owns HUB_DIR and runs the hub container (podman), so the reload command
+# can signal it. The gateway holds the CA key (HUB_DIR/pki/ca-key.pem, mode 600): treat this
+# service as a high-value process. Open port 4223 in the firewall only for the agents' addresses.
+[Unit]
+Description=context-peer onboarding gateway (HTTPS 4223)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=USER
+WorkingDirectory=HUB_DIR
+ExecStart=/usr/local/bin/cpeer gateway --hub-dir HUB_DIR --hub-url tls://HUB_IP:4222 \
+  --identity gateway --listen HUB_IP --port 4223 \
+  --reload-command "podman kill --signal HUP cpeer-hub"
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
