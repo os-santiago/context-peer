@@ -1127,6 +1127,25 @@ def test_an_owed_reload_is_retried_on_a_request_once_the_retry_interval_passed(h
     assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
 
 
+def test_a_retry_finishes_a_rollback_whose_removal_failed(hub, monkeypatch):
+    rec = Recorder(fail=True)
+    gw = make_gateway(hub, rec)
+    gw.refused = _boom
+    real_remove = enrollment.remove
+    monkeypatch.setattr(enrollment, "remove", _boom)  # the rollback cannot rewrite auth.conf
+    token, _ = invite(hub, "stuck")
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    assert "stuck" in leaf.parse_auth((hub / "auth.conf").read_text())
+    monkeypatch.setattr(enrollment, "remove", real_remove)  # the failure was transient
+    monkeypatch.setattr(gateway, "RELOAD_RETRY", 0.0)
+    rec.fail = False
+    other, _ = invite(hub, "after")
+    gw.enroll(json.dumps(request_for(other)[0]).encode(), "127.0.0.1")
+    assert "stuck" not in leaf.parse_auth((hub / "auth.conf").read_text())
+    assert enrollment.uncommitted(hub) == []
+
+
 def test_recovery_keeps_the_marker_while_the_reload_is_not_confirmed(hub):
     """A reload that runs without effect (a stopped .path unit, a broken reload command): the
     canary never logs in, so the marker stays and enrollments get 503."""
@@ -1397,8 +1416,14 @@ def test_an_incomplete_auth_conf_without_a_record_is_refused(hub):
 def test_gen_auth_clears_the_gateways_write_record(hub, monkeypatch):
     from .gatewayhub import run_script
 
+    good = (hub / "auth.conf").read_text()
     with invites.InviteStore(hub).locked():  # the gateway rewrites under its lock (creating it)
-        _crash_mid_rewrite(hub, monkeypatch, _with_user(hub, "cleared"), 100)
+        _crash_mid_rewrite(hub, monkeypatch, _with_user(hub, "cleared"), len(good) - 2)
+    names = ("auth.intent", "auth.conf.prev", "auth.conf.next")
+    assert all((hub / "onboarding" / n).exists() for n in names)  # a real unfinished write
+    stopped = _gen_auth_args(hub, "BAD!")  # stops before installing anything
+    assert stopped.returncode != 0
+    assert all((hub / "onboarding" / n).exists() for n in names)  # still repairable
     run_script(hub, "gen-auth.sh", "claude", "gw", "--gateway", "gw")
     for name in ("auth.intent", "auth.conf.prev", "auth.conf.next"):
         assert not (hub / "onboarding" / name).exists()
@@ -1406,8 +1431,12 @@ def test_gen_auth_clears_the_gateways_write_record(hub, monkeypatch):
 
 
 def _gen_auth(hub: Path) -> subprocess.CompletedProcess:
+    return _gen_auth_args(hub, "claude", "gw", "--gateway", "gw")
+
+
+def _gen_auth_args(hub: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [str(hub / "gen-auth.sh"), "claude", "gw", "--gateway", "gw"],
+        [str(hub / "gen-auth.sh"), *args],
         cwd=hub,
         capture_output=True,
         text=True,

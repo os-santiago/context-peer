@@ -604,9 +604,13 @@ class Gateway:
         return names
 
     def _settle_pending(self) -> bool:
-        """Under the store lock: reload, confirm, and only then clear the marker. Never raises."""
+        """Under the store lock: finish removing interrupted or failed enrollments (a rollback's
+        removal may have failed), reload, confirm, and only then clear the marker. Never raises."""
         self._last_settle = time.monotonic()
         try:
+            for name in enrollment.uncommitted(self.hub_dir):
+                log.warning("removing %s: its enrollment did not complete", name)
+                enrollment.remove(self.hub_dir, name, identity=_placeholder(name))
             self._confirm_reload()
         except Exception as exc:  # noqa: BLE001 - logged; the marker stays and enrollments get 503
             log.error(

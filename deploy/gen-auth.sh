@@ -93,9 +93,7 @@ if [ -e onboarding ] || [ -L onboarding ]; then
   [ -f onboarding/.lock ] && [ -w onboarding/.lock ] || lock_fail "onboarding/.lock cannot be opened"
   exec 9>>onboarding/.lock
   flock 9
-  # The gateway's own copies of earlier auth.conf texts and its unfinished-write record describe
-  # files this run replaces: never let a gateway restore one of them over this run's auth.conf.
-  rm -f onboarding/auth.intent onboarding/auth.conf.next onboarding/auth.conf.prev
+  gateway_lock=1
 fi
 mkdir -p secrets observers "$HUMAN_DIR"
 
@@ -543,6 +541,12 @@ trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 } > "$tmp"
 keep_owner "$tmp" auth.conf
 mv "$tmp" auth.conf
+if [ -n "${gateway_lock:-}" ]; then
+  # Still under the lock. The gateway's copies of earlier auth.conf texts and its unfinished-write
+  # record describe the file just replaced: never let it restore one of them over this auth.conf.
+  # Kept until now, so a run that stops earlier leaves the gateway able to repair its own write.
+  rm -f onboarding/auth.intent onboarding/auth.conf.next onboarding/auth.conf.prev
+fi
 if [ -n "$grants" ] || [ -f roles.conf ]; then
   { echo "# Work-queue grants for gen-auth.sh (not secret). One per line:"
     echo "#   worker NAME PROJECT ROLE | submitter NAME PROJECT | gateway NAME"

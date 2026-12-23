@@ -280,6 +280,9 @@ Prerequisites, on the hub host in `deploy/`:
    needs root, `sudo ./gen-auth.sh ...` (with `CPEER_HUMAN_DIR` passed
    through, e.g. `sudo CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh ...`):
    it reads the gateway's files and takes its lock, and stops otherwise.
+   `gen-tls.sh` needs the same: the CA key now belongs to the gateway's user
+   (mode 600), so run `sudo ./gen-tls.sh ...` (rootless podman: `podman
+   unshare ./gen-tls.sh ...`), then `prepare-files.sh` again.
 
    `gen-auth.sh` rewrites every identity's permissions from its options. On
    an existing hub, repeat your previous invocation and add the gateway: every
