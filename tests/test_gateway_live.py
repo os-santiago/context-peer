@@ -394,9 +394,25 @@ def test_the_gateway_answers_201_only_for_a_user_the_hub_loaded(tmp_path, monkey
         assert attempt(make(sighup), "stalemount") == 500
         assert "stalemount" not in leaf.parse_auth((hub / "auth.conf").read_text())
         assert enrollment.uncommitted(hub) == []
-        # After the documented restart, enrollment works again.
-        rt("restart", container)
-        wait_ready(container, after=1)
-        port = int(rt("port", container, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
-        server = f"tls://127.0.0.1:{port}"
-        assert attempt(make(sighup), "afterrestart") == 201
+    # After the documented recreate (--force-recreate), enrollment works again.
+    with hub_container(hub) as (container, server):
+        fresh = hub_cfg(hub, server, "human", hub / "human" / "human.toml")
+
+        async def provision_fresh() -> None:  # a recreated container starts with empty storage here
+            async with Peer(fresh) as peer:
+                await peer.provision(["claude"], [PROJECT])
+
+        asyncio.run(provision_fresh())
+
+        def sighup_new() -> None:
+            rt("kill", "--signal", "HUP", container)
+
+        gw = gateway.Gateway(
+            hub,
+            server,
+            cfg=gateway.identity_config(hub, "gw", server),
+            reload=sighup_new,
+            config_test=gateway.command_config_test(config_test_argv()),
+        )
+        gw.check()
+        assert attempt(gw, "afterrecreate") == 201
