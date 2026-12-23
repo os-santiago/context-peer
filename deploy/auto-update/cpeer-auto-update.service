@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy the latest green context-peer main to this peer host
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Units to restart after a new release, e.g. a listener or the onboarding gateway.
+Environment=CPEER_AU_RESTART=
+ExecStart=/usr/local/libexec/cpeer-auto-update.sh
