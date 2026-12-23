@@ -72,14 +72,30 @@ fi
 umask 077
 # The onboarding gateway changes auth.conf, roles.conf and trusted_keys.toml under the exclusive
 # lock onboarding/.lock. Hold the same lock from reading those files to installing the new ones, so
-# an enrollment committed meanwhile is never overwritten by an older snapshot.
-if [ -f onboarding/.lock ]; then  # never create it here: it must stay the gateway user's file
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>>onboarding/.lock
-    flock 9
-  else
-    echo "WARNING: flock not found: stop the onboarding gateway while gen-auth.sh runs" >&2
+# an enrollment committed meanwhile is never overwritten by an older snapshot. Once onboarding/
+# exists (prepare-files.sh gives it to the gateway's user), this needs root: fail rather than run
+# unlocked.
+if [ -e onboarding ] || [ -L onboarding ]; then
+  lock_fail() {
+    echo "onboarding/ exists (the onboarding gateway is set up) but $1." >&2
+    echo "Run gen-auth.sh as root (sudo ./gen-auth.sh ...) with flock (util-linux) installed." >&2
+    exit 1
+  }
+  [ -d onboarding ] && [ ! -L onboarding ] || lock_fail "it is not a directory"
+  [ -x onboarding ] && [ -w onboarding ] || lock_fail "this user cannot use it"
+  command -v flock >/dev/null 2>&1 || lock_fail "flock is not installed"
+  if [ ! -e onboarding/.lock ] && [ ! -L onboarding/.lock ]; then
+    # The gateway has not run yet. Create the lock for the directory's owner (the gateway user).
+    [ "$(id -u)" = 0 ] || lock_fail "onboarding/.lock is missing"
+    ( umask 077; : >> onboarding/.lock ) && chown --reference=onboarding onboarding/.lock \
+      || lock_fail "onboarding/.lock cannot be created"
   fi
+  [ -f onboarding/.lock ] && [ -w onboarding/.lock ] || lock_fail "onboarding/.lock cannot be opened"
+  exec 9>>onboarding/.lock
+  flock 9
+  # The gateway's own copies of earlier auth.conf texts and its unfinished-write record describe
+  # files this run replaces: never let a gateway restore one of them over this run's auth.conf.
+  rm -f onboarding/auth.intent onboarding/auth.conf.next onboarding/auth.conf.prev
 fi
 mkdir -p secrets observers "$HUMAN_DIR"
 

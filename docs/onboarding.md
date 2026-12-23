@@ -165,14 +165,31 @@ you want.
   nothing back (a test injects a failure at every step and reruns the script).
   A rollback after the reload also confirms the hub now refuses the user's
   login; until that is confirmed, a durable marker makes the gateway answer
-  503 to every enrollment, and its next start reloads again. An enrollment not
-  committed within 90 seconds is rolled back (its client has given up). An
-  enrollment cut short by a crash is removed when the gateway starts, and an
-  `auth.conf` a crash left incomplete is restored from
-  `onboarding/auth.conf.prev` first.
+  503 to every enrollment. The marker is cleared only once a reload is
+  confirmed: at its next start, or at most once a minute on an enrollment
+  request, the gateway adds a short-lived canary user (random name and
+  password, allowed no subject in use), reloads, and logs in as it, which
+  proves the hub runs the current `auth.conf`; then it removes the canary.
+  An enrollment not committed within 90 seconds is rolled back (its client
+  has given up). If the signed audit entry was already written, the rollback
+  writes a signed `rolled-back` entry under the same key scheme.
+- **Crash recovery never resurrects users.** An enrollment cut short by a
+  crash is removed when the gateway starts. Before each `auth.conf` rewrite
+  the gateway keeps the text before and after it (`onboarding/auth.conf.prev`
+  and `.next`), then writes and syncs a record of both SHA-256 hashes
+  (`onboarding/auth.intent`), removed once the new text reads back. At start
+  it puts the previous text back only when that record exists, both copies
+  still match it, and `auth.conf` is a torn mix of exactly those two texts.
+  Otherwise an `auth.conf` that is not as `gen-auth.sh` writes it (an edit, a
+  trailing comment, CRLF line endings) stops the gateway with a message: it
+  never restores an older copy over the operator's changes. `gen-auth.sh`
+  deletes all three files while it holds the lock.
 - **One writer at a time.** `gen-auth.sh` holds the gateway's lock
   (`onboarding/.lock`, with `flock`) from reading the files to installing the
-  new ones, so it never installs a snapshot older than an enrollment.
+  new ones, so it never installs a snapshot older than an enrollment. Once
+  `onboarding/` exists it must run as root (`sudo ./gen-auth.sh ...`): it
+  stops, rather than running unlocked, when it cannot take the lock or when
+  `flock` is missing.
 - **Fixed answers.** Every refusal is `403 {"error": "enrollment refused"}`,
   whether the invite is bad, used, expired or revoked, the scope is wrong, or
   the agent id is taken. The answer never tells whether an agent id exists.
@@ -220,7 +237,8 @@ you want.
 | `pki/enrolled/AGENT-cert.pem` | The issued certificate. It is kept apart from `pki/clients/`, where `gen-tls.sh` would reissue a certificate whose key it lacks. |
 | `onboarding/invites.json` (600) | Invites: hashes and status, never tokens. |
 | `onboarding/enrollments.jsonl` (600) | The local audit. |
-| `onboarding/auth.conf.prev` (600) | The previous `auth.conf`, kept before each change. |
+| `onboarding/auth.conf.prev`, `onboarding/auth.conf.next` (600) | The `auth.conf` text before and after the gateway's last change. |
+| `onboarding/auth.intent` (600) | Present only while an `auth.conf` rewrite is unfinished: the SHA-256 of both texts. |
 
 The gateway changes `auth.conf`, `roles.conf` and `trusted_keys.toml` in
 place: the containers mount these files themselves, so a rename would not
@@ -240,7 +258,7 @@ keeps the current layout.
 
 The gateway does not add a new agent to observers' existing permissions to read
 inbox activity, and existing agents do not get the new `trusted_keys.toml`
-automatically. A later `./gen-auth.sh` run and the usual redistribution of
+automatically. A later `sudo ./gen-auth.sh` run and the usual redistribution of
 `trusted_keys.toml` bring them up to date.
 
 ## Deploying the gateway
@@ -257,6 +275,11 @@ Prerequisites, on the hub host in `deploy/`:
    ./gen-tls.sh gateway
    # restart the hub so it loads the new user
    ```
+
+   Once `prepare-files.sh` (step 4) has run, every later `gen-auth.sh` run
+   needs root, `sudo ./gen-auth.sh ...` (with `CPEER_HUMAN_DIR` passed
+   through, e.g. `sudo CPEER_HUMAN_DIR=~/cpeer-operator ./gen-auth.sh ...`):
+   it reads the gateway's files and takes its lock, and stops otherwise.
 
    `gen-auth.sh` rewrites every identity's permissions from its options. On
    an existing hub, repeat your previous invocation and add the gateway: every
@@ -317,8 +340,11 @@ service has no capability at all (`CapabilityBoundingSet=`,
 its reload command touches `onboarding/reload-request`, and the root path unit
 runs the one fixed `podman kill --signal HUP cpeer-hub`, reading nothing from
 the gateway. Edit that unit for a Docker hub (`docker kill`) or a rootless
-podman hub (`User=` its owner, with `XDG_RUNTIME_DIR`); it has no start limit,
-so a burst of reloads never disables the path unit.
+podman hub (`User=` its owner, with `XDG_RUNTIME_DIR`). It allows at most 30
+reloads a minute; past that systemd fails the path unit, which fails closed
+(enrollments fail or answer 503, as every reload is confirmed by a login) until
+`systemctl reset-failed cpeer-hub-reload.service cpeer-hub-reload.path` and
+`systemctl start cpeer-hub-reload.path`.
 
 The gateway also connects to the hub itself, as its own identity, at
 `--hub-url` (or `--nats-url` when it reaches the hub by another address): that

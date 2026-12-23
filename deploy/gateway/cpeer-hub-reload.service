@@ -2,9 +2,14 @@
 # is never read. The gateway confirms by a login as the new user that the reload took effect.
 [Unit]
 Description=context-peer: reload the hub's users (SIGHUP to nats-server)
-# No start limit: a refused start would also stop the .path unit, and a rollback's reload would
-# be lost. Each reload is cheap, and the gateway rate-limits enrollments.
-StartLimitIntervalSec=0
+# Bounded: at most 30 reloads a minute (each enrollment needs one or two, and the gateway rate-limits
+# enrollments). Past that, systemd refuses the start and puts the .path unit in a failed state. That
+# fails closed: the gateway confirms every reload by a login, so an enrollment then fails and is
+# rolled back, and a rollback whose reload is not confirmed makes it answer 503 until one is. To
+# resume: systemctl reset-failed cpeer-hub-reload.service cpeer-hub-reload.path &&
+#         systemctl start cpeer-hub-reload.path
+StartLimitIntervalSec=60
+StartLimitBurst=30
 
 [Service]
 Type=oneshot

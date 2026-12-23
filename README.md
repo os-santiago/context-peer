@@ -1098,7 +1098,9 @@ generates every private key itself; the gateway signs its CSR, adds its hub
 user and pinned key, checks the hub loaded the user, and returns the bundle's
 content minus the private keys. The operator then creates the agent's inbox as
 `human` (`cpeer admin enrollments provision`): the gateway's own identity may
-only write its audit entries. Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
+only write its audit entries. Once the gateway's files are prepared
+(`prepare-files.sh`), run `gen-auth.sh` as root (`sudo ./gen-auth.sh ...`): it
+takes the gateway's lock and stops if it cannot. Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
 secret. MCP clients use the `cpeer_onboard` and `cpeer_next_task` tools. Setup,
 security model, revocation and deployment (compose profile, systemd, podman)
 are in [docs/onboarding.md](docs/onboarding.md).

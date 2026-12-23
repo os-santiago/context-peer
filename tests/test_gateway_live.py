@@ -431,4 +431,19 @@ def test_the_gateway_answers_201_only_for_a_user_the_hub_loaded(tmp_path, monkey
             config_test=gateway.command_config_test(config_test_argv()),
         )
         gw.check()
+        # An owed reload is cleared only when a canary login proves the hub runs the current file.
+        pending = hub / "onboarding" / gateway.RELOAD_PENDING
+        before = (hub / "auth.conf").read_text()
+        noop = gateway.Gateway(
+            hub,
+            server,
+            cfg=gateway.identity_config(hub, "gw", server),
+            reload=lambda: None,  # e.g. a stopped .path unit
+            config_test=gateway.command_config_test(config_test_argv()),
+        )
+        noop._mark_reload_pending()  # noqa: SLF001
+        assert noop.recover() == [] and pending.exists()
+        assert attempt(noop, "whilepending") == 503
+        assert gw.recover() == [] and not pending.exists()
+        assert (hub / "auth.conf").read_text() == before  # the canary is gone
         assert attempt(gw, "afterrecreate") == 201

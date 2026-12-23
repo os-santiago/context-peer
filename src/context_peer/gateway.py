@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -74,6 +75,8 @@ MAX_CONNECTIONS_PER_SOURCE = 8
 PROBE_DEADLINE = 15.0  # how long the hub may take to apply a reload
 ENROLL_DEADLINE = 90.0  # an enrollment not committed by then is rolled back (the client gave up)
 RELOAD_PENDING = "reload-pending"  # in onboarding/: a reload that must still take effect
+RELOAD_RETRY = 60.0  # while a reload is owed, an enrollment request retries confirming it this often
+CANARY_PREFIX = "reload-canary-"  # short-lived users that prove the hub loaded the current auth.conf
 CONFIG_TEST_COMMAND = "nats-server -t -c /dev/stdin"
 REPO_URL = "https://github.com/os-santiago/context-peer"
 DOCS = f"{REPO_URL}/blob/main/docs"
@@ -535,6 +538,7 @@ class Gateway:
         self.source_limiter = RateLimiter(self.limits.requests_per_minute, 60.0)
         self.enroll_limiter = RateLimiter(self.limits.enrollments_per_source, self.limits.enrollment_window)
         self.invite_limiter = RateLimiter(self.limits.attempts_per_invite, self.limits.invite_window)
+        self._last_settle = float("-inf")  # the last attempt to confirm an owed reload
         self._openapi = json.dumps(openapi_document(), indent=2).encode()
         self._descriptor = json.dumps(descriptor(self.hub_url, self.ca_fp), indent=2).encode()
         if self.hub_steps is None:
@@ -551,8 +555,12 @@ class Gateway:
         auth = self.hub_dir / "auth.conf"
         if not auth.is_file():
             raise ConfigError(f"{auth} not found: run gen-auth.sh first")
-        if enrollment.repair_auth(self.hub_dir):
-            warnings.append("auth.conf was left incomplete by an interrupted write; restored the last one")
+        with self.store.locked():  # gen-auth.sh holds the same lock while it rewrites auth.conf
+            if enrollment.repair_auth(self.hub_dir):
+                warnings.append(
+                    "auth.conf was left torn by the gateway's own interrupted write; restored the text "
+                    "from before that write"
+                )
         text = enrollment.read_auth(self.hub_dir)
         leaf.parse_auth(text)
         enrollment.splice_in(text, "")  # it must be as gen-auth.sh writes it
@@ -578,20 +586,60 @@ class Gateway:
 
     def recover(self) -> list[str]:
         """Remove enrollments a crash interrupted before their commit record, and reload. Run at
-        startup, before serving. Returns the names removed."""
+        startup, before serving. Returns the names removed.
+
+        The reload-pending marker is cleared only once the reload is confirmed (_confirm_reload);
+        if it cannot be, the gateway still starts but answers 503 to enrollments, retrying the
+        confirmation at most every RELOAD_RETRY seconds."""
         with self.store.locked():
             names = enrollment.uncommitted(self.hub_dir)
             if names:
-                self._mark_reload_pending()  # durable: kept until a reload ran after the removal
+                self._mark_reload_pending()  # durable: kept until a reload is confirmed
             for name in names:
                 log.warning("removing %s: its enrollment was interrupted before it completed", name)
                 enrollment.remove(self.hub_dir, name, identity=_placeholder(name))
                 self.store.record({"event": "rolled-back", "ts": int(time.time()), "agent": name})
             if self._reload_pending():
-                assert self.reload is not None
-                self.reload()
-                self._clear_reload_pending()
+                self._settle_pending()
         return names
+
+    def _settle_pending(self) -> bool:
+        """Under the store lock: reload, confirm, and only then clear the marker. Never raises."""
+        self._last_settle = time.monotonic()
+        try:
+            self._confirm_reload()
+        except Exception as exc:  # noqa: BLE001 - logged; the marker stays and enrollments get 503
+            log.error(
+                "the hub reload owed by a rollback is not confirmed (%s): enrollments are refused "
+                "(503) until it is; check the reload command or unit and the hub",
+                type(exc).__name__,
+            )
+            return False
+        self._clear_reload_pending()
+        return True
+
+    def _confirm_reload(self) -> None:
+        """Prove the hub runs the current auth.conf: add a short-lived canary user (random name and
+        password, kept only in memory, allowed no subject in use), reload, and log in as it. A
+        successful login means the hub loaded a file at least as new as the canary, so every
+        removal written before it is in effect. The canary is then removed and the hub reloaded
+        (best effort: nobody knows its password, and it may use no subject)."""
+        assert self.reload is not None and self.probe is not None
+        taken = enrollment.existing_identities(self.hub_dir)
+        name = next(n for n in iter(lambda: CANARY_PREFIX + secrets.token_hex(4), None) if n not in taken)
+        password = secrets.token_urlsafe(32)
+        text = enrollment.read_auth(self.hub_dir)
+        new_text = enrollment.splice_in(text, enrollment.render_canary(name, self.hasher(password)))
+        assert self.config_test is not None
+        self.config_test(new_text)
+        try:
+            enrollment.rewrite_auth(self.hub_dir, new_text)
+            self.reload()
+            self.probe(name, password)
+        finally:
+            with contextlib.suppress(Exception):
+                if enrollment.remove(self.hub_dir, name):
+                    self.reload()
 
     # -- a reload that must still take effect (a rollback's) ----------------------------------------
 
@@ -690,10 +738,12 @@ class Gateway:
             self._refuse("invite pins another CA", source, token.invite_id)
         with self.store.locked():
             if self._reload_pending():
-                # A rolled-back user may still be loaded in the hub: no new identity until a restart
-                # of the gateway (recover) has reloaded it.
-                log.error("refusing enrollments: a rollback's reload is not confirmed; restart the gateway")
-                raise HttpError(503)
+                # A rolled-back user may still be loaded in the hub: no new identity until a reload
+                # is confirmed (retried here at most every RELOAD_RETRY seconds, and at each start).
+                due = time.monotonic() - self._last_settle >= RELOAD_RETRY
+                if not (due and self._settle_pending()):
+                    log.error("refusing enrollments: a rollback's reload is not confirmed")
+                    raise HttpError(503, retry_after=int(RELOAD_RETRY))
             try:
                 self.store.peek(token)
                 if token.agent in enrollment.existing_identities(self.hub_dir):
@@ -752,6 +802,7 @@ class Gateway:
         }
         deadline = time.monotonic() + ENROLL_DEADLINE
         loaded = False
+        audited = False
         try:
             auth_text = enrollment.candidate_auth(self.hub_dir, identity)
             assert self.config_test is not None
@@ -763,14 +814,17 @@ class Gateway:
             assert self.probe is not None
             self.probe(agent, req["password"])  # the hub really loaded the user
             assert self.hub_steps is not None
+            audited = True  # from here a signed entry may exist: a rollback must answer it
             self.hub_steps(identity, record, audit)
             self.store.record({**audit, "ts": int(time.time()), "source": source})
             document = self._install_document(record, agent, role, task_role, project, cert_pem)
             if time.monotonic() > deadline:  # the client has given up: never commit what it lost
                 raise TimeoutError("enrollment deadline passed before the commit")
             enrollment.commit(self.hub_dir, identity)  # last: from now on gen-auth.sh keeps it
-        except BaseException:
+        except BaseException as exc:
             self._roll_back(identity, req["password"], loaded)
+            if audited:
+                self._audit_rolled_back(identity, record, audit, exc)
             raise
         log.info(
             "enrolled %s as %s of %s (invite %s, certificate %s)", agent, role, project, record["id"], serial
@@ -822,17 +876,40 @@ class Gateway:
                 self.refused(identity.name, password)  # raises while the user can still log in
             self._clear_reload_pending()
         except Exception as exc:
+            self._last_settle = time.monotonic()  # this was the attempt: the next is RELOAD_RETRY away
             log.error(
                 "the rollback of %s is not confirmed in the hub (%s): enrollments are refused until "
-                "the gateway restarts",
+                "a reload is confirmed (retried every %d s, and at the next start)",
                 identity.name,
                 type(exc).__name__,
+                int(RELOAD_RETRY),
+            )
+
+    def _audit_rolled_back(
+        self,
+        identity: enrollment.Identity,
+        record: dict[str, Any],
+        audit: dict[str, Any],
+        exc: BaseException,
+    ) -> None:
+        """The signed counterpart of an enrollment entry for an identity that was rolled back."""
+        entry = {**audit, "event": "rolled-back", "reason": type(exc).__name__}
+        try:
+            assert self.hub_steps is not None
+            self.hub_steps(identity, record, entry)
+        except Exception as err:  # noqa: BLE001 - the local ledger still records the failure
+            log.error(
+                "could not write the signed rolled-back entry for %s (%s): the hub audit shows an "
+                "enrollment that was undone; the local ledger records the failure",
+                identity.name,
+                type(err).__name__,
             )
 
     def _nats_steps(
         self, identity: enrollment.Identity, record: dict[str, Any], audit: dict[str, Any]
     ) -> None:
-        """As the gateway identity: the signed audit entry (the only hub write it is allowed)."""
+        """As the gateway identity: a signed audit entry (the only hub write it is allowed). AUDIT's
+        "event" is "enrollment", or "rolled-back" for the entry that undoes one."""
         from .client import Peer, _key_timestamp
 
         assert self.cfg is not None

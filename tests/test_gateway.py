@@ -581,9 +581,11 @@ def test_an_enrollment_interrupted_before_its_commit_is_removed_at_startup(hub):
     assert enrollment.uncommitted(hub) == ["crashed"]
     rec = Recorder()
     gw = make_gateway(hub, rec)
-    assert gw.recover() == ["crashed"] and rec.reloads == 1
+    # One reload with a canary user that confirms it, one to drop the canary.
+    assert gw.recover() == ["crashed"] and rec.reloads == 2
+    assert [u for u, _ in rec.probes] and all(u.startswith(gateway.CANARY_PREFIX) for u, _ in rec.probes)
     assert _snapshot(hub) == before and enrollment.uncommitted(hub) == []
-    assert gw.recover() == [] and rec.reloads == 1  # nothing left: no reload
+    assert gw.recover() == [] and rec.reloads == 2  # nothing left: no reload
     run_script(hub, "gen-auth.sh", "claude", "gw")
     assert "crashed" not in leaf.parse_auth((hub / "auth.conf").read_text())
 
@@ -1031,6 +1033,8 @@ def test_the_systemd_gateway_has_no_privilege_and_a_read_only_view():
     assert "PathChanged=HUB_DIR/onboarding/reload-request" in path
     service = (DEPLOY_DIR / "gateway" / "cpeer-hub-reload.service").read_text()
     assert "ExecStart=/usr/bin/podman kill --signal HUP cpeer-hub" in service
+    limits = dict(ln.split("=", 1) for ln in service.splitlines() if ln.startswith("StartLimit"))
+    assert int(limits["StartLimitIntervalSec"]) > 0 and 0 < int(limits["StartLimitBurst"]) <= 60  # bounded
 
 
 @needs_scripts
@@ -1098,9 +1102,48 @@ def test_an_unconfirmed_rollback_stops_enrollments_until_a_restart_reloads(hub):
     assert caught.value.status == 503 and status_of(hub, record["id"]) == "active"  # not spent
     reloads = rec.reloads
     restarted = make_gateway(hub, rec)
-    assert restarted.recover() == [] and rec.reloads == reloads + 1
+    assert restarted.recover() == [] and rec.reloads == reloads + 2  # canary in, canary out
     assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
     restarted.enroll(json.dumps(req2).encode(), "127.0.0.1")
+
+
+def test_an_owed_reload_is_retried_on_a_request_once_the_retry_interval_passed(hub, monkeypatch):
+    rec = Recorder(fail=True)
+    gw = make_gateway(hub, rec)
+    gw.refused = _boom
+    token, _ = invite(hub, "sticky")
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    rec.fail = False
+    other, _ = invite(hub, "next")
+    req2, _ = request_for(other)
+    gw.probe = _boom  # the hub does not load anything new: still owed
+    monkeypatch.setattr(gateway, "RELOAD_RETRY", 0.0)
+    with pytest.raises(gateway.HttpError) as caught:
+        gw.enroll(json.dumps(req2).encode(), "127.0.0.1")
+    assert caught.value.status == 503 and (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    gw.probe = rec.probe  # now the canary logs in: confirmed, and the enrollment proceeds
+    gw.enroll(json.dumps(req2).encode(), "127.0.0.1")
+    assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+
+
+def test_recovery_keeps_the_marker_while_the_reload_is_not_confirmed(hub):
+    """A reload that runs without effect (a stopped .path unit, a broken reload command): the
+    canary never logs in, so the marker stays and enrollments get 503."""
+    (hub / "onboarding").mkdir(mode=0o700, exist_ok=True)
+    before = _snapshot(hub)
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    gw._mark_reload_pending()  # noqa: SLF001 - a rollback's reload is owed
+    gw.probe = _boom
+    assert gw.recover() == [] and rec.reloads == 2
+    assert (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    assert _snapshot(hub) == before  # the canary is gone again
+    assert not (hub / "onboarding" / "auth.intent").exists()
+    token, record = invite(hub, "waiting")
+    with pytest.raises(gateway.HttpError) as caught:
+        gw.enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    assert caught.value.status == 503 and status_of(hub, record["id"]) == "active"
 
 
 def test_a_failed_recovery_reload_is_retried_at_the_next_start(hub):
@@ -1114,11 +1157,12 @@ def test_a_failed_recovery_reload_is_retried_at_the_next_start(hub):
     rec = Recorder()
     gw = make_gateway(hub, rec)
     gw.reload = _boom
-    with pytest.raises(OSError):
-        gw.recover()
+    assert gw.recover() == ["crashed"]  # starts, but owes the reload
     assert enrollment.uncommitted(hub) == []  # the files are gone, the reload is still owed
+    assert (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
     again = make_gateway(hub, rec)
-    assert again.recover() == [] and rec.reloads == 1
+    assert again.recover() == [] and rec.reloads == 2
+    assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
 
 
 def test_an_enrollment_past_its_deadline_is_rolled_back_not_committed(hub, monkeypatch):
@@ -1143,19 +1187,313 @@ def test_slow_processing_is_not_cut_by_the_read_deadline(hub, monkeypatch):
     assert status == 201
 
 
-def test_an_auth_conf_left_incomplete_by_a_crash_is_restored_at_startup(hub):
+class _Crash(BaseException):
+    pass
+
+
+def _crash_mid_rewrite(hub: Path, monkeypatch, new_text: str, keep: int) -> None:
+    """rewrite_auth killed after KEEP bytes of the new text reached auth.conf (the restore too)."""
+    real = os.pwrite
+    dead = []
+
+    def torn(fd, data, offset):
+        if not dead and offset < keep:
+            real(fd, bytes(data[: keep - offset]), offset)
+        dead.append(True)  # the process is gone: its restore never runs
+        raise _Crash
+
+    monkeypatch.setattr(enrollment.os, "pwrite", torn)
+    with pytest.raises(_Crash):
+        enrollment.rewrite_auth(hub, new_text)
+    monkeypatch.undo()
+
+
+def _with_user(hub: Path, name: str) -> str:
+    identity = enrollment.Identity(name, "observer", fake_bcrypt("x"), None, "proj", None)
+    return enrollment.candidate_auth(hub, identity)
+
+
+def test_an_auth_conf_the_gateway_left_torn_is_restored_at_startup(hub, monkeypatch):
     auth = hub / "auth.conf"
     good = auth.read_text()
-    (hub / "onboarding").mkdir(exist_ok=True)
-    (hub / "onboarding" / "auth.conf.prev").write_text(good)
-    auth.write_text(good[: len(good) // 2])  # a crash between two pwrite calls
-    gw = make_gateway(hub)
-    warnings = gw.check()
+    new = _with_user(hub, "torn")
+    _crash_mid_rewrite(hub, monkeypatch, new, len(good) - 2)  # inside the closing bracket
+    assert auth.read_text() not in (good, new)  # torn: new's start, then good's last bytes
+    assert (hub / "onboarding" / "auth.intent").exists()
+    with pytest.raises(ConfigError, match="unfinished auth.conf write"):
+        enrollment.rewrite_auth(hub, new)  # never stacked on an unresolved write
+    warnings = make_gateway(hub).check()
     assert any("restored" in w for w in warnings) and auth.read_text() == good
-    auth.write_text(good[:40])
+    assert not (hub / "onboarding" / "auth.intent").exists()
+
+
+def test_a_torn_write_that_extended_the_file_is_restored(hub, monkeypatch):
+    auth = hub / "auth.conf"
+    good = auth.read_text()
+    new = _with_user(hub, "longer")
+    _crash_mid_rewrite(hub, monkeypatch, new, len(good) + 10)  # past the old end
+    assert make_gateway(hub).check() and auth.read_text() == good
+
+
+def test_a_torn_write_with_zero_bytes_past_the_old_end_is_restored(hub, monkeypatch):
+    """A file system may persist a longer size before the data: zeros past the old end."""
+    auth = hub / "auth.conf"
+    good = auth.read_bytes()
+    new = _with_user(hub, "zeros")
+    _crash_mid_rewrite(hub, monkeypatch, new, len(good) - 2)
+    auth.write_bytes(auth.read_bytes() + b"\0" * 5)
+    assert make_gateway(hub).check() and auth.read_bytes() == good
+
+
+def test_startup_repair_waits_for_the_lock_gen_auth_holds(hub, monkeypatch):
+    import threading
+
+    gw = make_gateway(hub)
+    entered = threading.Event()
+    real = enrollment.repair_auth
+    monkeypatch.setattr(enrollment, "repair_auth", lambda h: (entered.set(), real(h))[1])
+    checker = threading.Thread(target=gw.check)
+    with invites.InviteStore(hub).locked():  # gen-auth.sh (or an enrollment) holds the lock
+        checker.start()
+        assert not entered.wait(1.0)  # the repair has not started
+    checker.join(10)
+    assert entered.is_set()
+
+
+@pytest.mark.parametrize("state", ["before", "after", "after-padded"])
+def test_an_interrupted_write_that_left_a_whole_text_is_kept(hub, state):
+    auth = hub / "auth.conf"
+    good = auth.read_text()
+    new = _with_user(hub, "whole")
+    enrollment.rewrite_auth(hub, new)
+    (hub / "onboarding" / "auth.intent").write_text(
+        json.dumps(
+            {
+                "format": enrollment.INTENT_FORMAT,
+                "pre": enrollment._sha256(good.encode()),  # noqa: SLF001
+                "candidate": enrollment._sha256(new.encode()),  # noqa: SLF001
+            }
+        )
+    )
+    (hub / "onboarding" / "auth.conf.next").write_text(new)
+    expected = {"before": good, "after": new, "after-padded": new + "\n" * 9}[state]
+    auth.write_text(expected)
+    assert make_gateway(hub).check() == [] and auth.read_text() == expected
+    assert not (hub / "onboarding" / "auth.intent").exists()
+
+
+@needs_scripts
+@pytest.mark.parametrize("change", ["comment", "crlf"])
+def test_startup_never_brings_back_a_user_gen_auth_removed(hub, change):
+    """The audit's reproduction: enroll, gen-auth.sh drops a user, auth.conf is then saved in a
+    form nats-server accepts but the gateway does not, restart: refused, never resurrected."""
+    from .gatewayhub import run_script
+
+    auth = hub / "auth.conf"
+    with_claude = auth.read_text()
+    token, _ = invite(hub, "first", "observer")
+    req, _ = request_for(token, observer=True)
+    make_gateway(hub).enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert "claude" in leaf.parse_auth(auth.read_text())
+    (hub / "secrets" / "claude.toml").unlink()
+    run_script(hub, "gen-auth.sh", "gw", "--gateway", "gw")  # the operator removes claude
+    assert "claude" not in leaf.parse_auth(auth.read_text())
+    assert "first" in leaf.parse_auth(auth.read_text())  # the enrolled identity is kept
+    for name in ("auth.intent", "auth.conf.prev", "auth.conf.next"):
+        assert not (hub / "onboarding" / name).exists()
+    if change == "comment":
+        auth.write_text(auth.read_text() + "# reviewed 2026-12-23\n")
+    else:
+        auth.write_bytes(auth.read_bytes().replace(b"\n", b"\r\n"))
+    edited = auth.read_bytes()
+    # Even with a stale backup (from an older gateway) and a stale record naming it.
+    (hub / "onboarding" / "auth.conf.prev").write_text(with_claude)
+    if change == "comment":
+        with pytest.raises(ConfigError, match="restores nothing"):
+            make_gateway(hub).check()
+    else:
+        make_gateway(hub).check()  # read with universal newlines: accepted as it is, kept
+    assert auth.read_bytes() == edited and b"claude" not in edited
+    stale_new = with_claude[: -len("  ]\n}\n")] + "    # x\n  ]\n}\n"
+    (hub / "onboarding" / "auth.conf.next").write_text(stale_new)
+    (hub / "onboarding" / "auth.intent").write_text(
+        json.dumps(
+            {
+                "format": enrollment.INTENT_FORMAT,
+                "pre": enrollment._sha256(with_claude.encode()),  # noqa: SLF001
+                "candidate": enrollment._sha256(stale_new.encode()),  # noqa: SLF001
+            }
+        )
+    )
+    with pytest.raises(ConfigError, match="changed after the gateway's interrupted write"):
+        make_gateway(hub).check()
+    assert auth.read_bytes() == edited
+
+
+def test_a_record_whose_copies_changed_is_refused(hub, monkeypatch):
+    auth = hub / "auth.conf"
+    good = auth.read_text()
+    _crash_mid_rewrite(hub, monkeypatch, _with_user(hub, "tamper"), len(good) - 2)
+    torn = auth.read_bytes()
+    (hub / "onboarding" / "auth.conf.prev").write_text(good.replace("human", "humam", 1))
+    with pytest.raises(ConfigError, match="no longer match"):
+        make_gateway(hub).check()
+    assert auth.read_bytes() == torn
     (hub / "onboarding" / "auth.conf.prev").unlink()
-    with pytest.raises(ConfigError, match="rerun gen-auth.sh"):
-        gw.check()
+    with pytest.raises(ConfigError, match="missing"):
+        make_gateway(hub).check()
+    (hub / "onboarding" / "auth.conf.prev").write_text(good)
+    intent = hub / "onboarding" / "auth.intent"
+    record = json.loads(intent.read_text())
+    next_copy = hub / "onboarding" / "auth.conf.next"
+    candidate = next_copy.read_text()
+    next_copy.write_text(candidate.replace("tamper", "tampex"))
+    with pytest.raises(ConfigError, match="no longer match"):
+        make_gateway(hub).check()
+    next_copy.write_text(candidate)
+    intent.write_text(json.dumps({**record, "format": "other"}))
+    with pytest.raises(ConfigError, match="not a gateway write record"):
+        make_gateway(hub).check()
+    intent.write_text("{}")
+    with pytest.raises(ConfigError, match="not a gateway write record"):
+        make_gateway(hub).check()
+    assert auth.read_bytes() == torn
+    intent.write_text(json.dumps(record))  # intact again: the repair goes ahead
+    assert make_gateway(hub).check() and auth.read_text() == good
+
+
+@pytest.mark.parametrize("change", ["foreign-byte", "too-long", "too-short"])
+def test_a_file_no_interrupted_write_can_leave_is_refused(hub, monkeypatch, change):
+    """Only the states an interrupted write of exactly those two texts can leave are repaired."""
+    auth = hub / "auth.conf"
+    good = auth.read_bytes()
+    _crash_mid_rewrite(hub, monkeypatch, _with_user(hub, "bounds"), len(good) - 2)
+    torn = auth.read_bytes()
+    if change == "foreign-byte":  # same length, one byte that is in neither text at that offset
+        i = torn.index(b"authorization")
+        changed = torn[:i] + b"X" + torn[i + 1 :]
+    elif change == "too-long":  # past both texts' ends, even with blank lines only
+        changed = torn + b"\n" * (len(torn) + 10)
+    else:  # shorter than any truncation point of the write
+        changed = torn[:100]
+    auth.write_bytes(changed)
+    with pytest.raises(ConfigError, match="changed after the gateway's interrupted write"):
+        make_gateway(hub).check()
+    assert auth.read_bytes() == changed
+
+
+def test_an_incomplete_auth_conf_without_a_record_is_refused(hub):
+    auth = hub / "auth.conf"
+    good = auth.read_text()
+    (hub / "onboarding").mkdir(mode=0o700, exist_ok=True)
+    (hub / "onboarding" / "auth.conf.prev").write_text(good)  # a backup alone proves nothing
+    auth.write_text(good[: len(good) // 2])
+    with pytest.raises(ConfigError, match="no unfinished gateway write explains it"):
+        make_gateway(hub).check()
+    assert auth.read_text() == good[: len(good) // 2]
+
+
+@needs_scripts
+def test_gen_auth_clears_the_gateways_write_record(hub, monkeypatch):
+    from .gatewayhub import run_script
+
+    with invites.InviteStore(hub).locked():  # the gateway rewrites under its lock (creating it)
+        _crash_mid_rewrite(hub, monkeypatch, _with_user(hub, "cleared"), 100)
+    run_script(hub, "gen-auth.sh", "claude", "gw", "--gateway", "gw")
+    for name in ("auth.intent", "auth.conf.prev", "auth.conf.next"):
+        assert not (hub / "onboarding" / name).exists()
+    assert make_gateway(hub).check() == []
+
+
+def _gen_auth(hub: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(hub / "gen-auth.sh"), "claude", "gw", "--gateway", "gw"],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+
+@needs_scripts
+@pytest.mark.parametrize("state", ["not-a-directory", "not-traversable", "dangling-lock"])
+def test_gen_auth_refuses_to_run_without_the_gateways_lock(hub, state):
+    if state == "not-traversable" and os.geteuid() == 0:
+        pytest.skip("root traverses any directory; runs as a normal user (CI)")
+    before = _snapshot(hub)
+    onboarding = hub / "onboarding"
+    if state == "not-a-directory":
+        onboarding.write_text("")
+    else:
+        onboarding.mkdir(mode=0o700)
+        if state == "dangling-lock":
+            (onboarding / ".lock").symlink_to(hub / "nowhere")
+        else:
+            onboarding.chmod(0)
+    try:
+        out = _gen_auth(hub)
+    finally:
+        if onboarding.is_dir():
+            onboarding.chmod(0o700)
+    reason = {"not-a-directory": "not a directory", "not-traversable": "cannot use it"}
+    assert out.returncode == 1 and "sudo ./gen-auth.sh" in out.stderr
+    assert reason.get(state, ".lock cannot be opened") in out.stderr
+    assert _snapshot(hub) == before
+
+
+@needs_scripts
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock(1)")
+def test_gen_auth_creates_a_missing_lock_only_as_root(hub):
+    (hub / "onboarding").mkdir(mode=0o700)
+    out = _gen_auth(hub)
+    if os.geteuid() == 0:
+        lock = hub / "onboarding" / ".lock"
+        assert out.returncode == 0 and lock.is_file()
+        assert lock.stat().st_uid == (hub / "onboarding").stat().st_uid
+        assert lock.stat().st_mode & 0o077 == 0
+    else:
+        assert out.returncode == 1 and ".lock is missing" in out.stderr
+
+
+def test_recovery_removes_a_crash_right_after_the_certificate_write(hub):
+    """add() writes the certificate first: a crash there leaves a certificate (and maybe the grant
+    and pin) but no auth.conf block. Only the certificate shows it to uncommitted()."""
+    before = _snapshot(hub)
+    token, _ = invite(hub, "certonly")
+    req, _ = request_for(token)
+    cert, _ = enrollment.issue_certificate(hub, "certonly", enrollment.check_csr(req["csr"]))
+    certs = hub / "pki" / "enrolled"
+    certs.mkdir(parents=True, exist_ok=True)
+    (certs / "certonly-cert.pem").write_bytes(cert)
+    enrollment._set_grant(hub, "certonly", "proj", "developer")  # noqa: SLF001
+    enrollment._set_trusted(hub, "certonly", req["signing_key"])  # noqa: SLF001
+    assert "certonly" not in (hub / "auth.conf").read_text()
+    assert enrollment.uncommitted(hub) == ["certonly"]
+    assert make_gateway(hub).recover() == ["certonly"]
+    assert not (certs / "certonly-cert.pem").exists()
+    assert _snapshot(hub) == before
+
+
+def test_a_rollback_after_the_audit_entry_writes_a_signed_rolled_back_entry(hub, monkeypatch):
+    monkeypatch.setattr(gateway, "ENROLL_DEADLINE", -1.0)  # rolled back after the audit entry
+    rec = Recorder()
+    token, _ = invite(hub, "undone")
+    with pytest.raises(gateway.HttpError):
+        make_gateway(hub, rec).enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    events = [(audit["event"], audit["agent"]) for _, _, audit in rec.steps]
+    assert events == [("enrollment", "undone"), ("rolled-back", "undone")]
+    assert rec.steps[1][2]["reason"] == "TimeoutError"
+    assert rec.steps[1][2]["cert_sha256"] == rec.steps[0][2]["cert_sha256"]
+
+
+def test_a_rollback_before_the_audit_entry_writes_no_entry(hub):
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    gw.probe = _boom
+    token, _ = invite(hub, "unseen")
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    assert rec.steps == []
 
 
 @needs_scripts

@@ -13,9 +13,15 @@ material never existed on the hub:
   is added to ``roles.conf``.
 
 The gateway changes ``auth.conf``, ``roles.conf`` and ``trusted_keys.toml`` in place (the hub and
-the gateway container mount these files themselves, so a rename would not reach them) after keeping
-the previous ``auth.conf`` in ``onboarding/auth.conf.prev``, then asks the hub to reload. It never
-runs gen-auth.sh: that would need the operator's own credential.
+the gateway container mount these files themselves, so a rename would not reach them), then asks the
+hub to reload. Before each ``auth.conf`` rewrite it keeps the previous text in
+``onboarding/auth.conf.prev``, the new text in ``onboarding/auth.conf.next`` and, last, an intent
+record ``onboarding/auth.intent`` with the SHA-256 of both; the record is removed once the new text
+reads back. At startup the previous text is restored only when that record exists, both copies
+match it and ``auth.conf`` is a torn mix of exactly those two texts (``repair_auth``): anything else,
+for example an ``auth.conf`` the operator changed with gen-auth.sh since, is never overwritten.
+gen-auth.sh deletes the three files while it holds the gateway's lock. The gateway never runs
+gen-auth.sh: that would need the operator's own credential.
 
 ``enrolled/NAME.toml`` is the commit record and is written last, only after the hub loaded the new
 user and the audit entry exists (``commit``). gen-auth.sh rebuilds identities from these files, so
@@ -27,6 +33,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -51,6 +59,9 @@ ENROLLED_CERTS = ("pki", "enrolled")
 CA_CERT = ("tls", "ca.pem")
 CA_KEY = ("pki", "ca-key.pem")
 AUTH_BACKUP = ("onboarding", "auth.conf.prev")
+AUTH_NEXT = ("onboarding", "auth.conf.next")
+AUTH_INTENT = ("onboarding", "auth.intent")
+INTENT_FORMAT = "cpeer-auth-intent"
 CERT_DAYS_DEFAULT = 30
 CERT_DAYS_MAX = 365
 MAX_CSR_BYTES = 8 * 1024
@@ -305,6 +316,25 @@ def render_block(identity: Identity, auth_text: str) -> str:
     )
 
 
+# The only subject a reload canary may use: nothing publishes or subscribes to it.
+CANARY_SUBJECT = "_CPEER_RELOAD_CANARY"
+
+
+def render_canary(name: str, password_hash: str) -> str:
+    """The user block of a gateway reload canary (Gateway._confirm_reload): gateway-marked, so a
+    crash leaves it to uncommitted(), and allowed only CANARY_SUBJECT."""
+    check_agent(name)
+    if not _HASH_RE.fullmatch(password_hash):
+        raise ConfigError("not a bcrypt hash")
+    return _marker(name) + leaf.render_block(
+        name,
+        password_hash,
+        [CANARY_SUBJECT],
+        [CANARY_SUBJECT],
+        '      allowed_connection_types: ["STANDARD"]\n',
+    )
+
+
 _CLOSING = "  ]\n}\n"
 
 
@@ -420,14 +450,60 @@ def _replace(path: Path, data: str, mode: int) -> None:
         _write_atomic(path, data, mode)
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _clear_intent(hub_dir: Path) -> None:
+    """The intent record first (it is what makes the copies count), then the candidate copy."""
+    for parts in (AUTH_INTENT, AUTH_NEXT):
+        with contextlib.suppress(FileNotFoundError):
+            _path(hub_dir, parts).unlink()
+    with contextlib.suppress(OSError):
+        _fsync_dir(_path(hub_dir, AUTH_INTENT).parent)
+
+
 def rewrite_auth(hub_dir: Path, data: str) -> None:
-    """auth.conf in place, its previous content kept in AUTH_BACKUP first."""
+    """auth.conf in place, under a durable intent record (see repair_auth).
+
+    The previous text goes to AUTH_BACKUP and the new text to AUTH_NEXT, both synced, then the
+    intent record with the SHA-256 of each is written and synced last, so its presence implies both
+    copies are complete. It is removed once the new text reads back, or once a failed write has put
+    the previous bytes back. Refuses while an earlier record is left: that write must be resolved at
+    startup first, never stacked on (its pre-image would be lost)."""
     auth = hub_dir / "auth.conf"
     check_not_replaced(auth)
-    backup = _path(hub_dir, AUTH_BACKUP)
-    backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_atomic(backup, auth.read_text("utf-8"), 0o600)
-    _rewrite_in_place(auth, data)
+    intent = _path(hub_dir, AUTH_INTENT)
+    if intent.exists() or intent.is_symlink():
+        raise ConfigError(
+            f"{intent} records an unfinished auth.conf write: restart the gateway to resolve it"
+        )
+    pre = auth.read_bytes()
+    new = data.encode("utf-8")
+    intent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_atomic(_path(hub_dir, AUTH_BACKUP), pre.decode("utf-8"), 0o600)
+    _write_atomic(_path(hub_dir, AUTH_NEXT), data, 0o600)
+    record = {"format": INTENT_FORMAT, "pre": _sha256(pre), "candidate": _sha256(new)}
+    _write_atomic(intent, json.dumps(record, sort_keys=True) + "\n", 0o600)
+    _fsync_dir(intent.parent)
+    try:
+        _rewrite_in_place(auth, data)
+    except BaseException:
+        # _rewrite_in_place put the previous bytes back unless that failed too; keep the record
+        # (and so refuse further writes until a restart repairs) unless they are really back.
+        with contextlib.suppress(OSError):
+            if auth.read_bytes() == pre:
+                _clear_intent(hub_dir)
+        raise
+    _clear_intent(hub_dir)
 
 
 def _set_trusted(hub_dir: Path, name: str, public_key: str | None) -> None:
@@ -498,22 +574,108 @@ def _complete(text: str) -> bool:
     return True
 
 
-def repair_auth(hub_dir: Path) -> bool:
-    """After a crash in the middle of an in-place rewrite, auth.conf may be incomplete (the hub was
-    never reloaded with it). Put the previous version back, keeping the inode. Returns whether it
-    did. An interrupted enrollment's other files are then removed by uncommitted()/remove()."""
-    if _complete(read_auth(hub_dir)):
+def _only_newlines(data: bytes) -> bool:
+    return data.strip(b"\n") == b""
+
+
+def _same_text(current: bytes, text: bytes) -> bool:
+    """CURRENT is TEXT, or TEXT plus the blank lines an interrupted in-place write leaves."""
+    return current.startswith(text) and _only_newlines(current[len(text) :])
+
+
+def _torn_between(current: bytes, pre: bytes, new: bytes) -> bool:
+    """Whether CURRENT is a state an interrupted _rewrite_in_place of PRE into NEW (or its restore of
+    PRE) can leave: every byte is PRE's or the padded NEW's at that offset, or, past PRE's end (a
+    region the write extended), a blank line or a zero byte; and the length is between the two
+    truncation points and the longest write."""
+    padded = new + b"\n" * max(0, len(pre) - len(new))
+    if not min(len(new), len(pre)) <= len(current) <= max(len(padded), len(pre)):
         return False
-    backup = _path(hub_dir, AUTH_BACKUP)
+    for i, byte in enumerate(current):
+        if i < len(pre) and byte == pre[i]:
+            continue
+        if i < len(padded) and byte == padded[i]:
+            continue
+        if i >= len(pre) and byte in (0x0A, 0x00):
+            continue
+        return False
+    return True
+
+
+def _refuse_repair(why: str) -> ConfigError:
+    return ConfigError(
+        f"{why}. The gateway restores nothing it cannot prove it left torn itself. Check auth.conf, then "
+        "rerun gen-auth.sh as root (sudo ./gen-auth.sh ... with your usual options: it rewrites auth.conf "
+        "and clears the gateway's write record in onboarding/), recreate the hub container and start the "
+        "gateway again"
+    )
+
+
+def _read_intent(hub_dir: Path) -> tuple[dict[str, str], bytes, bytes] | None:
+    """The intent record and the two copies it vouches for; None without a record. Raises when the
+    record or a copy is not exactly what rewrite_auth wrote."""
+    intent = _path(hub_dir, AUTH_INTENT)
     try:
-        previous = backup.read_text("utf-8")
+        raw = intent.read_bytes()
     except FileNotFoundError:
-        raise ConfigError(
-            "auth.conf is incomplete and there is no onboarding/auth.conf.prev: rerun gen-auth.sh"
-        ) from None
-    if not _complete(previous):
-        raise ConfigError("auth.conf and onboarding/auth.conf.prev are both incomplete: rerun gen-auth.sh")
-    _rewrite_in_place(hub_dir / "auth.conf", previous)
+        if intent.is_symlink():
+            raise _refuse_repair(f"{intent} is a dangling symlink") from None
+        return None
+    try:
+        record = json.loads(raw)
+        ok = (
+            isinstance(record, dict)
+            and record.get("format") == INTENT_FORMAT
+            and all(isinstance(record.get(k), str) and len(record[k]) == 64 for k in ("pre", "candidate"))
+        )
+    except ValueError:
+        ok = False
+    if not ok:
+        raise _refuse_repair(f"{intent} is not a gateway write record")
+    try:
+        pre = _path(hub_dir, AUTH_BACKUP).read_bytes()
+        new = _path(hub_dir, AUTH_NEXT).read_bytes()
+    except FileNotFoundError:
+        raise _refuse_repair(f"{intent} exists but a copy it vouches for is missing") from None
+    if _sha256(pre) != record["pre"] or _sha256(new) != record["candidate"]:
+        raise _refuse_repair(f"onboarding/auth.conf.prev or .next no longer match {intent}")
+    return record, pre, new
+
+
+def repair_auth(hub_dir: Path) -> bool:
+    """Resolve an auth.conf write a crash interrupted; returns whether the previous text was put back.
+
+    Only with an intent record whose two copies still match it (rewrite_auth):
+
+    * auth.conf is the new text (possibly with trailing blank lines) or still the previous text: the
+      write finished or never started; the record is cleared and nothing is changed (an interrupted
+      enrollment's other files are then removed by uncommitted()/remove());
+    * auth.conf is a torn mix of exactly those two texts: the previous text is written back in place
+      (the hub was never reloaded with the torn file) and the record cleared;
+    * anything else, or an incomplete auth.conf without a record: ConfigError. Someone else changed
+      auth.conf (gen-auth.sh, which also clears the record, or an edit), and restoring an old copy
+      could bring back users or grants the operator removed."""
+    auth = hub_dir / "auth.conf"
+    check_not_replaced(auth)
+    found = _read_intent(hub_dir)
+    if found is None:
+        if _complete(read_auth(hub_dir)):
+            return False
+        raise _refuse_repair(
+            "auth.conf is not as gen-auth.sh writes it, and no unfinished gateway write explains it"
+        )
+    _, pre, new = found
+    current = auth.read_bytes()
+    if _same_text(current, new) or _same_text(current, pre):
+        _clear_intent(hub_dir)
+        return False
+    if not _torn_between(current, pre, new):
+        raise _refuse_repair(
+            "auth.conf changed after the gateway's interrupted write: it is neither the text before "
+            "nor after that write, nor a mix of the two"
+        )
+    _rewrite_in_place(auth, pre.decode("utf-8"))
+    _clear_intent(hub_dir)
     return True
 
 
