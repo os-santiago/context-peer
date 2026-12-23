@@ -1,0 +1,235 @@
+"""Onboarding gateway, live: a real TLS hub (deploy/nats-tls.conf, mTLS, the generated permissions)
+in a container, the gateway in this process, and ``cpeer onboard`` from an empty state.
+
+Set CPEER_TEST_GATEWAY=1 with podman or docker available. Everything is generated at test time
+in a temporary directory (gen-auth.sh, gen-tls.sh); the container gets a unique name, publishes
+only on 127.0.0.1 with a port chosen by the runtime, and is removed at the end. auth.conf is
+mounted as a single file, as in deploy/compose.yaml, so the in-place rewrite and the reload are the
+real deployment path."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+import nats.errors
+import pytest
+
+from context_peer import cli, invites, onboard, tasks
+from context_peer.client import LOG_BUCKET, Peer, kv_keys
+from context_peer.config import Config, load
+from context_peer.errors import CpeerError
+
+from .gatewayhub import DEPLOY, build_hub, invite
+
+IMAGE = re.search(r"image: (docker\.io/library/nats:\S+)", (DEPLOY / "compose.yaml").read_text()).group(1)
+RUNTIME = os.environ.get("CPEER_TEST_CONTAINER_RUNTIME") or shutil.which("podman") or shutil.which("docker")
+RUNTIME_ENV = dict(os.environ)  # taken before fixtures change HOME (rootless podman keeps state there)
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        os.environ.get("CPEER_TEST_GATEWAY") != "1" or not RUNTIME,
+        reason="set CPEER_TEST_GATEWAY=1 (needs podman or docker)",
+    ),
+]
+
+DENIED = (nats.errors.TimeoutError, nats.errors.NoRespondersError)
+PROJECT = "proj"
+REPO = "acme/widgets"
+ISSUE = f"https://github.com/{REPO}/issues/7"
+
+
+def rt(*args: str, check: bool = True) -> str:
+    out = subprocess.run([RUNTIME, *args], capture_output=True, text=True, timeout=120, env=RUNTIME_ENV)
+    if check and out.returncode != 0:
+        raise RuntimeError(f"{RUNTIME} {args[0]} failed: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+def wait_ready(container: str, after: int = 0) -> None:
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        logs = subprocess.run(
+            [RUNTIME, "logs", container], capture_output=True, text=True, timeout=30, env=RUNTIME_ENV
+        )
+        if (logs.stdout + logs.stderr).count("Server is ready") > after:
+            return
+        time.sleep(0.3)
+    raise AssertionError(f"{container} did not become ready")
+
+
+def hub_cfg(hub, server: str, user: str, credentials) -> Config:
+    return Config(
+        server=server,
+        agent=user,
+        project=PROJECT,
+        credentials=str(credentials),
+        trusted_keys=str(hub / "trusted_keys.toml"),
+        tls_ca=str(hub / "tls" / "ca.pem"),
+        tls_cert=str(hub / "pki" / "clients" / f"{user}-cert.pem"),
+        tls_key=str(hub / "pki" / "clients" / f"{user}-key.pem"),
+        issue_repos={PROJECT: REPO},
+    )
+
+
+@contextlib.contextmanager
+def cli_gateway(hub, server: str, container: str, tmp_path):
+    """`cpeer gateway` as the operator runs it (its own identity from the hub directory, a reload
+    command), in a subprocess with its own state directory."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {
+        **RUNTIME_ENV,
+        "CPEER_STATE_DIR": str(tmp_path / "gw-state"),
+        "CPEER_CONFIG": str(tmp_path / "none"),
+    }
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(DEPLOY.parent / "src"), env.get("PYTHONPATH")]))
+    argv = [sys.executable, "-m", "context_peer.cli", "gateway", "--hub-dir", str(hub), "--hub-url", server]
+    argv += [
+        "--identity",
+        "gw",
+        "--port",
+        str(port),
+        "--reload-command",
+        f"{RUNTIME} kill --signal HUP {container}",
+    ]
+    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    url = f"https://127.0.0.1:{port}"
+    try:
+        ctx = onboard.verified_context((hub / "tls" / "ca.pem").read_bytes())
+        deadline = time.time() + 30
+        while True:
+            assert proc.poll() is None, proc.stdout.read() if proc.stdout else ""
+            try:
+                onboard._request(onboard.parse_url(url), ctx, "GET", "/ca.pem")  # noqa: SLF001
+                break
+            except CpeerError:
+                assert time.time() < deadline, "the gateway did not start"
+                time.sleep(0.3)
+        yield url
+    finally:
+        proc.terminate()
+        try:
+            output, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            output, _ = proc.communicate()
+        log_text = output or ""
+        assert "cpinv1." not in log_text  # the token is never logged
+        assert "enrolled newbie as worker of proj" in log_text
+
+
+def onboard_json(url: str, token: str, capsys) -> dict:
+    capsys.readouterr()
+    assert cli.main(["onboard", url, "--invite", token, "--json"]) == 0
+    out = capsys.readouterr().out
+    return json.loads(out[out.index("{") :])
+
+
+def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
+    hub = build_hub(tmp_path)
+    container = f"cpeer-gw-{uuid.uuid4().hex[:8]}"
+    mounts = [
+        (hub / "nats.conf", "/etc/nats/nats.conf"),
+        (hub / "nats-tls.conf", "/etc/nats/nats-tls.conf"),
+        (hub / "auth.conf", "/etc/nats/auth.conf"),
+        (hub / "tls", "/etc/nats/tls"),
+    ]
+    args = ["run", "-d", "--name", container, "-p", "127.0.0.1::4222"]
+    for src, dest in mounts:
+        args += ["-v", f"{src}:{dest}:ro,z"]
+    rt(*args, IMAGE, "-c", "/etc/nats/nats-tls.conf")
+    try:
+        wait_ready(container)
+        port = int(rt("port", container, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
+        server = f"tls://127.0.0.1:{port}"
+        human = hub_cfg(hub, server, "human", hub / "human" / "human.toml")
+
+        async def prepare() -> None:
+            async with Peer(human) as peer:
+                await peer.provision(["claude"], [PROJECT])
+                await peer.ctx_put(PROJECT, "context", "Project rules: small PRs, tests first.")
+                await tasks.submit(peer, project=PROJECT, role="developer", issue=ISSUE, note="fix it")
+
+        asyncio.run(prepare())
+
+        def reload() -> None:
+            rt("kill", "--signal", "HUP", container)
+            time.sleep(1.0)
+
+        worker, _ = invite(hub, "newbie", "worker", PROJECT, repo=REPO)
+        observer, _ = invite(hub, "dash", "observer", PROJECT)
+        for var in ("CPEER_SERVER", "CPEER_AGENT", "CPEER_CREDENTIALS", "CPEER_TRUSTED_KEYS"):
+            monkeypatch.delenv(var, raising=False)
+        agent_config = tmp_path / "fresh-machine" / "config.toml"
+        assert not agent_config.parent.exists()
+        monkeypatch.setenv("CPEER_CONFIG", str(agent_config))
+
+        with cli_gateway(hub, server, container, tmp_path) as url:
+            summary = onboard_json(url, worker.encode(), capsys)
+            # Replaying the invite is refused, live as offline.
+            with pytest.raises(CpeerError, match="HTTP 403"):
+                onboard.enroll(url, worker.encode())
+            obs_config = tmp_path / "dashboard" / "config.toml"
+            monkeypatch.setenv("CPEER_CONFIG", str(obs_config))
+            obs_summary = onboard_json(url, observer.encode(), capsys)
+
+        # The acceptance: online presence, the project context read, the role's open tasks listed.
+        assert summary["agent"] == "newbie" and summary["presence"] == "idle"
+        assert summary["context"]["value"] == "Project rules: small PRs, tests first."
+        assert summary["environment"] is None
+        assert summary["tasks"]["role"] == "developer"
+        assert summary["tasks"]["next"]["issue"] == ISSUE and summary["tasks"]["open_count"] == 1
+        assert summary["claims"] == []
+        assert obs_summary["agent"] == "dash" and "presence" not in obs_summary
+        assert obs_summary["context"]["value"].startswith("Project rules")
+
+        newbie = load(agent_config)
+
+        async def verify() -> None:
+            async with Peer(human) as peer:
+                seen = {p["agent"]: p for p in await peer.presence_list()}
+                assert seen["newbie"]["status"] == "idle"
+                await peer.send(to="newbie", thread="welcome", type="note", body="hello", project=PROJECT)
+                keys = await kv_keys(peer.js, LOG_BUCKET, f"{PROJECT}.enrollment.*.*.*")
+                (key,) = [k for k in keys if k.endswith(".newbie.gw")]
+                found = await peer._log_first(key, "gw")  # noqa: SLF001 - verifies the gw signature
+                assert isinstance(found, tuple)
+                assert json.loads(found[1]["content"])["agent"] == "newbie"
+            async with Peer(newbie) as peer:
+                inbox = await peer.inbox(wait=5)
+                assert [m["body"] for m in inbox] == ["hello"]
+                # The worker grant: this agent may use its role's queue consumer, and only that one.
+                await peer.js.consumer_info(tasks.TASKS_STREAM, "tasks-proj-developer")
+                with pytest.raises(DENIED):
+                    await peer.js.consumer_info(tasks.TASKS_STREAM, "tasks-proj-auditor")
+
+        asyncio.run(verify())
+
+        # Revocation: the hub user goes away on reload; the identity can no longer log in.
+        assert cli.main(["admin", "enrollments", "revoke", "newbie", "--hub-dir", str(hub)]) == 0
+        reload()
+
+        async def refused() -> None:
+            with pytest.raises(CpeerError):
+                async with Peer(newbie):
+                    pass
+
+        asyncio.run(refused())
+        assert {r["agent"]: r["status"] for r in invites.InviteStore(hub).list()} == {
+            "newbie": "used",
+            "dash": "used",
+        }
+    finally:
+        rt("rm", "-f", container, check=False)

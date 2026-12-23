@@ -23,6 +23,8 @@ EXPECTED_TOOLS = {
     "decision_list",
     "presence_set",
     "presence_list",
+    "cpeer_onboard",
+    "cpeer_next_task",
 }
 
 

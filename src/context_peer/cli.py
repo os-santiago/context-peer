@@ -686,6 +686,42 @@ def cmd_task(args: argparse.Namespace, cfg: Config) -> int:
             return 0
 
         return asyncio.run(_with_peer(cfg, submit))
+    if args.task_cmd == "next":
+        project = tasks.check_project(cfg.resolve_project(args.project))
+        role = tasks.check_role(args.role or cfg.task_role or "")
+        for name in args.submitter:
+            check_agent(name, "submitter")
+
+        async def nxt(peer: Peer) -> int:
+            found = await tasks.next_tasks(peer, project, role, set(args.submitter))
+            if args.json:
+                print(to_json({"notice": UNTRUSTED_NOTICE, **neutralize_obj(found)}))
+                return 0
+            if found["next"] is None:
+                print(
+                    f"no open {role} task in {project} "
+                    f"({found['claimed']} claimed, {found['unverified']} unverified)"
+                )
+                if not found["pinned_repo"]:
+                    print(
+                        f"note: no repository is pinned for {project}: "
+                        "tasks cannot be verified (cpeer issue pin)"
+                    )
+                return 0
+            print(f"# {UNTRUSTED_NOTICE}")
+            for t in found["open"]:
+                note = f" - {neutralize(t['note'], multiline=False)[:120]}" if t["note"] else ""
+                print(
+                    f"#{t['seq']} {neutralize(t['issue'], multiline=False)} "
+                    f"from {t['from']} at {t['ts']}{note}"
+                )
+            print(
+                f"next: {neutralize(found['next']['issue'], multiline=False)}; "
+                f"take it with: {found['take_with']}"
+            )
+            return 0
+
+        return asyncio.run(_with_peer(cfg, nxt))
     project = tasks.check_project(args.project) if args.project else None
 
     async def show(peer: Peer) -> int:
@@ -1063,6 +1099,204 @@ def cmd_mcp(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+# -- onboarding gateway (docs/onboarding.md) ------------------------------------------------------
+
+
+def _hub_dir(args: argparse.Namespace) -> Path:
+    return Path(args.hub_dir).expanduser().absolute()
+
+
+def cmd_invite(args: argparse.Namespace) -> int:
+    """cpeer admin invite / invites / enrollments: local to the hub directory, no connection."""
+    from . import enrollment, invites
+
+    hub_dir = _hub_dir(args)
+    store = invites.InviteStore(hub_dir)
+    if args.admin_cmd == "invite":
+        ca_pem = enrollment.ca_certificate(hub_dir)
+        token, record = store.create(
+            args.agent,
+            args.role,
+            args.project,
+            invites.parse_ttl(args.ttl),
+            bundle.ca_fingerprint(ca_pem),
+            enrollment.existing_identities(hub_dir),
+            repo=args.repo,
+        )
+        text = token.encode()
+        expires = datetime.fromtimestamp(record["expires"]).astimezone().isoformat(timespec="seconds")
+        if args.output:
+            out = Path(args.output).expanduser()
+            try:
+                fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                raise CpeerError(f"{out} already exists; move it away first") from None
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            print(f"wrote the invite to {out} (mode 600)", file=sys.stderr)
+        else:
+            print(text)
+        print(
+            f"invite {record['id']} for '{args.agent}' ({args.role} of {args.project}), single use, "
+            f"expires {expires}. It is shown once: hand it to the agent's owner over a private channel.",
+            file=sys.stderr,
+        )
+        print(
+            f"On the agent's machine: cpeer onboard {args.url or 'https://HUB:4223'} --invite TOKEN",
+            file=sys.stderr,
+        )
+        return 0
+    if args.admin_cmd == "invites":
+        if args.invites_cmd == "revoke":
+            rec = store.revoke(args.invite_id)
+            print(f"revoked invite {rec['id']} for '{rec['agent']}'")
+            return 0
+        rows = store.list()
+        if args.json:
+            print(to_json(rows))
+            return 0
+        if not rows:
+            print("no invites")
+        for r in rows:
+            expires = datetime.fromtimestamp(r["expires"]).astimezone().isoformat(timespec="seconds")
+            print(f"{r['id']} {r['status']:<8} {r['agent']} {r['role']} {r['project']} expires {expires}")
+        return 0
+    # enrollments
+    if args.enrollments_cmd == "revoke":
+        check_agent(args.agent)
+        with store.locked():
+            if not enrollment.remove(hub_dir, args.agent):
+                raise CpeerError(f"'{args.agent}' was not enrolled through the gateway (nothing changed)")
+            store.record({"event": "revoked", "ts": int(time.time()), "agent": args.agent})
+        print(f"revoked '{args.agent}': hub user, pinned key and work-queue grant removed")
+        if args.reload_command:
+            from .gateway import command_reload, parse_reload_command
+
+            command_reload(parse_reload_command(args.reload_command))()
+            print("the hub reloaded its users")
+        else:
+            print(
+                "reload the hub now (e.g. podman kill --signal HUP cpeer-hub) so the user is gone",
+                file=sys.stderr,
+            )
+        print(
+            "Its certificate stays valid for TLS until it expires but logs in as nobody. Hand the updated "
+            "trusted_keys.toml to the other agents, and delete its inbox as human if you wish.",
+            file=sys.stderr,
+        )
+        return 0
+    entries = store.ledger()
+    if args.json:
+        print(to_json(entries))
+        return 0
+    if not entries:
+        print("no enrollments")
+    for e in entries:
+        when = datetime.fromtimestamp(e.get("ts", 0)).astimezone().isoformat(timespec="seconds")
+        if e.get("event") == "enrollment":
+            print(
+                f"{when} enrolled {e['agent']} {e['role']} {e['project']} invite {e['invite']} "
+                f"cert {e['cert_serial']} from {e.get('source', '-')}"
+            )
+        elif e.get("event") == "revoked":
+            print(f"{when} revoked  {e['agent']}")
+        else:
+            print(
+                f"{when} {e.get('event')} invite {e.get('invite') or '-'} "
+                f"from {e.get('source', '-')}: {e.get('reason')}"
+            )
+    return 0
+
+
+def cmd_gateway(args: argparse.Namespace) -> int:
+    from . import gateway
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    hub_dir = _hub_dir(args)
+    if args.config:
+        cfg = load(Path(args.config).expanduser())
+    else:
+        cfg = gateway.identity_config(hub_dir, args.identity, args.nats_url or args.hub_url)
+    if args.reload_pid is not None:
+        reload = gateway.signal_reload(args.reload_pid)
+    else:
+        reload = gateway.command_reload(gateway.parse_reload_command(args.reload_command))
+    gw = gateway.Gateway(hub_dir, args.hub_url, cfg=cfg, reload=reload, cert_days=args.cert_days)
+    for w in gw.check():
+        print(f"warning: {w}", file=sys.stderr)
+    ctx = gateway.server_context(
+        hub_dir,
+        Path(args.tls_cert).expanduser() if args.tls_cert else None,
+        Path(args.tls_key).expanduser() if args.tls_key else None,
+    )
+    gateway.serve(gw, args.listen, args.port, ctx)
+    return 0
+
+
+def _print_onboard_summary(summary: dict[str, Any]) -> None:
+    print(f"# {UNTRUSTED_NOTICE}")
+    print(f"connected to {summary['server']} as {summary['agent']}; presence: {summary.get('presence', '-')}")
+    for key in ("context", "environment"):
+        doc = summary.get(key)
+        print(f"--- {summary['project']}.{key}" + (f" (revision {doc['revision']})" if doc else ": not set"))
+        if doc:
+            _print_doc(doc["value"])
+    tasks = summary.get("tasks")
+    if summary.get("tasks_note"):
+        print(f"--- tasks: {summary['tasks_note']}")
+    if tasks is not None:
+        print(
+            f"--- open {tasks['role']} tasks of {tasks['project']}: "
+            f"{tasks['open_count']} ({tasks['claimed']} claimed)"
+        )
+        for t in tasks["open"]:
+            print(f"  #{t['seq']} {neutralize(t['issue'], multiline=False)} from {t['from']}")
+        if tasks["next"]:
+            print(
+                f"next: {neutralize(tasks['next']['issue'], multiline=False)}; "
+                f"take it with: {tasks['take_with']}"
+            )
+    claims = summary.get("claims") or []
+    print(f"--- live claims in {summary['project']}: {len(claims)}")
+    for c in claims:
+        print(f"  {c['project']}#{c['issue']} {c['holder']}")
+    if summary.get("rejected"):
+        print(f"warning: {summary['rejected']}", file=sys.stderr)
+
+
+def cmd_onboard(args: argparse.Namespace) -> int:
+    from . import onboard
+
+    path = Path(args.config).expanduser() if args.config else default_config_path()
+    for var in (
+        "CPEER_SERVER",
+        "CPEER_AGENT",
+        "CPEER_CREDENTIALS",
+        "CPEER_TLS_CA",
+        "CPEER_TLS_CERT",
+        "CPEER_TLS_KEY",
+    ):
+        if os.environ.get(var):
+            raise CpeerError(f"onboarding sets the connection: unset {var} in this environment first")
+    invite = args.invite
+    if invite == "-":
+        invite = sys.stdin.readline()
+    enrolled = onboard.enroll(args.url, invite, args.ca_fingerprint)
+    cfg, notes = onboard.install(enrolled, path, force=args.force)
+    for note in notes:
+        print(f"note: {note}", file=sys.stderr)
+    role = " (observer, read-only)" if enrolled.bundle.observer else ""
+    print(f"enrolled '{cfg.agent}'{role}; installed in {path.parent.expanduser().absolute()}, wrote {path}")
+    if args.no_connect:
+        return 0
+    summary = asyncio.run(onboard.after_install(cfg))
+    if args.json:
+        print(to_json({"notice": UNTRUSTED_NOTICE, **summary}))
+    else:
+        _print_onboard_summary(summary)
+    return 0
+
+
 # -- parser ---------------------------------------------------------------------------
 
 
@@ -1271,6 +1505,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("--no-tls", action="store_true", help="hub without TLS: leave out the certificates")
     g.add_argument("-o", "--output", help="output file (default AGENT.cpeer-bundle.tar); never overwritten")
+    g = asub.add_parser(
+        "invite", help="issue a one-time, role-scoped invite for cpeer onboard (local, hub directory)"
+    )
+    g.add_argument("agent", help="the agent id the invite enrolls")
+    g.add_argument("--role", required=True, choices=["worker", "auditor", "observer"])
+    g.add_argument("--project", required=True, help="the project the identity is scoped to")
+    g.add_argument("--repo", help="OWNER/REPO the project's issues live in (pinned in the agent's config)")
+    g.add_argument("--ttl", default="1h", help="lifetime: 30m, 1h ... 24h (default 1h)")
+    g.add_argument("--url", help="the gateway's URL, only to print the full onboard command")
+    g.add_argument(
+        "--hub-dir", default=".", help="directory with gen-auth.sh and gen-tls.sh output (default .)"
+    )
+    g.add_argument("-o", "--output", help="write the token to this new file (mode 600) instead of stdout")
+    g = asub.add_parser("invites", help="list or revoke invites (local, hub directory)")
+    isub_ = g.add_subparsers(dest="invites_cmd", required=True)
+    h = isub_.add_parser("list", help="every invite and its status (never the token)")
+    h.add_argument("--hub-dir", default=".")
+    h.add_argument("--json", action="store_true")
+    h = isub_.add_parser("revoke", help="revoke an unused invite")
+    h.add_argument("invite_id")
+    h.add_argument("--hub-dir", default=".")
+    g = asub.add_parser("enrollments", help="audit or revoke gateway enrollments (local, hub directory)")
+    esub = g.add_subparsers(dest="enrollments_cmd", required=True)
+    h = esub.add_parser("list", help="the local audit of enrollments, refusals and revocations")
+    h.add_argument("--hub-dir", default=".")
+    h.add_argument("--json", action="store_true")
+    h = esub.add_parser("revoke", help="remove an enrolled identity: hub user, pinned key, grant")
+    h.add_argument("agent")
+    h.add_argument("--hub-dir", default=".")
+    h.add_argument(
+        "--reload-command",
+        help="command that makes the hub reload, e.g. 'podman kill --signal HUP cpeer-hub'",
+    )
     g = asub.add_parser("leaf", help="leaf nodes: a local NATS on every peer host (docs/leaf-nodes.md)")
     lsub = g.add_subparsers(dest="leaf_cmd", required=True)
     h = lsub.add_parser("create", help="hub host: leaf identity, hub permissions and bundle (no connection)")
@@ -1373,6 +1640,19 @@ def build_parser() -> argparse.ArgumentParser:
     g = tsub.add_parser("status", help="queue depth, in-flight tasks, dead letters and working claims")
     g.add_argument("--project", help="only this project")
     g.add_argument("--json", action="store_true")
+    g = tsub.add_parser(
+        "next", help="the oldest verified, unclaimed task of a role (read-only; claiming stays explicit)"
+    )
+    g.add_argument("--role", choices=ROLES, help="work-queue role (default: task_role from the config)")
+    g.add_argument("--project", help="project (default from config)")
+    g.add_argument(
+        "--submitter",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="identity whose signed tasks count besides 'human' (repeatable)",
+    )
+    g.add_argument("--json", action="store_true")
     g = tsub.add_parser("dlq", help="list dead-lettered tasks (verified records only)")
     g.add_argument("--project", help="only this project")
     g.add_argument("--limit", type=_positive_int, default=50)
@@ -1447,6 +1727,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--once", action="store_true", help="exit after handling one task")
 
+    s = sub.add_parser(
+        "onboard",
+        help="enroll with an onboarding gateway using a one-time invite, install, connect, find work",
+    )
+    s.add_argument("url", help="the gateway's URL, e.g. https://192.168.1.10:4223")
+    s.add_argument("--invite", required=True, help="the invite token from the operator ('-' reads stdin)")
+    s.add_argument("--ca-fingerprint", help="SHA-256 of the hub CA; must match the one in the invite")
+    s.add_argument("--force", action="store_true", help="replace different files installed earlier")
+    s.add_argument("--no-connect", action="store_true", help="install only; skip connecting")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser(
+        "gateway", help="hub host: run the onboarding gateway (HTTPS discovery and invite enrollment)"
+    )
+    s.add_argument(
+        "--hub-dir", default=".", help="directory with gen-auth.sh and gen-tls.sh output (default .)"
+    )
+    s.add_argument("--hub-url", required=True, help="hub URL agents connect to, e.g. tls://192.168.1.10:4222")
+    how = s.add_mutually_exclusive_group(required=True)
+    how.add_argument(
+        "--reload-command",
+        help="command that makes the hub reload its users, e.g. 'podman kill --signal HUP cpeer-hub'",
+    )
+    how.add_argument(
+        "--reload-pid",
+        type=int,
+        metavar="PID",
+        help="send SIGHUP to this process instead (1 in a container sharing the hub's PID namespace)",
+    )
+    s.add_argument(
+        "--identity",
+        default="gateway",
+        help="the gateway's own identity (gen-auth.sh NAME --gateway NAME; default gateway): its files "
+        "are taken from the hub directory",
+    )
+    s.add_argument("--nats-url", help="URL the gateway itself connects to (default --hub-url)")
+    s.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
+    s.add_argument("--port", type=int, default=4223, help="HTTPS port (default 4223)")
+    s.add_argument(
+        "--cert-days", type=int, default=90, help="client certificate lifetime in days (default 90)"
+    )
+    s.add_argument("--tls-cert", help="the gateway's certificate (default HUB_DIR/tls/server-cert.pem)")
+    s.add_argument("--tls-key", help="its key (default HUB_DIR/tls/server-key.pem)")
     sub.add_parser("mcp", help="run the MCP server over stdio")
     return p
 
@@ -1463,7 +1785,7 @@ OBSERVER_ALLOWED: dict[str, set[str] | None] = {
     "decision": {"list"},
     "presence": {"list"},
     "issue": {"thread", "pin", "claims"},  # pin writes only the local config
-    "task": {"status", "dlq"},
+    "task": {"status", "dlq", "next"},
 }
 
 
@@ -1514,6 +1836,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bundle(args)
         if args.command == "admin" and args.admin_cmd == "leaf":
             return cmd_leaf(args)
+        if args.command == "admin" and args.admin_cmd in ("invite", "invites", "enrollments"):
+            return cmd_invite(args)
+        if args.command == "onboard":
+            return cmd_onboard(args)
+        if args.command == "gateway":
+            return cmd_gateway(args)
         cfg = load(Path(args.config).expanduser() if args.config else None)
         refuse_observer(args, cfg)
         return COMMANDS[args.command](args, cfg)

@@ -36,6 +36,7 @@ ENV_VARS = {
     "issue_repos": "CPEER_ISSUE_REPOS",
     "role": "CPEER_ROLE",
     "hub_domain": "CPEER_HUB_DOMAIN",
+    "task_role": "CPEER_TASK_ROLE",
 }
 OBSERVER = "observer"
 DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
@@ -65,6 +66,8 @@ class Config:
     # JetStream domain of the hub when `server` is a local leaf node (cpeer init --leaf): writes to
     # buckets with a single writer (the project context) go to the hub through this domain.
     hub_domain: str | None = None
+    # Work-queue role this agent was enrolled for (cpeer onboard): the default of cpeer task next.
+    task_role: str | None = None
     account: str | None = None
     cooldown_seconds: int = 900
     usage_limit_codes: list[int] = field(default_factory=list)
@@ -195,6 +198,11 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
         if domain is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", domain):
             raise ConfigError(f"{origin}: hub_domain must be a JetStream domain (letters, digits, - or _)")
         out["hub_domain"] = domain
+    if "task_role" in out:
+        task_role = str(out["task_role"]).strip() or None
+        if task_role not in (None, "developer", "reviewer", "auditor"):
+            raise ConfigError(f"{origin}: task_role must be developer, reviewer or auditor")
+        out["task_role"] = task_role
     if "issue_repos" in out:
         out["issue_repos"] = _issue_repos(out["issue_repos"], origin)
     for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):

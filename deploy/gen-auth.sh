@@ -36,8 +36,15 @@
 #                                 (ROLE: developer, reviewer or auditor) and write that role's task
 #                                 records ($KV.CPEER_DONE.<project>.<role>.>, write-once);
 #     --submitter NAME:PROJECT    NAME may submit tasks for PROJECT (human may for every project).
+#     --gateway NAME              NAME is the onboarding gateway's identity (cpeer gateway): it may
+#                                 create inbox consumers and write its signed enrollment audit
+#                                 entries ($KV.CPEER_LOG.<project>.enrollment.*.*.NAME).
 #   To revoke a grant, delete its line from roles.conf and rerun. Workers still verify every task's
 #   signature and submitter: these permissions are defence in depth, not identity.
+# * Enrolled identities (cpeer gateway, docs/onboarding.md): enrolled/NAME.toml holds the bcrypt hash
+#   of a password the agent chose and, for an agent, its public signing key. They are kept on every
+#   run like the others, without any plaintext password or seed on the hub. Revoke one with
+#   cpeer admin enrollments revoke NAME.
 #
 # bcrypt hashing uses `htpasswd` (apache2-utils / httpd-tools) when installed, otherwise
 # the official httpd image through podman or docker. Public keys are derived with `openssl`.
@@ -46,7 +53,7 @@ set -eu
 cd "$(dirname "$0")"
 usage() {
   echo "usage: $0 AGENT... [--observer NAME]... [--worker NAME:PROJECT:ROLE]... [--submitter NAME:PROJECT]..." >&2
-  echo "       [--no-legacy-subjects]" >&2
+  echo "       [--gateway NAME] [--no-legacy-subjects]" >&2
   exit 2
 }
 [ "$#" -ge 1 ] || usage
@@ -98,9 +105,19 @@ valid_project() {
   [ "${#1}" -le 128 ]
 }
 add_grant() {
-  # $1 = worker|submitter, $2 = name, $3 = project, $4 = role (worker only)
+  # $1 = worker|submitter|gateway, $2 = name, $3 = project, $4 = role (worker only)
   valid_id "$2" || { echo "invalid id in a $1 grant: '$2'" >&2; exit 2; }
   [ "$2" != "human" ] || { echo "'human' needs no $1 grant" >&2; exit 2; }
+  if [ "$1" = gateway ]; then
+    line="gateway $2"
+    case "
+$grants
+" in *"
+$line
+"*) ;; *) grants="${grants:+$grants
+}$line" ;; esac
+    return 0
+  fi
   valid_project "$3" || { echo "invalid project in a $1 grant: '$3' (letters, digits, - or _; not 'dlq')" >&2; exit 2; }
   if [ "$1" = worker ]; then
     case "$4" in developer|reviewer|auditor) ;; *) echo "invalid role in a worker grant: '$4' (developer, reviewer or auditor)" >&2; exit 2 ;; esac
@@ -125,6 +142,7 @@ load_roles() {
     case "$1:$#" in
       worker:4) add_grant worker "$2" "$3" "$4" ;;
       submitter:3) add_grant submitter "$2" "$3" ;;
+      gateway:2) add_grant gateway "$2" ;;
       *) echo "roles.conf: invalid line: $rline" >&2; exit 2 ;;
     esac
   done < roles.conf
@@ -139,10 +157,30 @@ for f in observers/*.toml; do
   [ -e "$f" ] || continue
   add_observer "$(basename "$f" .toml)"
 done
+# Enrolled identities: a bcrypt hash and (agents) a public key only. A name may have one source.
+enrolled_field() {
+  # $1 = file, $2 = key: the value of a line written exactly as `key = "value"`.
+  sed -n "s/^$2 = \"\\(.*\\)\"\$/\\1/p" "$1"
+}
+for f in enrolled/*.toml; do
+  [ -e "$f" ] || continue
+  e=$(basename "$f" .toml)
+  valid_id "$e" || { echo "unexpected file name: $f" >&2; exit 1; }
+  if [ -e "secrets/$e.toml" ] || [ -e "observers/$e.toml" ]; then
+    echo "$e is enrolled and also has secrets/ or observers/ credentials; keep one" >&2; exit 1
+  fi
+  [ "$(enrolled_field "$f" user)" = "$e" ] || { echo "$f is not for '$e'" >&2; exit 1; }
+  case "$(enrolled_field "$f" kind)" in
+    agent) add_agent "$e" ;;
+    observer) add_observer "$e" ;;
+    *) echo "$f: kind must be agent or observer" >&2; exit 1 ;;
+  esac
+done
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --observer) [ "$#" -ge 2 ] || usage; add_observer "$2"; shift 2 ;;
     --no-legacy-subjects) legacy_subjects=""; shift ;;
+    --gateway) [ "$#" -ge 2 ] || usage; add_grant gateway "$2"; shift 2 ;;
     --worker)
       [ "$#" -ge 2 ] || usage
       IFS=: read -r w_name w_project w_role w_rest <<EOF_GRANT
@@ -205,27 +243,51 @@ bcrypt() {
   printf '%s' "$1" | $hasher -niBC 11 user | sed -n 's/^user://p' | tr -d '\r'
 }
 
+enrolled_hash() {
+  # The stored bcrypt hash of enrolled file $1, checked so nothing else reaches auth.conf.
+  h=$(enrolled_field "$1" password_hash)
+  case "$h" in
+    '$2'[aby]'$'[0-9][0-9]'$'*) ;;
+    *) echo "$1: invalid password_hash" >&2; exit 1 ;;
+  esac
+  case "$h" in *[!./A-Za-z0-9\$]*) echo "$1: invalid password_hash" >&2; exit 1 ;; esac
+  [ "${#h}" -eq 60 ] || { echo "$1: invalid password_hash" >&2; exit 1; }
+  printf '%s' "$h"
+}
+
 user_block() {
   # $1 = user, $2 = credentials file, $3 = extra publish permissions (operator only)
   u="$1"; creds="$2"
-  if [ ! -s "$creds" ]; then
-    printf 'user = "%s"\npassword = "%s"\n' "$u" "$(gen_password)" > "$creds"
-    echo "created $creds" >&2
+  if [ -e "enrolled/$u.toml" ]; then
+    # Enrolled agent: its own public key and the hash of the password it chose.
+    hash=$(enrolled_hash "enrolled/$u.toml") || exit 1
+    pub=$(enrolled_field "enrolled/$u.toml" public_key)
+    case "$pub" in
+      ed25519:*) pub=${pub#ed25519:} ;;
+      *) echo "enrolled/$u.toml: invalid public_key" >&2; exit 1 ;;
+    esac
+    case "$pub" in *[!A-Za-z0-9+/=]*) echo "enrolled/$u.toml: invalid public_key" >&2; exit 1 ;; esac
+    [ "${#pub}" -eq 44 ] || { echo "enrolled/$u.toml: invalid public_key" >&2; exit 1; }
+  else
+    if [ ! -s "$creds" ]; then
+      printf 'user = "%s"\npassword = "%s"\n' "$u" "$(gen_password)" > "$creds"
+      echo "created $creds" >&2
+    fi
+    pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
+    [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
+    if ! grep -q '^signing_key = ' "$creds"; then
+      printf 'signing_key = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> "$creds"
+    fi
+    seed=$(sed -n 's/^signing_key = "\(.*\)"$/\1/p' "$creds")
+    pub=$(public_key "$seed")
+    [ "${#pub}" -eq 44 ] || { echo "cannot derive the public key of $u" >&2; exit 1; }
+    hash=$(bcrypt "$pass")
+    case "$hash" in
+      '$2'*) ;;
+      *) echo "bcrypt hashing failed for $u" >&2; exit 1 ;;
+    esac
   fi
-  pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
-  [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
-  if ! grep -q '^signing_key = ' "$creds"; then
-    printf 'signing_key = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> "$creds"
-  fi
-  seed=$(sed -n 's/^signing_key = "\(.*\)"$/\1/p' "$creds")
-  pub=$(public_key "$seed")
-  [ "${#pub}" -eq 44 ] || { echo "cannot derive the public key of $u" >&2; exit 1; }
   printf '%s = "ed25519:%s"\n' "$u" "$pub" >> "$trusted"
-  hash=$(bcrypt "$pass")
-  case "$hash" in
-    '$2'*) ;;
-    *) echo "bcrypt hashing failed for $u" >&2; exit 1 ;;
-  esac
   legacy_allow=""
   [ -z "$legacy_subjects" ] || legacy_allow=" \"cpeer.msg.*.*.$u\","
   queue_allow=$(queue_grants "$u")
@@ -261,7 +323,11 @@ queue_grants() {
   [ -n "$grants" ] || return 0
   printf '%s\n' "$grants" | while read -r kind name project role; do
     [ "$name" = "$1" ] || continue
-    if [ "$kind" = worker ]; then
+    if [ "$kind" = gateway ]; then
+      # The onboarding gateway: create inbox consumers, write its own enrollment audit entries.
+      printf ',\n            "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",'
+      printf '\n            "$KV.CPEER_LOG.*.enrollment.*.*.%s"' "$1"
+    elif [ "$kind" = worker ]; then
       c="tasks-$project-$role"
       printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_TASKS.%s", "$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.%s",' "$c" "$c"
       printf '\n            "$JS.ACK.CPEER_TASKS.%s.>", "cpeer.tasks.dlq.%s.%s", "$KV.CPEER_DONE.%s.%s.>"' \
@@ -312,18 +378,25 @@ observer_inboxes() {
 
 observer_block() {
   o="$1"; creds="observers/$o.toml"
-  if [ ! -s "$creds" ]; then
-    printf 'user = "%s"\npassword = "%s"\n' "$o" "$(gen_password)" > "$creds"
-    echo "created $creds" >&2
+  if [ -e "enrolled/$o.toml" ]; then
+    hash=$(enrolled_hash "enrolled/$o.toml") || exit 1
+    if [ -n "$(enrolled_field "enrolled/$o.toml" public_key)" ]; then
+      echo "enrolled/$o.toml: an observer has no signing key" >&2; exit 1
+    fi
+  else
+    if [ ! -s "$creds" ]; then
+      printf 'user = "%s"\npassword = "%s"\n' "$o" "$(gen_password)" > "$creds"
+      echo "created $creds" >&2
+    fi
+    observer_keys_ok "$creds"
+    pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
+    [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
+    hash=$(bcrypt "$pass")
+    case "$hash" in
+      '$2'*) ;;
+      *) echo "bcrypt hashing failed for $o" >&2; exit 1 ;;
+    esac
   fi
-  observer_keys_ok "$creds"
-  pass=$(sed -n 's/^password = "\(.*\)"$/\1/p' "$creds")
-  [ -n "$pass" ] || { echo "cannot read password from $creds" >&2; exit 1; }
-  hash=$(bcrypt "$pass")
-  case "$hash" in
-    '$2'*) ;;
-    *) echo "bcrypt hashing failed for $o" >&2; exit 1 ;;
-  esac
   cat <<CONF
     {
       user: "$o"
@@ -407,7 +480,7 @@ trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 mv "$tmp" auth.conf
 if [ -n "$grants" ] || [ -f roles.conf ]; then
   { echo "# Work-queue grants for gen-auth.sh (not secret). One per line:"
-    echo "#   worker NAME PROJECT ROLE | submitter NAME PROJECT"
+    echo "#   worker NAME PROJECT ROLE | submitter NAME PROJECT | gateway NAME"
     [ -z "$grants" ] || printf '%s\n' "$grants"
   } > roles.conf.tmp
   chmod 644 roles.conf.tmp
@@ -416,8 +489,8 @@ fi
 chmod 644 "$trusted"
 mv "$trusted" trusted_keys.toml
 chmod 600 auth.conf "$HUMAN_DIR/human.toml"
-for f in secrets/*.toml; do [ ! -e "$f" ] || chmod 600 "$f"; done  # none on an observer-only hub
-for o in $observers; do chmod 600 "observers/$o.toml"; done
+for f in secrets/*.toml enrolled/*.toml; do [ ! -e "$f" ] || chmod 600 "$f"; done  # none on an observer-only hub
+for o in $observers; do [ ! -e "observers/$o.toml" ] || chmod 600 "observers/$o.toml"; done
 echo "wrote auth.conf (bcrypt) and trusted_keys.toml for: human$agents${observers:+ (observers:$observers)}" >&2
 cat >&2 <<WARN
 WARNING: $HUMAN_DIR/human.toml is the operator's credential. It can approve, write the
