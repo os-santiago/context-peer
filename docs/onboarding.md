@@ -37,7 +37,13 @@ The flow of `cpeer onboard URL --invite TOKEN`:
    `STATE_DIR/onboarding/INVITE_ID.json`), and the install document after the
    answer, so a failed local install is retried by running the same command
    again: the invite is single use. The file is deleted once the install
-   succeeded, and dropped when the gateway refuses the invite.
+   succeeded, and dropped when the gateway refuses the invite. One exception:
+   a refusal after an earlier attempt got no answer keeps the keys and says
+   so, because the gateway may have enrolled them; the operator checks
+   `cpeer admin enrollments list`, revokes if needed and issues a new invite.
+   Environment variables that would change the installed connection
+   (`CPEER_SERVER`, `CPEER_ROLE`, `CPEER_HUB_DOMAIN`, …) are refused before the
+   invite is spent.
 4. **Enroll** (`POST /enrollments`). The answer is an install document: the
    CA, the client certificate, `trusted_keys.toml`, the hub URL, the project,
    the work-queue role and the project's repository. It is the same content as
@@ -93,11 +99,13 @@ cpeer --config ~/.config/context-peer/human.toml admin enrollments provision   #
 cpeer admin enrollments revoke codex2 --reload-command 'podman kill --signal HUP cpeer-hub'
 ```
 
-With the hardened compose deployment, run the local commands inside the
-gateway container, which owns the files: `podman exec cpeer-gateway cpeer admin
-invite codex2 --role worker --project ai-sdlc --hub-dir /hub`. Run as root on
-the host, they give new files the owner of their directory, so the gateway can
-still use them.
+With the hardened compose deployment, issue invites inside the gateway
+container, which owns the files: `podman exec cpeer-gateway cpeer admin invite
+codex2 --role worker --project ai-sdlc --hub-dir /hub`. Revoke on the host, in
+`deploy/` (the container cannot signal the hub on your behalf):
+`sudo cpeer admin enrollments revoke codex2 --reload-command 'podman kill
+--signal HUP cpeer-hub'`. Run as root on the host, these commands give new
+files the owner of their directory, so the gateway can still use them.
 
 **Inboxes.** The gateway's identity cannot create consumers (a consumer can
 deliver any stored message to any subject). `enrollments provision`, run with
@@ -155,7 +163,16 @@ you want.
   it is the commit record `gen-auth.sh` rebuilds identities from. A failure at
   any step removes everything and reloads, and a later `gen-auth.sh` run brings
   nothing back (a test injects a failure at every step and reruns the script).
-  An enrollment cut short by a crash is removed when the gateway starts.
+  A rollback after the reload also confirms the hub now refuses the user's
+  login; until that is confirmed, a durable marker makes the gateway answer
+  503 to every enrollment, and its next start reloads again. An enrollment not
+  committed within 90 seconds is rolled back (its client has given up). An
+  enrollment cut short by a crash is removed when the gateway starts, and an
+  `auth.conf` a crash left incomplete is restored from
+  `onboarding/auth.conf.prev` first.
+- **One writer at a time.** `gen-auth.sh` holds the gateway's lock
+  (`onboarding/.lock`, with `flock`) from reading the files to installing the
+  new ones, so it never installs a snapshot older than an enrollment.
 - **Fixed answers.** Every refusal is `403 {"error": "enrollment refused"}`,
   whether the invite is bad, used, expired or revoked, the scope is wrong, or
   the agent id is taken. The answer never tells whether an agent id exists.
@@ -168,8 +185,8 @@ you want.
   - CSRs must be EC P-256 with a valid self-signature, and only their public
     key is used;
   - the TLS handshake runs in each connection's own thread, under a 10 second
-    read timeout and a 20 second deadline for the whole exchange (a client
-    trickling header bytes is cut off), with at most 64 connections at once
+    read timeout and a 20 second deadline for reading the whole request (a
+    client trickling header bytes is cut off), with at most 64 connections at once
     and 8 per source address, both enforced on accept, before any byte is
     read;
   - logs carry the method, the path without its query string, and the status.
@@ -241,6 +258,11 @@ Prerequisites, on the hub host in `deploy/`:
    # restart the hub so it loads the new user
    ```
 
+   `gen-auth.sh` rewrites every identity's permissions from its options. On
+   an existing hub, repeat your previous invocation and add the gateway: every
+   agent, `--observer` and `--worker` option, and `--no-legacy-subjects` on a
+   migrated hub (without it, format-1 publish rights come back).
+
 3. `htpasswd` (httpd-tools or apache2-utils), or podman or docker, to hash
    passwords as `gen-auth.sh` does, and `nats-server` to check each new
    `auth.conf` (`--config-test-command`, default `nats-server -t -c
@@ -252,8 +274,12 @@ Prerequisites, on the hub host in `deploy/`:
    `gen-tls.sh` run:
 
    ```bash
-   sudo ./gateway/prepare-files.sh [--uid UID] [--identity gateway]
+   sudo ./gateway/prepare-files.sh [--uid UID] [--gid GID] [--identity gateway]
    ```
+
+   With rootless podman, container uid 10001 is not host uid 10001: run it
+   through the user namespace instead, `podman unshare
+   ./gateway/prepare-files.sh`.
 
    It creates `enrolled/`, `pki/enrolled/` and `onboarding/`, and gives the
    gateway user `auth.conf`, `roles.conf`, `trusted_keys.toml`, those
@@ -279,7 +305,8 @@ deployment or a reload command run from the host.
 
 **On the host, with systemd.** Install the client (`pipx install
 context-peer`) and `nats-server`, create the `cpeer-gateway` system user, run
-`prepare-files.sh --uid "$(id -u cpeer-gateway)"`, then adapt and enable
+`prepare-files.sh --uid "$(id -u cpeer-gateway)" --gid "$(id -g cpeer-gateway)"`,
+then adapt and enable
 [`deploy/gateway/cpeer-gateway.service`](../deploy/gateway/cpeer-gateway.service)
 with [`cpeer-hub-reload.path`](../deploy/gateway/cpeer-hub-reload.path) and
 [`cpeer-hub-reload.service`](../deploy/gateway/cpeer-hub-reload.service). The
@@ -289,7 +316,9 @@ service has no capability at all (`CapabilityBoundingSet=`,
 `secrets/` or `pki/clients/` beyond its own files. It cannot signal the hub:
 its reload command touches `onboarding/reload-request`, and the root path unit
 runs the one fixed `podman kill --signal HUP cpeer-hub`, reading nothing from
-the gateway.
+the gateway. Edit that unit for a Docker hub (`docker kill`) or a rootless
+podman hub (`User=` its owner, with `XDG_RUNTIME_DIR`); it has no start limit,
+so a burst of reloads never disables the path unit.
 
 The gateway also connects to the hub itself, as its own identity, at
 `--hub-url` (or `--nats-url` when it reaches the hub by another address): that

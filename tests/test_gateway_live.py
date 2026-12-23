@@ -162,8 +162,7 @@ def cli_gateway(hub, server: str, container: str, tmp_path):
 def onboard_json(url: str, token: str, capsys) -> dict:
     capsys.readouterr()
     assert cli.main(["onboard", url, "--invite", token, "--json"]) == 0
-    out = capsys.readouterr().out
-    return json.loads(out[out.index("{") :])
+    return json.loads(capsys.readouterr().out)  # stdout is exactly the JSON document
 
 
 def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
@@ -235,6 +234,21 @@ def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
         assert "inbox-newbie: created" in capsys.readouterr().out
         assert cli.main(argv) == 0
         assert "inbox-newbie: exists" in capsys.readouterr().out
+        enrolled_at = next(
+            e["ts"]
+            for e in invites.InviteStore(hub).ledger()
+            if e.get("event") == "enrollment" and e["agent"] == "newbie"
+        )
+
+        async def joined() -> None:
+            from datetime import datetime
+
+            async with Peer(human) as peer:
+                info = await peer.js.consumer_info(STREAM, "inbox-newbie")
+                when = datetime.fromisoformat(info.config.metadata["cpeer_joined"]).timestamp()
+                assert abs(when - enrolled_at) < 0.001  # the client floor is the enrollment, not now
+
+        asyncio.run(joined())
 
         async def verify() -> None:
             async with Peer(newbie) as peer:
@@ -394,6 +408,8 @@ def test_the_gateway_answers_201_only_for_a_user_the_hub_loaded(tmp_path, monkey
         assert attempt(make(sighup), "stalemount") == 500
         assert "stalemount" not in leaf.parse_auth((hub / "auth.conf").read_text())
         assert enrollment.uncommitted(hub) == []
+        # Both rollbacks confirmed the hub refuses the user: no reload is left owed.
+        assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
     # After the documented recreate (--force-recreate), enrollment works again.
     with hub_container(hub) as (container, server):
         fresh = hub_cfg(hub, server, "human", hub / "human" / "human.toml")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -66,6 +67,7 @@ def build_server(cfg: Config) -> MCPServer:
     server = MCPServer(name="context-peer", version=__version__, instructions=INSTRUCTIONS)
 
     last_warning: list[str | None] = [None]
+    onboard_lock = asyncio.Lock()  # concurrent tools/call requests are not serialized by the SDK
 
     def read_result(payload: dict[str, Any]) -> dict[str, Any]:
         """Untrusted-content notice plus, if anything was dropped, the count of rejected items."""
@@ -254,18 +256,20 @@ def build_server(cfg: Config) -> MCPServer:
         from .config import default_config_path
 
         last_warning[0] = None
-        path = default_config_path()
-        if path.exists() or cfg.agent:
-            # Replacing the identity an operator configured is a human decision (cpeer onboard --force).
-            raise ToolError(f"{path} already exists: this MCP server already has an identity")
-        try:
-            enrolled = await asyncio.to_thread(onboard.enroll, url, invite, ca_fingerprint)
-            new_cfg, _ = await asyncio.to_thread(onboard.install, enrolled, path)
-            for f in fields(new_cfg):  # the other tools use the new identity from now on
-                setattr(cfg, f.name, getattr(new_cfg, f.name))
-            summary = await onboard.after_install(new_cfg)
-        except CpeerError as exc:
-            raise ToolError(str(exc)) from None
+        async with onboard_lock:  # the check and the install are one step: never two identities
+            path = default_config_path()
+            if path.exists() or cfg.agent:
+                # Replacing the identity an operator configured is a human decision (cpeer onboard --force).
+                raise ToolError(f"{path} already exists: this MCP server already has an identity")
+            try:
+                onboard.check_environment()
+                enrolled = await asyncio.to_thread(onboard.enroll, url, invite, ca_fingerprint)
+                new_cfg, _ = await asyncio.to_thread(onboard.install, enrolled, path)
+                for f in fields(new_cfg):  # the other tools use the new identity from now on
+                    setattr(cfg, f.name, getattr(new_cfg, f.name))
+                summary = await onboard.after_install(new_cfg)
+            except CpeerError as exc:
+                raise ToolError(str(exc)) from None
         note = "restart the MCP server: an observer gets the read-only tool set" if new_cfg.observer else None
         return read_result({"config": str(path), **summary, **({"note": note} if note else {})})
 

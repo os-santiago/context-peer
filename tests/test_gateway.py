@@ -52,6 +52,7 @@ class Recorder:
         self.steps: list[tuple] = []
         self.tested: list[str] = []
         self.probes: list[tuple[str, str]] = []
+        self.refusals: list[tuple[str, str]] = []
         self.fail = fail
 
     def reload(self) -> None:
@@ -63,6 +64,9 @@ class Recorder:
 
     def probe(self, user: str, password: str) -> None:
         self.probes.append((user, password))
+
+    def refused(self, user: str, password: str) -> None:
+        self.refusals.append((user, password))
 
     def hub_steps(self, identity, record, audit) -> None:
         self.steps.append((identity, record, audit))
@@ -79,6 +83,7 @@ def make_gateway(hub: Path, rec: Recorder | None = None, **limits) -> gateway.Ga
         hub_steps=rec.hub_steps,
         config_test=rec.config_test,
         probe=rec.probe,
+        refused=rec.refused,
         hasher=fake_bcrypt,
         limits=gateway.Limits(**limits),
     )
@@ -484,6 +489,7 @@ FAILURE_POINTS = [
     ("probe", None),
     ("hub_steps", None),
     ("audit record", (invites.InviteStore, "record")),
+    ("install document", (gateway.Gateway, "_install_document")),
     ("commit", (enrollment, "commit")),
 ]
 
@@ -667,7 +673,7 @@ def test_a_config_nats_server_refuses_is_never_written(hub):
     req, _ = request_for(token)
     with pytest.raises(gateway.HttpError):
         gw.enroll(json.dumps(req).encode(), "127.0.0.1")
-    assert _snapshot(hub) == before and rec.reloads == 1  # the rollback still reloads (no-op)
+    assert _snapshot(hub) == before and rec.reloads == 0  # never loaded: nothing to unload
 
 
 def test_the_new_user_must_log_in_before_201(hub):
@@ -1032,7 +1038,7 @@ def test_the_systemd_gateway_has_no_privilege_and_a_read_only_view():
 def test_prepare_files_gives_the_gateway_user_its_files_and_nothing_else(hub):
     shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
     out = subprocess.run(
-        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--gid", "54322", "--identity", "gw"],
         cwd=hub,
         capture_output=True,
         text=True,
@@ -1054,7 +1060,130 @@ def test_prepare_files_gives_the_gateway_user_its_files_and_nothing_else(hub):
     assert not any(
         o.startswith(("human", "secrets/claude", "pki/clients/claude", "pki/clients/human")) for o in owned
     )
+    assert (hub / "auth.conf").stat().st_gid == 54322 and (hub / "pki").stat().st_gid == 54322
     refused = subprocess.run(
         [str(hub / "prepare-files.sh"), "--uid", "0"], cwd=hub, capture_output=True, text=True
     )
     assert refused.returncode != 0 and "never runs as root" in refused.stderr
+
+
+# -- rollback confirmation, deadlines, repair, lock ---------------------------------------------------
+
+
+def test_a_rollback_after_the_reload_confirms_the_user_is_gone(hub):
+    rec = Recorder(fail=True)  # hub_steps fails after the user was loaded
+    gw = make_gateway(hub, rec)
+    token, _ = invite(hub, "gone")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert rec.refusals == [("gone", req["password"])]
+    assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+
+
+def test_an_unconfirmed_rollback_stops_enrollments_until_a_restart_reloads(hub):
+    rec = Recorder(fail=True)
+    gw = make_gateway(hub, rec)
+    gw.refused = _boom  # the hub still accepts the rolled-back user
+    token, _ = invite(hub, "sticky")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    rec.fail = False
+    other, record = invite(hub, "next")
+    req2, _ = request_for(other)
+    with pytest.raises(gateway.HttpError) as caught:
+        gw.enroll(json.dumps(req2).encode(), "127.0.0.1")
+    assert caught.value.status == 503 and status_of(hub, record["id"]) == "active"  # not spent
+    reloads = rec.reloads
+    restarted = make_gateway(hub, rec)
+    assert restarted.recover() == [] and rec.reloads == reloads + 1
+    assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    restarted.enroll(json.dumps(req2).encode(), "127.0.0.1")
+
+
+def test_a_failed_recovery_reload_is_retried_at_the_next_start(hub):
+    token, _ = invite(hub, "crashed")
+    req, _ = request_for(token)
+    identity = enrollment.Identity(
+        "crashed", "agent", fake_bcrypt("x"), req["signing_key"], "proj", "developer"
+    )
+    cert, _ = enrollment.issue_certificate(hub, "crashed", enrollment.check_csr(req["csr"]))
+    enrollment.add(hub, identity, cert)
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    gw.reload = _boom
+    with pytest.raises(OSError):
+        gw.recover()
+    assert enrollment.uncommitted(hub) == []  # the files are gone, the reload is still owed
+    again = make_gateway(hub, rec)
+    assert again.recover() == [] and rec.reloads == 1
+
+
+def test_an_enrollment_past_its_deadline_is_rolled_back_not_committed(hub, monkeypatch):
+    monkeypatch.setattr(gateway, "ENROLL_DEADLINE", -1.0)
+    before = _snapshot(hub)
+    token, record = invite(hub, "late")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError):
+        make_gateway(hub).enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert _snapshot(hub) == before and not (hub / "enrolled" / "late.toml").exists()
+    assert status_of(hub, record["id"]) == "failed"
+
+
+def test_slow_processing_is_not_cut_by_the_read_deadline(hub, monkeypatch):
+    monkeypatch.setattr(gateway, "REQUEST_DEADLINE", 1.0)
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    gw.probe = lambda user, password: time.sleep(2.0)  # e.g. a slow hub reload
+    token, _ = invite(hub, "patient")
+    with running(gw) as url:
+        status, _ = post_json(url, hub, request_for(token)[0])
+    assert status == 201
+
+
+def test_an_auth_conf_left_incomplete_by_a_crash_is_restored_at_startup(hub):
+    auth = hub / "auth.conf"
+    good = auth.read_text()
+    (hub / "onboarding").mkdir(exist_ok=True)
+    (hub / "onboarding" / "auth.conf.prev").write_text(good)
+    auth.write_text(good[: len(good) // 2])  # a crash between two pwrite calls
+    gw = make_gateway(hub)
+    warnings = gw.check()
+    assert any("restored" in w for w in warnings) and auth.read_text() == good
+    auth.write_text(good[:40])
+    (hub / "onboarding" / "auth.conf.prev").unlink()
+    with pytest.raises(ConfigError, match="rerun gen-auth.sh"):
+        gw.check()
+
+
+@needs_scripts
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock(1)")
+def test_gen_auth_waits_for_the_gateways_lock(hub):
+    store = invites.InviteStore(hub)
+    with store.locked():  # an enrollment in progress
+        proc = subprocess.Popen(
+            [str(hub / "gen-auth.sh"), "claude", "gw"],
+            cwd=hub,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        time.sleep(2.0)
+        assert proc.poll() is None  # blocked on onboarding/.lock
+    assert proc.wait(timeout=600) == 0
+
+
+def test_only_an_authorization_refusal_confirms_a_rollback(monkeypatch):
+    from context_peer.config import Config
+
+    answers = iter(["ConnectionRefusedError: hub down", None, "Error: nats: 'Authorization Violation'"])
+    monkeypatch.setattr(gateway, "_try_login", lambda cfg, user, password: next(answers))
+    monkeypatch.setattr(gateway.time, "sleep", lambda s: None)
+    gateway.login_refused(Config(agent="gw"), "u", "p", deadline=60)  # down, still accepted, refused
+    monkeypatch.setattr(gateway, "_try_login", lambda cfg, user, password: "OSError: unreachable")
+    with pytest.raises(CpeerError, match="still accepts"):
+        gateway.login_refused(Config(agent="gw"), "u", "p", deadline=0)
+    monkeypatch.setattr(gateway, "_try_login", lambda cfg, user, password: None)
+    with pytest.raises(CpeerError, match="still accepts"):
+        gateway.login_refused(Config(agent="gw"), "u", "p", deadline=0)

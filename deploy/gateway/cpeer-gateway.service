@@ -1,8 +1,9 @@
 # systemd unit for the context-peer onboarding gateway on the hub host (docs/onboarding.md).
 #
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin cpeer-gateway
-#   cd HUB_DIR && sudo ./gateway/prepare-files.sh --uid "$(id -u cpeer-gateway)"
-#   sudo cp cpeer-gateway.service cpeer-hub-reload.path cpeer-hub-reload.service /etc/systemd/system/
+#   cd HUB_DIR && sudo ./gateway/prepare-files.sh --uid "$(id -u cpeer-gateway)" --gid "$(id -g cpeer-gateway)"
+#   sudo cp gateway/cpeer-gateway.service gateway/cpeer-hub-reload.path gateway/cpeer-hub-reload.service \
+#     /etc/systemd/system/
 #   sudoedit /etc/systemd/system/cpeer-gateway.service /etc/systemd/system/cpeer-hub-reload.path
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cpeer-hub-reload.path cpeer-gateway
 #

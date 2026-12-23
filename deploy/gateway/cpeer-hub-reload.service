@@ -2,10 +2,15 @@
 # is never read. The gateway confirms by a login as the new user that the reload took effect.
 [Unit]
 Description=context-peer: reload the hub's users (SIGHUP to nats-server)
-# A burst of enrollments (each reloads once, twice on a rollback) stays under this limit.
-StartLimitIntervalSec=60
-StartLimitBurst=30
+# No start limit: a refused start would also stop the .path unit, and a rollback's reload would
+# be lost. Each reload is cheap, and the gateway rate-limits enrollments.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+# The account and engine that own the hub container. Rootful podman (default) runs as root. For a
+# rootless podman hub, set its owner and runtime directory:
+#   User=OWNER
+#   Environment=XDG_RUNTIME_DIR=/run/user/OWNER_UID
+# For Docker: ExecStart=/usr/bin/docker kill --signal HUP cpeer-hub
 ExecStart=/usr/bin/podman kill --signal HUP cpeer-hub

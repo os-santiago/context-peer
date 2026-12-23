@@ -296,3 +296,43 @@ def test_a_retry_after_a_lost_answer_sends_the_same_keys(hub, fake, monkeypatch)
         onboard.enroll(URL, token.encode())
     onboard.enroll(URL, token.encode())
     assert gw.posts[0]["password"] == calls[0]["password"] and gw.posts[0]["csr"] == calls[0]["csr"]
+
+
+def test_a_refusal_after_a_lost_answer_keeps_the_keys(hub, fake, monkeypatch):
+    gw = fake()
+    token = token_for(hub[1])
+    post = gw.request
+    calls = []
+
+    def request(target, ctx, method, path, body=None):
+        if method == "POST":
+            calls.append(body)
+            if len(calls) == 1:
+                post(target, ctx, method, path, body)  # enrolled on the gateway ...
+                raise CpeerError("cannot reach the gateway")  # ... but the answer was lost
+            return 403, b'{"error": "enrollment refused"}'  # the invite is spent now
+        return post(target, ctx, method, path, body)
+
+    monkeypatch.setattr(onboard, "_request", request)
+    with pytest.raises(CpeerError, match="cannot reach"):
+        onboard.enroll(URL, token.encode())
+    with pytest.raises(CpeerError, match="may have enrolled") as caught:
+        onboard.enroll(URL, token.encode())
+    assert onboard.pending_path(token.invite_id).exists()
+    assert "password" not in str(caught.value) and calls[0]["password"] not in str(caught.value)
+
+
+@pytest.mark.parametrize("var", onboard.REFUSED_ENV)
+def test_inherited_connection_settings_are_refused_before_the_invite_is_spent(var, monkeypatch):
+    monkeypatch.setenv(var, "x")
+    with pytest.raises(CpeerError, match=f"unset {var}"):
+        onboard.check_environment()
+
+
+def test_install_starts_the_local_floor_of_a_new_identity(hub, fake, tmp_path):
+    import os
+
+    fake()
+    enrolled = onboard.enroll(URL, token_for(hub[1]).encode())
+    onboard.install(enrolled, tmp_path / "fresh" / "config.toml")
+    assert (Path(os.environ["CPEER_STATE_DIR"]) / "newbie.sqlite3").exists()

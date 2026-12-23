@@ -489,6 +489,34 @@ def read_auth(hub_dir: Path) -> str:
     return (hub_dir / "auth.conf").read_text("utf-8").rstrip("\n") + "\n"
 
 
+def _complete(text: str) -> bool:
+    try:
+        leaf.parse_auth(text)
+        splice_in(text, "")
+    except ConfigError:
+        return False
+    return True
+
+
+def repair_auth(hub_dir: Path) -> bool:
+    """After a crash in the middle of an in-place rewrite, auth.conf may be incomplete (the hub was
+    never reloaded with it). Put the previous version back, keeping the inode. Returns whether it
+    did. An interrupted enrollment's other files are then removed by uncommitted()/remove()."""
+    if _complete(read_auth(hub_dir)):
+        return False
+    backup = _path(hub_dir, AUTH_BACKUP)
+    try:
+        previous = backup.read_text("utf-8")
+    except FileNotFoundError:
+        raise ConfigError(
+            "auth.conf is incomplete and there is no onboarding/auth.conf.prev: rerun gen-auth.sh"
+        ) from None
+    if not _complete(previous):
+        raise ConfigError("auth.conf and onboarding/auth.conf.prev are both incomplete: rerun gen-auth.sh")
+    _rewrite_in_place(hub_dir / "auth.conf", previous)
+    return True
+
+
 def candidate_auth(hub_dir: Path, identity: Identity) -> str:
     """auth.conf as it will be with IDENTITY's user block (validated as gen-auth.sh output)."""
     check_identity(identity)

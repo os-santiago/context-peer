@@ -46,6 +46,29 @@ from .state import default_state_dir
 
 MAX_RESPONSE_BYTES = 512 * 1024
 HTTP_TIMEOUT = 30.0
+ENROLL_TIMEOUT = 120.0  # POST /enrollments: the gateway reloads the hub and confirms the login first
+# Settings an onboarding sets itself: inherited from the environment, they would change or break the
+# installed connection (e.g. CPEER_ROLE=observer on a worker, CPEER_HUB_DOMAIN on a direct hub).
+REFUSED_ENV = (
+    "CPEER_SERVER",
+    "CPEER_AGENT",
+    "CPEER_CREDENTIALS",
+    "CPEER_TLS_CA",
+    "CPEER_TLS_CERT",
+    "CPEER_TLS_KEY",
+    "CPEER_ROLE",
+    "CPEER_HUB_DOMAIN",
+    "CPEER_TASK_ROLE",
+)
+
+
+def check_environment() -> None:
+    """Refuse before the invite is spent when the environment would alter the installed config."""
+    for var in REFUSED_ENV:
+        if os.environ.get(var):
+            raise CpeerError(f"onboarding sets the connection: unset {var} in this environment first")
+
+
 CONNECT_ATTEMPTS = 12
 _PASSWORD_ALPHABET = string.ascii_letters + string.digits
 
@@ -79,7 +102,8 @@ def _request(
     target: Target, ctx: ssl.SSLContext, method: str, path: str, body: dict[str, Any] | None = None
 ) -> tuple[int, bytes]:
     """One request, no redirects followed, the response size bounded."""
-    conn = http.client.HTTPSConnection(target.host, target.port, context=ctx, timeout=HTTP_TIMEOUT)
+    timeout = ENROLL_TIMEOUT if method == "POST" else HTTP_TIMEOUT
+    conn = http.client.HTTPSConnection(target.host, target.port, context=ctx, timeout=timeout)
     try:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Accept": "application/json", "User-Agent": "context-peer-onboard"}
@@ -201,7 +225,7 @@ def _save_pending(path: Path, record: dict[str, Any]) -> None:
 
 def _load_pending(
     path: Path, token: invites.Token
-) -> tuple[Keys, dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[Keys, dict[str, Any] | None, dict[str, Any] | None, bool]:
     try:
         record = loads_strict(path.read_bytes())
         if not isinstance(record, dict) or record.get("agent") != token.agent:
@@ -210,17 +234,17 @@ def _load_pending(
         keys.tls_key_pem = (
             keys.tls_key_pem.encode() if isinstance(keys.tls_key_pem, str) else keys.tls_key_pem
         )
-        return keys, record.get("document"), record.get("descriptor")
+        return keys, record.get("document"), record.get("descriptor"), bool(record.get("posted"))
     except (OSError, ValueError, KeyError, TypeError, ValidationError):
         raise CpeerError(f"{path} (a pending enrollment) is unreadable; move it away to start over") from None
 
 
 def _pending_record(
-    token: invites.Token, keys: Keys, document: Any = None, desc: Any = None
+    token: invites.Token, keys: Keys, document: Any = None, desc: Any = None, posted: bool = False
 ) -> dict[str, Any]:
     raw = asdict(keys)
     raw["tls_key_pem"] = keys.tls_key_pem.decode()
-    return {"agent": token.agent, "keys": raw, "document": document, "descriptor": desc}
+    return {"agent": token.agent, "keys": raw, "document": document, "descriptor": desc, "posted": posted}
 
 
 def _credentials_toml(agent: str, keys: Keys) -> bytes:
@@ -253,8 +277,9 @@ def enroll(
         raise CpeerError("--ca-fingerprint does not match the fingerprint in the invite")
     pending = pending_path(token.invite_id, state_dir)
     keys = doc = desc = None
+    posted = False
     if pending.exists():
-        keys, doc, desc = _load_pending(pending, token)
+        keys, doc, desc, posted = _load_pending(pending, token)
     if doc is not None and desc is not None:  # enrolled before: install from what was kept
         return _enrolled(token, keys, doc, desc, pending)  # type: ignore[arg-type]
     ca_pem = fetch_pinned_ca(target, pin)
@@ -268,7 +293,8 @@ def enroll(
     observer = token.role == "observer"
     if keys is None:
         keys = generate_keys(token.agent, observer)
-        _save_pending(pending, _pending_record(token, keys))  # before the invite is spent
+    # Before the invite is spent. "posted": from now on the outcome may be unknown to us.
+    _save_pending(pending, _pending_record(token, keys, posted=True))
     request = {
         "invite": invite.strip(),
         "agent": token.agent,
@@ -280,6 +306,15 @@ def enroll(
     if keys.public_key:
         request["signing_key"] = keys.public_key
     status, raw = _request(target, ctx, "POST", "/enrollments", request)
+    if status == 403 and posted:
+        # An earlier attempt with these keys got no answer: the gateway may have enrolled them and
+        # the refusal may only mean the invite is spent. Keep the keys for the operator.
+        raise CpeerError(
+            f"enrollment refused (HTTP 403) after an earlier attempt got no answer: the gateway may have "
+            f"enrolled '{token.agent}' without this machine receiving its certificate. Ask the operator "
+            f"to check 'cpeer admin enrollments list', revoke it if needed and issue a new invite. "
+            f"The keys of that attempt are kept in {pending}"
+        )
     definitive = status == 500 or (status < 500 and status not in (201, 429))
     if definitive:
         # Refused, or failed and rolled back (the invite is spent either way): the keys are useless.
@@ -347,6 +382,14 @@ def install(enrolled: Enrolled, config_path: Path, force: bool = False) -> tuple
     notes: list[str] = []
     bundle.install(found, config_path.parent, force=force, report=notes)
     write(cfg, config_path)
+    if not found.observer:
+        # The local floor of a new identity starts now (near its enrollment), not at its first
+        # connection: messages sent to it meanwhile stay acceptable. An existing floor is kept.
+        from .client import CLOCK_SKEW_SECONDS
+        from .state import LocalState
+
+        retention = cfg.max_message_age_days * 86400 + 2 * CLOCK_SKEW_SECONDS
+        LocalState(cfg.require_agent(), retention_seconds=retention, skew_seconds=CLOCK_SKEW_SECONDS).close()
     if enrolled.pending is not None:  # installed: the keys live in the installed files now
         with contextlib.suppress(OSError):
             enrolled.pending.unlink()

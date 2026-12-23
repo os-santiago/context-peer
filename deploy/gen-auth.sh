@@ -70,6 +70,17 @@ if [ -s auth.conf ] && [ ! -s "$HUMAN_DIR/human.toml" ]; then
   exit 1
 fi
 umask 077
+# The onboarding gateway changes auth.conf, roles.conf and trusted_keys.toml under the exclusive
+# lock onboarding/.lock. Hold the same lock from reading those files to installing the new ones, so
+# an enrollment committed meanwhile is never overwritten by an older snapshot.
+if [ -f onboarding/.lock ]; then  # never create it here: it must stay the gateway user's file
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>>onboarding/.lock
+    flock 9
+  else
+    echo "WARNING: flock not found: stop the onboarding gateway while gen-auth.sh runs" >&2
+  fi
+fi
 mkdir -p secrets observers "$HUMAN_DIR"
 
 valid_id() {

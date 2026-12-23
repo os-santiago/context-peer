@@ -68,9 +68,12 @@ MAX_BODY_BYTES = 16 * 1024
 DRAIN_MAX_BYTES = 256 * 1024
 SOCKET_TIMEOUT = 10.0
 REQUEST_DEADLINE = 20.0  # TLS handshake, headers and body together; then the socket is shut down
+_READING = threading.local()  # the current connection's read deadline timer
 MAX_CONNECTIONS = 64
 MAX_CONNECTIONS_PER_SOURCE = 8
 PROBE_DEADLINE = 15.0  # how long the hub may take to apply a reload
+ENROLL_DEADLINE = 90.0  # an enrollment not committed by then is rolled back (the client gave up)
+RELOAD_PENDING = "reload-pending"  # in onboarding/: a reload that must still take effect
 CONFIG_TEST_COMMAND = "nats-server -t -c /dev/stdin"
 REPO_URL = "https://github.com/os-santiago/context-peer"
 DOCS = f"{REPO_URL}/blob/main/docs"
@@ -519,6 +522,8 @@ class Gateway:
     config_test: Callable[[str], None] | None = None
     # Confirms the hub loaded a new user: logs in as (user, password), raises if it cannot.
     probe: Callable[[str, str], None] | None = None
+    # Confirms the hub unloaded a rolled-back user: raises while (user, password) can still log in.
+    refused: Callable[[str, str], None] | None = None
 
     def __post_init__(self) -> None:
         self.hub_dir = Path(self.hub_dir).expanduser().absolute()
@@ -536,6 +541,8 @@ class Gateway:
             self.hub_steps = self._nats_steps
         if self.probe is None and self.cfg is not None:
             self.probe = self._login_probe
+        if self.refused is None and self.cfg is not None:
+            self.refused = self._refused_probe
 
     def check(self) -> list[str]:
         """Startup checks; returns warnings. Raises ConfigError for anything that must be fixed."""
@@ -544,6 +551,8 @@ class Gateway:
         auth = self.hub_dir / "auth.conf"
         if not auth.is_file():
             raise ConfigError(f"{auth} not found: run gen-auth.sh first")
+        if enrollment.repair_auth(self.hub_dir):
+            warnings.append("auth.conf was left incomplete by an interrupted write; restored the last one")
         text = enrollment.read_auth(self.hub_dir)
         leaf.parse_auth(text)
         enrollment.splice_in(text, "")  # it must be as gen-auth.sh writes it
@@ -572,14 +581,39 @@ class Gateway:
         startup, before serving. Returns the names removed."""
         with self.store.locked():
             names = enrollment.uncommitted(self.hub_dir)
+            if names:
+                self._mark_reload_pending()  # durable: kept until a reload ran after the removal
             for name in names:
                 log.warning("removing %s: its enrollment was interrupted before it completed", name)
                 enrollment.remove(self.hub_dir, name, identity=_placeholder(name))
                 self.store.record({"event": "rolled-back", "ts": int(time.time()), "agent": name})
-            if names:
+            if self._reload_pending():
                 assert self.reload is not None
                 self.reload()
+                self._clear_reload_pending()
         return names
+
+    # -- a reload that must still take effect (a rollback's) ----------------------------------------
+
+    def _pending_path(self) -> Path:
+        return self.hub_dir / invites.STORE_DIR / RELOAD_PENDING
+
+    def _reload_pending(self) -> bool:
+        return self._pending_path().exists()
+
+    def _mark_reload_pending(self) -> None:
+        path = self._pending_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            invites.match_dir_owner(fd, path.parent)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _clear_reload_pending(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self._pending_path().unlink()
 
     # -- routes ------------------------------------------------------------------------------------
 
@@ -655,6 +689,11 @@ class Gateway:
         if token.ca_fingerprint != self._ca_fp_hex:
             self._refuse("invite pins another CA", source, token.invite_id)
         with self.store.locked():
+            if self._reload_pending():
+                # A rolled-back user may still be loaded in the hub: no new identity until a restart
+                # of the gateway (recover) has reloaded it.
+                log.error("refusing enrollments: a rollback's reload is not confirmed; restart the gateway")
+                raise HttpError(503)
             try:
                 self.store.peek(token)
                 if token.agent in enrollment.existing_identities(self.hub_dir):
@@ -711,28 +750,42 @@ class Gateway:
             "cert_sha256": cert_sha256,
             "signing_key": req.get("signing_key"),
         }
+        deadline = time.monotonic() + ENROLL_DEADLINE
+        loaded = False
         try:
             auth_text = enrollment.candidate_auth(self.hub_dir, identity)
             assert self.config_test is not None
             self.config_test(auth_text)  # never write an auth.conf the hub would refuse
             enrollment.add(self.hub_dir, identity, cert_pem, auth_text)
             assert self.reload is not None
+            loaded = True  # from here the hub may hold the user: a rollback must unload it
             self.reload()
             assert self.probe is not None
             self.probe(agent, req["password"])  # the hub really loaded the user
             assert self.hub_steps is not None
             self.hub_steps(identity, record, audit)
             self.store.record({**audit, "ts": int(time.time()), "source": source})
+            document = self._install_document(record, agent, role, task_role, project, cert_pem)
+            if time.monotonic() > deadline:  # the client has given up: never commit what it lost
+                raise TimeoutError("enrollment deadline passed before the commit")
             enrollment.commit(self.hub_dir, identity)  # last: from now on gen-auth.sh keeps it
         except BaseException:
-            with contextlib.suppress(Exception):
-                enrollment.remove(self.hub_dir, agent, identity=identity)
-            with contextlib.suppress(Exception):
-                self.reload()  # type: ignore[misc]
+            self._roll_back(identity, req["password"], loaded)
             raise
         log.info(
             "enrolled %s as %s of %s (invite %s, certificate %s)", agent, role, project, record["id"], serial
         )
+        return document
+
+    def _install_document(
+        self,
+        record: dict[str, Any],
+        agent: str,
+        role: str,
+        task_role: str | None,
+        project: str,
+        cert_pem: bytes,
+    ) -> dict[str, Any]:
         return {
             "format": INSTALL_FORMAT,
             "version": INSTALL_VERSION,
@@ -749,6 +802,32 @@ class Gateway:
                 bundle.TRUSTED: (self.hub_dir / "trusted_keys.toml").read_text("utf-8"),
             },
         }
+
+    def _roll_back(self, identity: enrollment.Identity, password: str, loaded: bool) -> None:
+        """Remove every file of a failed enrollment and, if the hub may have loaded the user,
+        reload and confirm it can no longer log in. Until that is confirmed, a durable marker
+        keeps the gateway from enrolling anyone (recover() at the next start reloads again)."""
+        if loaded:
+            with contextlib.suppress(Exception):
+                self._mark_reload_pending()
+        with contextlib.suppress(Exception):
+            enrollment.remove(self.hub_dir, identity.name, identity=identity)
+        if not loaded:
+            return
+        try:
+            assert self.reload is not None
+            self.reload()
+            assert self.probe is not None
+            if self.refused is not None:
+                self.refused(identity.name, password)  # raises while the user can still log in
+            self._clear_reload_pending()
+        except Exception as exc:
+            log.error(
+                "the rollback of %s is not confirmed in the hub (%s): enrollments are refused until "
+                "the gateway restarts",
+                identity.name,
+                type(exc).__name__,
+            )
 
     def _nats_steps(
         self, identity: enrollment.Identity, record: dict[str, Any], audit: dict[str, Any]
@@ -768,6 +847,10 @@ class Gateway:
 
         asyncio.run(run())
 
+    def _refused_probe(self, user: str, password: str) -> None:
+        assert self.cfg is not None
+        login_refused(self.cfg, user, password)
+
     def _login_probe(self, user: str, password: str) -> None:
         """Log in to the hub as the new user (with the gateway's TLS client certificate: the
         password decides the identity), retrying while the hub applies the reload."""
@@ -780,7 +863,8 @@ def _placeholder(name: str) -> enrollment.Identity:
     return enrollment.Identity(name, "agent", "", "ed25519:", "", "developer")
 
 
-def login_probe(cfg: Config, user: str, password: str, deadline: float | None = None) -> None:
+def _try_login(cfg: Config, user: str, password: str) -> str | None:
+    """One login as (user, password) with the gateway's TLS settings: None, or why it failed."""
     import nats
 
     from .client import _build_tls
@@ -798,15 +882,32 @@ def login_probe(cfg: Config, user: str, password: str, deadline: float | None = 
         )
         await nc.close()
 
+    try:
+        asyncio.run(asyncio.wait_for(attempt(), timeout=5))
+        return None
+    except Exception as exc:  # noqa: BLE001 - the reason is returned
+        return f"{type(exc).__name__}: {exc}"
+
+
+def login_probe(cfg: Config, user: str, password: str, deadline: float | None = None) -> None:
+    """Wait until (user, password) can log in (the hub applied a reload); raise at the deadline."""
+    end = time.monotonic() + (PROBE_DEADLINE if deadline is None else deadline)
+    while _try_login(cfg, user, password) is not None:
+        if time.monotonic() >= end:
+            raise CpeerError("the hub did not load the new user (reload failed or not applied)")
+        time.sleep(0.25)
+
+
+def login_refused(cfg: Config, user: str, password: str, deadline: float | None = None) -> None:
+    """Wait until the hub refuses (user, password); raise if it still accepts it at the deadline."""
     end = time.monotonic() + (PROBE_DEADLINE if deadline is None else deadline)
     while True:
-        try:
-            asyncio.run(asyncio.wait_for(attempt(), timeout=5))
-            return
-        except Exception:
-            if time.monotonic() >= end:
-                raise CpeerError("the hub did not load the new user (reload failed or not applied)") from None
-            time.sleep(0.25)
+        why = _try_login(cfg, user, password)
+        if why is not None and "authorization violation" in why.lower():
+            return  # refused by the hub itself (not merely unreachable)
+        if time.monotonic() >= end:
+            raise CpeerError(f"the hub still accepts the rolled-back user {user}")
+        time.sleep(0.25)
 
 
 def command_config_test(argv: list[str]) -> Callable[[str], None]:
@@ -952,6 +1053,11 @@ class _Handler(BaseHTTPRequestHandler):
             if name is None:
                 raise HttpError(405 if any(p == path for _, p in ROUTES) else 404)
             body = self._body() if method == "POST" else b""
+            # Read in full: the read deadline ends here. Processing has its own (ENROLL_DEADLINE),
+            # which rolls the enrollment back instead of cutting the connection mid-transaction.
+            timer = getattr(_READING, "timer", None)
+            if timer is not None:
+                timer.cancel()
             status, data, ctype = getattr(gateway, name)(body, source)
             self._send(status, data, ctype)
         except HttpError as exc:
@@ -1047,6 +1153,7 @@ class _Server(ThreadingHTTPServer):
         timer = threading.Timer(REQUEST_DEADLINE, lambda: _shut(current[0]))
         timer.daemon = True
         timer.start()
+        _READING.timer = timer
         try:
             if self.ssl_context is None:
                 _Handler(request, client_address, self)
@@ -1066,6 +1173,7 @@ class _Server(ThreadingHTTPServer):
                     conn.close()
         finally:
             timer.cancel()
+            _READING.timer = None
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         log.info("connection from %s ended with an error", client_address[0] if client_address else "-")

@@ -1305,16 +1305,7 @@ def cmd_onboard(args: argparse.Namespace) -> int:
     from . import onboard
 
     path = Path(args.config).expanduser() if args.config else default_config_path()
-    for var in (
-        "CPEER_SERVER",
-        "CPEER_AGENT",
-        "CPEER_CREDENTIALS",
-        "CPEER_TLS_CA",
-        "CPEER_TLS_CERT",
-        "CPEER_TLS_KEY",
-    ):
-        if os.environ.get(var):
-            raise CpeerError(f"onboarding sets the connection: unset {var} in this environment first")
+    onboard.check_environment()
     invite = args.invite
     if invite == "-":
         invite = sys.stdin.readline()
@@ -1323,7 +1314,10 @@ def cmd_onboard(args: argparse.Namespace) -> int:
     for note in notes:
         print(f"note: {note}", file=sys.stderr)
     role = " (observer, read-only)" if enrolled.bundle.observer else ""
-    print(f"enrolled '{cfg.agent}'{role}; installed in {path.parent.expanduser().absolute()}, wrote {path}")
+    print(
+        f"enrolled '{cfg.agent}'{role}; installed in {path.parent.expanduser().absolute()}, wrote {path}",
+        file=sys.stderr if args.json else sys.stdout,  # with --json, stdout is the JSON document only
+    )
     if args.no_connect:
         return 0
     summary = asyncio.run(onboard.after_install(cfg))

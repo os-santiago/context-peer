@@ -721,10 +721,12 @@ async def next_tasks(
     seq, last = int(info.state.first_seq or 1), int(info.state.last_seq or 0)
     verified: list[dict[str, Any]] = []
     unverified = reads = 0
+    exhausted = False
     while seq <= last and reads < NEXT_SCAN_MAX:
         try:
             raw = await peer.js.get_msg(TASKS_STREAM, seq=seq, next=True, subject=subject)
         except js_errors.NotFoundError:
+            exhausted = True  # nothing more on this subject: the scan is complete
             break
         reads += 1
         seq = int(raw.seq) + 1
@@ -757,8 +759,10 @@ async def next_tasks(
         "claimed": claimed,
         "unverified": unverified,
         "pinned_repo": pinned,
-        "truncated": seq <= last,
-        "take_with": f"cpeer worker --role {role} --project {project} --exec CMD",
+        "truncated": not exhausted and seq <= last,
+        "take_with": f"cpeer worker --role {role} --project {project}"
+        + "".join(f" --submitter {s}" for s in sorted(allowed - {HUMAN}))
+        + " --exec CMD",
     }
 
 

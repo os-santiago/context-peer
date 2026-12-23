@@ -529,7 +529,10 @@ class Peer:
         result: dict[str, str] = {}
         for agent, ts in sorted(enrolled.items()):
             start = datetime.fromtimestamp(ts, UTC) - timedelta(seconds=CLOCK_SKEW_SECONDS)
-            result[inbox_consumer_name(agent)] = await self._create_inbox(agent, start_time=start)
+            joined = datetime.fromtimestamp(ts, UTC).isoformat()  # the client floor: the same moment
+            result[inbox_consumer_name(agent)] = await self._create_inbox(
+                agent, joined=joined, start_time=start
+            )
         return result
 
     async def _create_inbox(

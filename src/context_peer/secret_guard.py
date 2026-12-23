@@ -27,7 +27,8 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("nats-nkey-seed", re.compile(r"\bS[UOANCX][A-Z2-7]{56}\b")),
     # A one-time onboarding invite (cpeer admin invite): its id alone is enough to catch a paste.
-    ("context-peer-invite", re.compile(r"\bcpinv1\.[0-9a-f]{16}\.")),
+    # Not \b: Markdown emphasis (_cpinv1..._) puts a word character right before it.
+    ("context-peer-invite", re.compile(r"(?<![A-Za-z0-9])cpinv1\.[0-9a-f]{16}\.")),
     ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
     ("kubeconfig-client-key-data", re.compile(r"client-key-data\s*:\s*\S+")),
     (

@@ -643,6 +643,11 @@ async def test_next_task_lists_verified_unclaimed_tasks_and_takes_nothing(factor
     assert [t["id"] for t in found["open"]] == [second["id"]]
     assert found["next"]["issue"] == issue(32) and found["next"]["from"] == boss.cfg.agent
     assert found["claimed"] == 1 and found["unverified"] == 2 and found["open_count"] == 1
+    # An auditor task follows the last developer task: the scan still ends complete.
+    assert found["truncated"] is False
+    # The suggested command keeps the submitters the listing trusted, or the worker would refuse it.
+    assert f"--submitter {boss.cfg.agent}" in found["take_with"]
+    assert "--submitter" not in (await tasks.next_tasks(reader, p, "auditor"))["take_with"]
     assert reader.rejected  # the junk and the untrusted task were seen and counted
     assert first["id"] not in [t["id"] for t in found["open"]]
     assert await stored(boss, p) == before  # read by sequence, never pulled
