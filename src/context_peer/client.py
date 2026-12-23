@@ -37,7 +37,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -510,7 +510,35 @@ class Peer:
             )
         )
 
-    async def _create_inbox(self, agent: str, start_seq: int | None = None, joined: str | None = None) -> str:
+    async def inbox_status(self) -> str:
+        """'ready', or why this agent's inbox is not there yet (the operator creates inboxes)."""
+        name = inbox_consumer_name(self.cfg.require_agent())
+        try:
+            await self.js.consumer_info(STREAM, name)
+            return "ready"
+        except js_errors.NotFoundError:
+            return (
+                "pending: the operator creates it (cpeer admin enrollments provision); messages sent "
+                "to you meanwhile are delivered once it exists"
+            )
+
+    async def provision_enrolled(self, enrolled: dict[str, float]) -> dict[str, str]:
+        """Operator: the inbox of each enrolled agent (name -> enrollment time) that has none yet,
+        starting at its enrollment time so nothing sent to it meanwhile is missed."""
+        self._require_writer("provision inboxes")
+        result: dict[str, str] = {}
+        for agent, ts in sorted(enrolled.items()):
+            start = datetime.fromtimestamp(ts, UTC) - timedelta(seconds=CLOCK_SKEW_SECONDS)
+            result[inbox_consumer_name(agent)] = await self._create_inbox(agent, start_time=start)
+        return result
+
+    async def _create_inbox(
+        self,
+        agent: str,
+        start_seq: int | None = None,
+        joined: str | None = None,
+        start_time: datetime | None = None,
+    ) -> str:
         name = inbox_consumer_name(agent)
         try:
             await self._admin(self.js.consumer_info(STREAM, name), name)
@@ -522,8 +550,15 @@ class Peer:
             description=f"inbox cursor for {agent}",
             # A new inbox starts at new messages: older ones would be refused by the client's
             # local floor anyway, and replaying the whole stream only costs time.
-            deliver_policy=api.DeliverPolicy.BY_START_SEQUENCE if start_seq else api.DeliverPolicy.NEW,
+            deliver_policy=(
+                api.DeliverPolicy.BY_START_SEQUENCE
+                if start_seq
+                else api.DeliverPolicy.BY_START_TIME
+                if start_time
+                else api.DeliverPolicy.NEW
+            ),
             opt_start_seq=start_seq,
+            opt_start_time=start_time,
             ack_policy=api.AckPolicy.EXPLICIT,
             ack_wait=INBOX_ACK_WAIT,
             # A delivery whose processing keeps failing is retried with backoff and then dropped,

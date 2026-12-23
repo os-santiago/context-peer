@@ -1,0 +1,11 @@
+# Started only by cpeer-hub-reload.path. Takes no input from the gateway: the trigger file's content
+# is never read. The gateway confirms by a login as the new user that the reload took effect.
+[Unit]
+Description=context-peer: reload the hub's users (SIGHUP to nats-server)
+# A burst of enrollments (each reloads once, twice on a rollback) stays under this limit.
+StartLimitIntervalSec=60
+StartLimitBurst=30
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman kill --signal HUP cpeer-hub

@@ -37,8 +37,9 @@
 #                                 records ($KV.CPEER_DONE.<project>.<role>.>, write-once);
 #     --submitter NAME:PROJECT    NAME may submit tasks for PROJECT (human may for every project).
 #     --gateway NAME              NAME is the onboarding gateway's identity (cpeer gateway): it may
-#                                 create inbox consumers and write its signed enrollment audit
-#                                 entries ($KV.CPEER_LOG.<project>.enrollment.*.*.NAME).
+#                                 only write its signed enrollment audit entries
+#                                 ($KV.CPEER_LOG.<project>.enrollment.*.*.NAME). No messages, no
+#                                 consumers: human creates enrolled agents' inboxes.
 #   To revoke a grant, delete its line from roles.conf and rerun. Workers still verify every task's
 #   signature and submitter: these permissions are defence in depth, not identity.
 # * Enrolled identities (cpeer gateway, docs/onboarding.md): enrolled/NAME.toml holds the bcrypt hash
@@ -288,6 +289,10 @@ user_block() {
     esac
   fi
   printf '%s = "ed25519:%s"\n' "$u" "$pub" >> "$trusted"
+  if is_gateway "$u"; then
+    gateway_block "$u" "$hash"
+    return 0
+  fi
   legacy_allow=""
   [ -z "$legacy_subjects" ] || legacy_allow=" \"cpeer.msg.*.*.$u\","
   queue_allow=$(queue_grants "$u")
@@ -318,15 +323,39 @@ user_block() {
 CONF
 }
 
+is_gateway() {
+  printf '%s\n' "$grants" | grep -qx "gateway $1"
+}
+
+gateway_block() {
+  # The onboarding gateway (cpeer gateway): it may only write its own signed enrollment audit
+  # entries. No messages, no consumers (a consumer can deliver anything to any subject), no
+  # context, presence or claims: it reads nothing but the log bucket's stream info.
+  cat <<CONF
+    {
+      user: "$1"
+      password: "$2"
+      allowed_connection_types: ["STANDARD"]
+      permissions: {
+        publish: {
+          allow: [
+            "\$JS.API.INFO", "\$JS.API.STREAM.INFO.KV_CPEER_LOG",
+            "\$KV.CPEER_LOG.*.enrollment.*.*.$1"
+          ]
+        }
+        subscribe: { allow: ["_INBOX_$1.>"] }
+      }
+    }
+CONF
+}
+
 queue_grants() {
   # Extra allow-list entries of user $1 from its work-queue grants (each starts with a comma).
   [ -n "$grants" ] || return 0
   printf '%s\n' "$grants" | while read -r kind name project role; do
     [ "$name" = "$1" ] || continue
     if [ "$kind" = gateway ]; then
-      # The onboarding gateway: create inbox consumers, write its own enrollment audit entries.
-      printf ',\n            "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",'
-      printf '\n            "$KV.CPEER_LOG.*.enrollment.*.*.%s"' "$1"
+      continue  # its own block (gateway_block)
     elif [ "$kind" = worker ]; then
       c="tasks-$project-$role"
       printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_TASKS.%s", "$JS.API.CONSUMER.MSG.NEXT.CPEER_TASKS.%s",' "$c" "$c"
@@ -372,6 +401,7 @@ PY
 # NATS wildcards match whole tokens only. Enumerate inboxes so replication consumers stay private.
 observer_inboxes() {
   for identity in human $agents; do
+    ! is_gateway "$identity" || continue  # no inbox
     printf ',\n            "$JS.API.CONSUMER.INFO.CPEER_MSG.inbox-%s"' "$identity"
   done
 }
@@ -455,6 +485,13 @@ done
 if [ -s auth.conf ] && [ -n "$legacy_subjects" ]; then
   echo "WARNING: regenerating with format-1 publish rights. Migrated hubs must use --no-legacy-subjects." >&2
 fi
+keep_owner() {
+  # A replaced file keeps its owner (the gateway's own user may own the files it changes). Only
+  # root can give a file away; elsewhere, and without GNU chown, this is a no-op.
+  [ -e "$2" ] && [ "$(id -u)" = 0 ] || return 0
+  chown --reference="$2" "$1" 2>/dev/null || true
+}
+
 tmp="auth.conf.tmp"
 trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
 {
@@ -477,6 +514,7 @@ trap 'rm -f "$tmp" "$trusted" roles.conf.tmp' EXIT
   echo "  ]"
   echo "}"
 } > "$tmp"
+keep_owner "$tmp" auth.conf
 mv "$tmp" auth.conf
 if [ -n "$grants" ] || [ -f roles.conf ]; then
   { echo "# Work-queue grants for gen-auth.sh (not secret). One per line:"
@@ -484,9 +522,11 @@ if [ -n "$grants" ] || [ -f roles.conf ]; then
     [ -z "$grants" ] || printf '%s\n' "$grants"
   } > roles.conf.tmp
   chmod 644 roles.conf.tmp
+  keep_owner roles.conf.tmp roles.conf
   mv roles.conf.tmp roles.conf
 fi
 chmod 644 "$trusted"
+keep_owner "$trusted" trusted_keys.toml
 mv "$trusted" trusted_keys.toml
 chmod 600 auth.conf "$HUMAN_DIR/human.toml"
 for f in secrets/*.toml enrolled/*.toml; do [ ! -e "$f" ] || chmod 600 "$f"; done  # none on an observer-only hub

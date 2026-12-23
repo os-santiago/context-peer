@@ -136,10 +136,21 @@ def check_repo(value: str) -> str:
     return value
 
 
+def match_dir_owner(fd: int, directory: Path) -> None:
+    """Run as root (an operator's ``sudo cpeer admin ...``), give a new file the owner of its
+    directory, so the unprivileged gateway user owning that directory can still use it."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    st = os.stat(directory)
+    if st.st_uid != 0:
+        os.fchown(fd, st.st_uid, st.st_gid)
+
+
 def _write_atomic(path: Path, data: str) -> None:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        match_dir_owner(fd, path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(data)
             fh.flush()
@@ -174,6 +185,7 @@ class InviteStore:
         with _THREAD_LOCK:
             fd = os.open(self.dir / LOCK_FILE, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
+                match_dir_owner(fd, self.dir)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 yield
             finally:
@@ -325,6 +337,7 @@ class InviteStore:
         """Append one audit entry (call with locked() held). Never holds secret material."""
         path = self.dir / LEDGER_FILE
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        match_dir_owner(fd, self.dir)
         with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, sort_keys=True) + "\n")
             fh.flush()

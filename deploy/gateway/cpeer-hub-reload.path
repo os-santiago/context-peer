@@ -1,0 +1,12 @@
+# Reloads the hub when the onboarding gateway asks (docs/onboarding.md): the gateway, which has no
+# privilege, touches HUB_DIR/onboarding/reload-request; this root unit runs the one fixed command
+# in cpeer-hub-reload.service. Replace HUB_DIR.
+[Unit]
+Description=context-peer: reload the hub's users when the onboarding gateway asks
+
+[Path]
+PathChanged=HUB_DIR/onboarding/reload-request
+Unit=cpeer-hub-reload.service
+
+[Install]
+WantedBy=multi-user.target

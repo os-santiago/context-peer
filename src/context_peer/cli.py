@@ -1208,6 +1208,34 @@ def cmd_invite(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_enrollments_provision(args: argparse.Namespace, cfg: Config) -> int:
+    """cpeer admin enrollments provision: as human, the inboxes of enrolled agents (the gateway's
+    own identity may not create consumers)."""
+    from . import enrollment, invites
+
+    hub_dir = _hub_dir(args)
+    when: dict[str, float] = {}
+    for e in invites.InviteStore(hub_dir).ledger():
+        if e.get("event") == "enrollment" and e.get("role") != "observer":
+            when[e["agent"]] = float(e.get("ts", 0))
+    agents: dict[str, float] = {}
+    for path in sorted((hub_dir / enrollment.ENROLLED_DIR).glob("*.toml")):
+        identity = enrollment.read_identity(hub_dir, path.stem)
+        if identity is not None and identity.kind == "agent":
+            agents[identity.name] = when.get(identity.name, path.stat().st_mtime)
+    if not agents:
+        print("no enrolled agents")
+        return 0
+
+    async def run() -> dict[str, str]:
+        async with Peer(cfg) as peer:
+            return await peer.provision_enrolled(agents)
+
+    for name, status in asyncio.run(run()).items():
+        print(f"{name}: {status}")
+    return 0
+
+
 def cmd_gateway(args: argparse.Namespace) -> int:
     from . import gateway
 
@@ -1221,9 +1249,18 @@ def cmd_gateway(args: argparse.Namespace) -> int:
         reload = gateway.signal_reload(args.reload_pid)
     else:
         reload = gateway.command_reload(gateway.parse_reload_command(args.reload_command))
-    gw = gateway.Gateway(hub_dir, args.hub_url, cfg=cfg, reload=reload, cert_days=args.cert_days)
+    gw = gateway.Gateway(
+        hub_dir,
+        args.hub_url,
+        cfg=cfg,
+        reload=reload,
+        cert_days=args.cert_days,
+        config_test=gateway.command_config_test(gateway.parse_reload_command(args.config_test_command)),
+    )
     for w in gw.check():
         print(f"warning: {w}", file=sys.stderr)
+    for name in gw.recover():
+        print(f"removed the interrupted enrollment of '{name}'", file=sys.stderr)
     ctx = gateway.server_context(
         hub_dir,
         Path(args.tls_cert).expanduser() if args.tls_cert else None,
@@ -1531,6 +1568,10 @@ def build_parser() -> argparse.ArgumentParser:
     h = esub.add_parser("list", help="the local audit of enrollments, refusals and revocations")
     h.add_argument("--hub-dir", default=".")
     h.add_argument("--json", action="store_true")
+    h = esub.add_parser(
+        "provision", help="as human: create the inbox of every enrolled agent that has none (connects)"
+    )
+    h.add_argument("--hub-dir", default=".")
     h = esub.add_parser("revoke", help="remove an enrolled identity: hub user, pinned key, grant")
     h.add_argument("agent")
     h.add_argument("--hub-dir", default=".")
@@ -1765,7 +1806,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--listen", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
     s.add_argument("--port", type=int, default=4223, help="HTTPS port (default 4223)")
     s.add_argument(
-        "--cert-days", type=int, default=90, help="client certificate lifetime in days (default 90)"
+        "--cert-days", type=int, default=30, help="client certificate lifetime in days (default 30)"
+    )
+    s.add_argument(
+        "--config-test-command",
+        default="nats-server -t -c /dev/stdin",
+        help="checks each new auth.conf, given on stdin, before it is written (default: %(default)s)",
     )
     s.add_argument("--tls-cert", help="the gateway's certificate (default HUB_DIR/tls/server-cert.pem)")
     s.add_argument("--tls-key", help="its key (default HUB_DIR/tls/server-key.pem)")
@@ -1836,6 +1882,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bundle(args)
         if args.command == "admin" and args.admin_cmd == "leaf":
             return cmd_leaf(args)
+        if (
+            args.command == "admin"
+            and args.admin_cmd == "enrollments"
+            and args.enrollments_cmd == "provision"
+        ):
+            return cmd_enrollments_provision(
+                args, load(Path(args.config).expanduser() if args.config else None)
+            )
         if args.command == "admin" and args.admin_cmd in ("invite", "invites", "enrollments"):
             return cmd_invite(args)
         if args.command == "onboard":

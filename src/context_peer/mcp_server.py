@@ -242,7 +242,8 @@ def build_server(cfg: Config) -> MCPServer:
             "gateway (https://HOST:4223), invite the token. Pins the hub CA from the invite, generates every "
             "private key locally (none is sent), enrolls, installs the config, connects, publishes presence "
             "and returns the project context and environment, the role's open tasks and the live claims. "
-            "The invite is spent by this call; never send it anywhere else." + UNTRUSTED
+            "The invite is spent by this call; never send it anywhere else. Refused when this machine "
+            "already has a context-peer config (an identity is never replaced from here)." + UNTRUSTED
         )
     )
     async def cpeer_onboard(url: str, invite: str, ca_fingerprint: str | None = None) -> dict[str, Any]:
@@ -253,8 +254,11 @@ def build_server(cfg: Config) -> MCPServer:
         from .config import default_config_path
 
         last_warning[0] = None
+        path = default_config_path()
+        if path.exists() or cfg.agent:
+            # Replacing the identity an operator configured is a human decision (cpeer onboard --force).
+            raise ToolError(f"{path} already exists: this MCP server already has an identity")
         try:
-            path = default_config_path()
             enrolled = await asyncio.to_thread(onboard.enroll, url, invite, ca_fingerprint)
             new_cfg, _ = await asyncio.to_thread(onboard.install, enrolled, path)
             for f in fields(new_cfg):  # the other tools use the new identity from now on
@@ -269,13 +273,12 @@ def build_server(cfg: Config) -> MCPServer:
         description=(
             "Find work: the oldest verified task of the work queue that nobody has claimed, for a role "
             "(developer, reviewer or auditor; default: the role this agent was enrolled for) and project. "
-            "Read-only: it takes nothing. Take the task with 'cpeer worker' (atomic pull) or claim its issue "
-            "explicitly; claims stay atomic." + UNTRUSTED
+            "Read-only: it takes nothing. Only tasks signed by the human operator count. Take the task with "
+            "'cpeer worker' (atomic pull) or claim its issue explicitly; claims stay atomic." + UNTRUSTED
         )
     )
-    async def cpeer_next_task(
-        role: TaskRole | None = None, project: str | None = None, submitters: list[str] | None = None
-    ) -> dict[str, Any]:
+    async def cpeer_next_task(role: TaskRole | None = None, project: str | None = None) -> dict[str, Any]:
+        # No submitters parameter: the model must never widen the set of trusted signers.
         from . import tasks
 
         proj = project_or_default(project)
@@ -284,7 +287,7 @@ def build_server(cfg: Config) -> MCPServer:
             raise ToolError(
                 "no role given and none configured (task_role): pass developer, reviewer or auditor"
             )
-        return read_result(await run(lambda p: tasks.next_tasks(p, proj, chosen, set(submitters or ()))))
+        return read_result(await run(lambda p: tasks.next_tasks(p, proj, chosen)))
 
     if cfg.observer:
         # The hub refuses these for an observer anyway (and Peer refuses before connecting); not

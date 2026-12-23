@@ -6,16 +6,22 @@
   and ``GET /ca.pem``. Nothing there is secret or specific to an agent;
 * ``POST /enrollments``: an agent redeems a one-time invite (``cpeer admin invite``) with a public
   Ed25519 signing key, a TLS CSR and the bcrypt input of a hub password it chose. The gateway signs
-  the CSR with the hub CA, adds the hub user and the pinned key, reloads the hub, creates the
-  inbox consumer, writes a signed audit entry and returns the install document: the same content
-  as an onboarding bundle minus every private key (they never leave the agent).
+  the CSR with the hub CA, checks the new auth.conf with ``nats-server -t``, adds the hub user and
+  the pinned key, reloads the hub, confirms the new user can log in, writes a signed audit entry
+  and returns the install document: the same content as an onboarding bundle minus every private
+  key (they never leave the agent). Any failure rolls every step back.
+
+The gateway's own hub identity may only write its enrollment audit entries: it creates no
+consumers and reads no messages. The operator creates the inbox of an enrolled agent
+(``cpeer admin enrollments provision``).
 
 No unauthenticated path creates an identity: the invite is the only authority. Every refusal of an
 enrollment gets the same fixed answer, so it never tells whether an agent id exists. The token is
 never logged; the invite store keeps only a hash of its secret.
 
 This process holds the CA key and writes the hub's auth.conf: it is a high-value process. Run it
-on the hub host only, as the user that owns the hub directory, and keep ``pki/ca-key.pem`` mode 600.
+on the hub host only, as a dedicated unprivileged user that can write only the files it changes
+(deploy/compose.yaml, deploy/gateway/cpeer-gateway.service), and keep ``pki/ca-key.pem`` mode 600.
 """
 
 from __future__ import annotations
@@ -61,7 +67,11 @@ INSTALL_VERSION = 1
 MAX_BODY_BYTES = 16 * 1024
 DRAIN_MAX_BYTES = 256 * 1024
 SOCKET_TIMEOUT = 10.0
+REQUEST_DEADLINE = 20.0  # TLS handshake, headers and body together; then the socket is shut down
 MAX_CONNECTIONS = 64
+MAX_CONNECTIONS_PER_SOURCE = 8
+PROBE_DEADLINE = 15.0  # how long the hub may take to apply a reload
+CONFIG_TEST_COMMAND = "nats-server -t -c /dev/stdin"
 REPO_URL = "https://github.com/os-santiago/context-peer"
 DOCS = f"{REPO_URL}/blob/main/docs"
 
@@ -505,6 +515,10 @@ class Gateway:
     limits: Limits = field(default_factory=Limits)
     hub_steps: Callable[[enrollment.Identity, dict[str, Any], dict[str, Any]], None] | None = None
     hasher: Callable[[str], str] = leaf._bcrypt  # noqa: SLF001 - same hashing as gen-auth.sh
+    # Validates a candidate auth.conf before it is written (config_test_command: nats-server -t).
+    config_test: Callable[[str], None] | None = None
+    # Confirms the hub loaded a new user: logs in as (user, password), raises if it cannot.
+    probe: Callable[[str, str], None] | None = None
 
     def __post_init__(self) -> None:
         self.hub_dir = Path(self.hub_dir).expanduser().absolute()
@@ -520,6 +534,8 @@ class Gateway:
         self._descriptor = json.dumps(descriptor(self.hub_url, self.ca_fp), indent=2).encode()
         if self.hub_steps is None:
             self.hub_steps = self._nats_steps
+        if self.probe is None and self.cfg is not None:
+            self.probe = self._login_probe
 
     def check(self) -> list[str]:
         """Startup checks; returns warnings. Raises ConfigError for anything that must be fixed."""
@@ -528,11 +544,16 @@ class Gateway:
         auth = self.hub_dir / "auth.conf"
         if not auth.is_file():
             raise ConfigError(f"{auth} not found: run gen-auth.sh first")
-        text = auth.read_text("utf-8")
+        text = enrollment.read_auth(self.hub_dir)
         leaf.parse_auth(text)
         enrollment.splice_in(text, "")  # it must be as gen-auth.sh writes it
         if self.reload is None:
             raise ConfigError("the gateway needs --reload-command to make the hub load new users")
+        if self.config_test is None:
+            raise ConfigError("the gateway needs nats-server (--config-test-command) to check auth.conf")
+        if self.probe is None:
+            raise ConfigError("the gateway needs its hub identity to confirm that reloads took effect")
+        self.config_test(text)
         if self.cfg is None or self.hub_steps != self._nats_steps:
             return warnings
         agent = self.cfg.require_agent()
@@ -545,6 +566,20 @@ class Gateway:
                 "and reload the hub"
             )
         return warnings
+
+    def recover(self) -> list[str]:
+        """Remove enrollments a crash interrupted before their commit record, and reload. Run at
+        startup, before serving. Returns the names removed."""
+        with self.store.locked():
+            names = enrollment.uncommitted(self.hub_dir)
+            for name in names:
+                log.warning("removing %s: its enrollment was interrupted before it completed", name)
+                enrollment.remove(self.hub_dir, name, identity=_placeholder(name))
+                self.store.record({"event": "rolled-back", "ts": int(time.time()), "agent": name})
+            if names:
+                assert self.reload is not None
+                self.reload()
+        return names
 
     # -- routes ------------------------------------------------------------------------------------
 
@@ -676,19 +711,25 @@ class Gateway:
             "cert_sha256": cert_sha256,
             "signing_key": req.get("signing_key"),
         }
-        enrollment.add(self.hub_dir, identity, cert_pem)
         try:
+            auth_text = enrollment.candidate_auth(self.hub_dir, identity)
+            assert self.config_test is not None
+            self.config_test(auth_text)  # never write an auth.conf the hub would refuse
+            enrollment.add(self.hub_dir, identity, cert_pem, auth_text)
             assert self.reload is not None
             self.reload()
+            assert self.probe is not None
+            self.probe(agent, req["password"])  # the hub really loaded the user
             assert self.hub_steps is not None
             self.hub_steps(identity, record, audit)
+            self.store.record({**audit, "ts": int(time.time()), "source": source})
+            enrollment.commit(self.hub_dir, identity)  # last: from now on gen-auth.sh keeps it
         except BaseException:
             with contextlib.suppress(Exception):
-                enrollment.remove(self.hub_dir, agent)
+                enrollment.remove(self.hub_dir, agent, identity=identity)
             with contextlib.suppress(Exception):
                 self.reload()  # type: ignore[misc]
             raise
-        self.store.record({**audit, "ts": int(time.time()), "source": source})
         log.info(
             "enrolled %s as %s of %s (invite %s, certificate %s)", agent, role, project, record["id"], serial
         )
@@ -712,15 +753,13 @@ class Gateway:
     def _nats_steps(
         self, identity: enrollment.Identity, record: dict[str, Any], audit: dict[str, Any]
     ) -> None:
-        """As the gateway identity: the agent's inbox consumer, then the signed audit entry."""
+        """As the gateway identity: the signed audit entry (the only hub write it is allowed)."""
         from .client import Peer, _key_timestamp
 
         assert self.cfg is not None
 
         async def run() -> None:
             async with Peer(self.cfg) as peer:
-                if identity.kind == "agent":
-                    await peer._create_inbox(identity.name)  # noqa: SLF001
                 me = self.cfg.require_agent()
                 text = json.dumps(audit, sort_keys=True)
                 await peer._append_new(  # noqa: SLF001
@@ -728,6 +767,64 @@ class Gateway:
                 )
 
         asyncio.run(run())
+
+    def _login_probe(self, user: str, password: str) -> None:
+        """Log in to the hub as the new user (with the gateway's TLS client certificate: the
+        password decides the identity), retrying while the hub applies the reload."""
+        assert self.cfg is not None
+        login_probe(self.cfg, user, password)
+
+
+def _placeholder(name: str) -> enrollment.Identity:
+    """For removing an uncommitted enrollment: every optional file is tried."""
+    return enrollment.Identity(name, "agent", "", "ed25519:", "", "developer")
+
+
+def login_probe(cfg: Config, user: str, password: str, deadline: float | None = None) -> None:
+    import nats
+
+    from .client import _build_tls
+
+    async def attempt() -> None:
+        nc = await nats.connect(
+            servers=[cfg.server],
+            user=user,
+            password=password,
+            tls=_build_tls(cfg),
+            connect_timeout=3,
+            allow_reconnect=False,
+            max_reconnect_attempts=1,
+            name="cpeer-gateway-probe",
+        )
+        await nc.close()
+
+    end = time.monotonic() + (PROBE_DEADLINE if deadline is None else deadline)
+    while True:
+        try:
+            asyncio.run(asyncio.wait_for(attempt(), timeout=5))
+            return
+        except Exception:
+            if time.monotonic() >= end:
+                raise CpeerError("the hub did not load the new user (reload failed or not applied)") from None
+            time.sleep(0.25)
+
+
+def command_config_test(argv: list[str]) -> Callable[[str], None]:
+    """Checks a candidate auth.conf on stdin with the operator's fixed command (nats-server -t)."""
+    if not argv:
+        raise ConfigError("--config-test-command is empty")
+
+    def run(text: str) -> None:
+        try:
+            out = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=60)  # noqa: S603
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ConfigError(
+                f"cannot run the auth.conf check ({type(exc).__name__}): install nats-server"
+            ) from None
+        if out.returncode != 0:
+            raise CpeerError(f"nats-server refused the new auth.conf (exit {out.returncode})")
+
+    return run
 
 
 def command_reload(argv: list[str]) -> Callable[[], None]:
@@ -785,8 +882,19 @@ class _Handler(BaseHTTPRequestHandler):
     sys_version = ""
     server: _Server
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Method, path without its query string (it may carry anything a client sent) and status.
+        log.info(
+            "%s %s %s %s",
+            self.client_address[0],
+            textsafe.neutralize(str(getattr(self, "command", None) or "-"), multiline=False)[:16],
+            textsafe.neutralize(_path_only(getattr(self, "path", "") or "-"), multiline=False)[:200],
+            code,
+        )
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        log.info("%s %s", self.client_address[0], textsafe.neutralize(format % args, multiline=False))
+        # Only reached for protocol errors; the request line is never part of the message.
+        log.info("%s request refused", self.client_address[0])
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         self._send(
@@ -837,7 +945,9 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if not gateway.source_limiter.allow(source):
                 raise HttpError(429, retry_after=60)
-            path = self.path
+            path = _path_only(self.path)
+            if path != self.path:  # no route takes a query string or a fragment
+                raise HttpError(404)
             name = ROUTES.get((method, path))
             if name is None:
                 raise HttpError(405 if any(p == path for _, p in ROUTES) else 404)
@@ -850,7 +960,7 @@ class _Handler(BaseHTTPRequestHandler):
             log.error(
                 "internal error on %s %s: %s",
                 method,
-                textsafe.neutralize(self.path, multiline=False),
+                textsafe.neutralize(_path_only(self.path), multiline=False)[:200],
                 type(exc).__name__,
             )
             self._send(500, json.dumps({"error": ERRORS[500]}).encode())
@@ -871,6 +981,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch("PATCH")
 
 
+def _path_only(target: str) -> str:
+    """A request target without its query string and fragment (never logged)."""
+    return target.split("?", 1)[0].split("#", 1)[0]
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -880,18 +995,40 @@ class _Server(ThreadingHTTPServer):
         self.gateway = gateway
         self.ssl_context = ssl_context
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._per_source: collections.Counter[str] = collections.Counter()
+        self._per_source_lock = threading.Lock()
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, _Handler)
 
+    def _source_slot(self, source: str) -> bool:
+        with self._per_source_lock:
+            if self._per_source[source] >= MAX_CONNECTIONS_PER_SOURCE:
+                return False
+            self._per_source[source] += 1
+            return True
+
+    def _source_release(self, source: str) -> None:
+        with self._per_source_lock:
+            self._per_source[source] -= 1
+            if self._per_source[source] <= 0:
+                del self._per_source[source]
+
     def process_request(self, request: Any, client_address: Any) -> None:
+        # Both caps apply on accept, before the TLS handshake and before any header is read.
+        source = client_address[0]
+        if not self._source_slot(source):  # one source holding many connections: drop this one
+            self.shutdown_request(request)
+            return
         if not self._slots.acquire(blocking=False):  # too many open connections: drop this one
+            self._source_release(source)
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._slots.release()
+            self._source_release(source)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -899,26 +1036,44 @@ class _Server(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+            self._source_release(client_address[0])
 
     def finish_request(self, request: Any, client_address: Any) -> None:
         # The TLS handshake runs here, in the connection's own thread and under its timeout, so a slow
-        # or silent client never blocks the accept loop.
+        # or silent client never blocks the accept loop. A client trickling bytes resets the per-read
+        # timeout, so the whole exchange also has a deadline: then the socket is shut down.
         request.settimeout(SOCKET_TIMEOUT)
-        if self.ssl_context is None:
-            _Handler(request, client_address, self)
-            return
+        current = [request]  # wrap_socket detaches the plain socket: shut down whichever is live
+        timer = threading.Timer(REQUEST_DEADLINE, lambda: _shut(current[0]))
+        timer.daemon = True
+        timer.start()
         try:
-            conn = self.ssl_context.wrap_socket(request, server_side=True)
-        except (OSError, ssl.SSLError):
-            return
-        try:
-            _Handler(conn, client_address, self)
+            if self.ssl_context is None:
+                _Handler(request, client_address, self)
+                return
+            try:
+                conn = self.ssl_context.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+                current[0] = conn
+                conn.do_handshake()
+            except (OSError, ssl.SSLError):
+                with contextlib.suppress(OSError):
+                    current[0].close()
+                return
+            try:
+                _Handler(conn, client_address, self)
+            finally:
+                with contextlib.suppress(OSError):
+                    conn.close()
         finally:
-            with contextlib.suppress(OSError):
-                conn.close()
+            timer.cancel()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         log.info("connection from %s ended with an error", client_address[0] if client_address else "-")
+
+
+def _shut(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 def server_context(hub_dir: Path, cert: Path | None = None, key: Path | None = None) -> ssl.SSLContext:

@@ -50,10 +50,19 @@ class Recorder:
     def __init__(self, fail: bool = False):
         self.reloads = 0
         self.steps: list[tuple] = []
+        self.tested: list[str] = []
+        self.probes: list[tuple[str, str]] = []
         self.fail = fail
 
     def reload(self) -> None:
         self.reloads += 1
+
+    def config_test(self, text: str) -> None:
+        leaf.parse_auth(text)  # stands in for nats-server -t
+        self.tested.append(text)
+
+    def probe(self, user: str, password: str) -> None:
+        self.probes.append((user, password))
 
     def hub_steps(self, identity, record, audit) -> None:
         self.steps.append((identity, record, audit))
@@ -68,6 +77,8 @@ def make_gateway(hub: Path, rec: Recorder | None = None, **limits) -> gateway.Ga
         "tls://127.0.0.1:4222",
         reload=rec.reload,
         hub_steps=rec.hub_steps,
+        config_test=rec.config_test,
+        probe=rec.probe,
         hasher=fake_bcrypt,
         limits=gateway.Limits(**limits),
     )
@@ -283,15 +294,15 @@ def test_an_observer_enrolls_without_a_signing_key(hub, tmp_path):
 # -- refusals ---------------------------------------------------------------------------------------
 
 
-def test_a_replayed_invite_is_refused(hub):
+def test_a_replayed_invite_is_refused(hub, tmp_path):
     gw = make_gateway(hub)
     token, _ = invite(hub, "once")
     with running(gw) as url:
         onboard.enroll(url, token.encode())
         req, _ = request_for(token)
         assert post_json(url, hub, req) == (403, REFUSED)
-        with pytest.raises(CpeerError, match="HTTP 403"):
-            onboard.enroll(url, token.encode())
+        with pytest.raises(CpeerError, match="HTTP 403"):  # from another machine (state)
+            onboard.enroll(url, token.encode(), state_dir=tmp_path / "elsewhere")
     assert gw.recorder.reloads == 1
 
 
@@ -452,6 +463,249 @@ def test_a_failure_after_the_invite_is_spent_rolls_everything_back(hub):
     assert rec.reloads == 2  # once with the new user, once after removing it
 
 
+def _boom(*args, **kwargs):
+    raise OSError("injected failure")
+
+
+def _snapshot(hub: Path) -> dict[str, str]:
+    files = ["auth.conf", "trusted_keys.toml", "roles.conf"]
+    return {f: (hub / f).read_text() for f in files}
+
+
+# Every step of an enrollment after the invite is spent, in order. A failure at any of them leaves
+# nothing that works now or after a later gen-auth.sh run.
+FAILURE_POINTS = [
+    ("config_test", None),
+    ("certificate", (enrollment, "_write_atomic")),
+    ("grant", (enrollment, "_set_grant")),
+    ("pinned key", (enrollment, "_set_trusted")),
+    ("auth.conf", (enrollment, "_rewrite_in_place")),
+    ("reload", None),
+    ("probe", None),
+    ("hub_steps", None),
+    ("audit record", (invites.InviteStore, "record")),
+    ("commit", (enrollment, "commit")),
+]
+
+
+@needs_scripts
+@pytest.mark.parametrize("point", [name for name, _ in FAILURE_POINTS])
+def test_a_failure_at_any_step_leaves_nothing_even_after_gen_auth_reruns(hub, monkeypatch, point):
+    from .gatewayhub import run_script
+
+    before = _snapshot(hub)
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    target = dict(FAILURE_POINTS)[point]
+    if target is not None:
+        monkeypatch.setattr(*target, _boom)
+    elif point == "reload":
+        calls = iter([_boom, lambda: None])
+        gw.reload = lambda: next(calls)()
+    else:
+        setattr(gw, point, _boom)
+    token, record = invite(hub, "unlucky")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError) as caught:
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    monkeypatch.undo()
+    assert caught.value.status == 500
+    assert status_of(hub, record["id"]) == "failed"
+    assert _snapshot(hub) == before
+    assert not (hub / "enrolled" / "unlucky.toml").exists()
+    assert not (hub / "pki" / "enrolled" / "unlucky-cert.pem").exists()
+    assert "unlucky" not in enrollment.existing_identities(hub)
+    # The operator reruns gen-auth.sh: nothing of the failed enrollment comes back.
+    run_script(hub, "gen-auth.sh", "claude", "gw")
+    assert "unlucky" not in leaf.parse_auth((hub / "auth.conf").read_text())
+    assert "unlucky" not in tomllib.loads((hub / "trusted_keys.toml").read_text())
+    assert "unlucky" not in (hub / "roles.conf").read_text()
+    # The id is free again for a new invite.
+    invite(hub, "unlucky")
+
+
+@needs_scripts
+@pytest.mark.parametrize("point", ["reload", "probe", "hub_steps"])
+def test_a_crash_before_the_commit_leaves_nothing_gen_auth_keeps(hub, monkeypatch, point):
+    """A crash (no rollback runs at all) after the files are written: without the commit record, a
+    later gen-auth.sh run must not turn the leftovers into a working identity."""
+    from .gatewayhub import run_script
+
+    class Crash(BaseException):
+        pass
+
+    def crash(*args, **kwargs):
+        raise Crash
+
+    gw = make_gateway(hub)
+    setattr(gw, point, crash)
+    monkeypatch.setattr(enrollment, "remove", lambda *a, **k: None)  # the process is gone
+    gw.reload = crash if point == "reload" else (lambda: None)
+    token, _ = invite(hub, "crashed")
+    req, _ = request_for(token)
+    with pytest.raises(Crash):
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    monkeypatch.undo()
+    assert not (hub / "enrolled" / "crashed.toml").exists()  # no commit record
+    # gen-auth.sh either refuses (a leftover grant names no identity) or drops the user: never a login.
+    out = subprocess.run(
+        [str(hub / "gen-auth.sh"), "claude", "gw"], cwd=hub, capture_output=True, text=True, timeout=600
+    )
+    assert out.returncode != 0 or "crashed" not in leaf.parse_auth((hub / "auth.conf").read_text())
+    # The gateway's startup recovery removes the leftovers; then gen-auth.sh runs clean.
+    assert make_gateway(hub).recover() == ["crashed"]
+    run_script(hub, "gen-auth.sh", "claude", "gw")
+    assert "crashed" not in leaf.parse_auth((hub / "auth.conf").read_text())
+    assert "crashed" not in tomllib.loads((hub / "trusted_keys.toml").read_text())
+    assert "crashed" not in (hub / "roles.conf").read_text()
+
+
+@needs_scripts
+def test_an_enrollment_interrupted_before_its_commit_is_removed_at_startup(hub):
+    from .gatewayhub import run_script
+
+    before = _snapshot(hub)
+    token, _ = invite(hub, "crashed")
+    req, _ = request_for(token)
+    identity = enrollment.Identity(
+        "crashed", "agent", fake_bcrypt("x"), req["signing_key"], "proj", "developer"
+    )
+    cert, _ = enrollment.issue_certificate(hub, "crashed", enrollment.check_csr(req["csr"]))
+    enrollment.add(hub, identity, cert)  # the process dies here: no commit record
+    assert enrollment.uncommitted(hub) == ["crashed"]
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    assert gw.recover() == ["crashed"] and rec.reloads == 1
+    assert _snapshot(hub) == before and enrollment.uncommitted(hub) == []
+    assert gw.recover() == [] and rec.reloads == 1  # nothing left: no reload
+    run_script(hub, "gen-auth.sh", "claude", "gw")
+    assert "crashed" not in leaf.parse_auth((hub / "auth.conf").read_text())
+
+
+def test_auth_conf_is_rewritten_with_every_byte_even_on_short_writes(hub, monkeypatch):
+    real = os.pwrite
+    monkeypatch.setattr(enrollment.os, "pwrite", lambda fd, data, off: real(fd, bytes(data[:7]), off))
+    token, _ = invite(hub, "chunky")
+    req, _ = request_for(token)
+    gw = make_gateway(hub)
+    gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert "chunky" in leaf.parse_auth((hub / "auth.conf").read_text())
+    monkeypatch.setattr(enrollment.os, "pwrite", lambda fd, data, off: 0)
+    path = hub / "trusted_keys.toml"
+    before = path.read_bytes()
+    with pytest.raises(OSError, match="short write"):
+        enrollment._rewrite_in_place(path, "x = 1\n")  # noqa: SLF001
+    assert path.read_bytes() == before
+
+
+def test_an_interrupted_rewrite_never_leaves_an_unparseable_auth_conf(hub, monkeypatch):
+    auth = hub / "auth.conf"
+    old = auth.read_text()
+    new = enrollment.splice_out(old, "claude")  # shorter than the old text
+    assert len(new) < len(old)
+    seen: list[str] = []
+
+    def crash(fd, length):
+        seen.append(auth.read_text())  # what a crash right before the truncate leaves on disk
+        raise SystemExit("power loss")
+
+    monkeypatch.setattr(enrollment.os, "ftruncate", crash)
+    with pytest.raises(SystemExit):
+        enrollment.rewrite_auth(hub, new)
+    assert seen[0].rstrip("\n") + "\n" == new  # the new text plus blank lines
+    leaf.parse_auth(seen[0])
+    assert enrollment.splice_in(enrollment.read_auth(hub), "") or True
+    assert auth.read_text() == old  # an exception (not a crash) restores the old bytes
+
+
+def test_a_read_back_mismatch_restores_the_previous_bytes(hub, monkeypatch):
+    path = hub / "roles.conf"
+    before = path.read_bytes()
+    real = os.pread
+    reads: list[int] = []
+
+    def corrupt(fd, n, off):  # the first read (the old bytes) is real, the read-back is not
+        reads.append(n)
+        data = real(fd, n, off)
+        return data if len(reads) == 1 else b"X" * len(data)
+
+    monkeypatch.setattr(enrollment.os, "pread", corrupt)
+    with pytest.raises(OSError, match="do not read back"):
+        enrollment._rewrite_in_place(path, "# new\n")  # noqa: SLF001
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+
+
+def test_a_file_replaced_under_a_bind_mount_is_refused(hub, monkeypatch):
+    real = os.stat
+
+    def unlinked(path, *args, **kwargs):
+        st = real(path, *args, **kwargs)
+        if str(path).endswith("auth.conf"):
+            fields = list(st)
+            fields[3] = 0  # st_nlink: the host replaced the file, the mount shows the old inode
+            return os.stat_result(fields)
+        return st
+
+    monkeypatch.setattr(enrollment.os, "stat", unlinked)
+    token, record = invite(hub, "stale")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError):
+        make_gateway(hub).enroll(json.dumps(req).encode(), "127.0.0.1")
+    with pytest.raises(ConfigError, match="replaced on the host"):
+        enrollment.check_not_replaced(hub / "auth.conf")
+    monkeypatch.undo()
+    assert "stale" not in leaf.parse_auth((hub / "auth.conf").read_text())
+
+
+def test_a_config_nats_server_refuses_is_never_written(hub):
+    before = _snapshot(hub)
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    gw.config_test = _boom
+    token, _ = invite(hub, "refused")
+    req, _ = request_for(token)
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert _snapshot(hub) == before and rec.reloads == 1  # the rollback still reloads (no-op)
+
+
+def test_the_new_user_must_log_in_before_201(hub):
+    rec = Recorder()
+    gw = make_gateway(hub, rec)
+    token, _ = invite(hub, "prober")
+    req, _ = request_for(token)
+    gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert rec.probes == [("prober", req["password"])]
+    assert rec.tested and "prober" in leaf.parse_auth(rec.tested[-1])
+
+
+def test_the_command_config_test_feeds_the_candidate_on_stdin(tmp_path):
+    seen = tmp_path / "seen"
+    ok = gateway.command_config_test(["sh", "-c", f"cat > {seen}"])
+    ok("authorization {}\n")
+    assert seen.read_text() == "authorization {}\n"
+    with pytest.raises(CpeerError, match="refused"):
+        gateway.command_config_test(["false"])("x")
+    with pytest.raises(ConfigError, match="install nats-server"):
+        gateway.command_config_test(["/nonexistent/nats-server"])("x")
+    with pytest.raises(ConfigError, match="empty"):
+        gateway.command_config_test([])
+
+
+@needs_scripts
+def test_the_gateway_identity_may_only_write_its_audit_entries(hub):
+    block = leaf.parse_auth((hub / "auth.conf").read_text())["gw"]
+    assert list(block.publish) == [
+        "$JS.API.INFO",
+        "$JS.API.STREAM.INFO.KV_CPEER_LOG",
+        "$KV.CPEER_LOG.*.enrollment.*.*.gw",
+    ]
+    assert list(block.subscribe) == ["_INBOX_gw.>"]
+    assert not block.has_inbox
+    assert "inbox-gw" not in (hub / "auth.conf").read_text()  # observers list no gateway inbox
+
+
 def test_the_client_refuses_a_gateway_whose_ca_does_not_match_the_invite(hub):
     gw = make_gateway(hub)
     calls: list[bytes] = []
@@ -489,12 +743,21 @@ def test_the_gateway_refuses_a_ca_key_readable_by_others(hub):
 def test_the_gateway_needs_its_grant_and_a_reload_command(hub):
     from context_peer.config import Config
 
-    gw = gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="claude"), reload=lambda: None)
+    tested: list[str] = []
+    ok = {"reload": lambda: None, "config_test": tested.append}
+    gw = gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="claude"), **ok)
     with pytest.raises(ConfigError, match="no gateway grant"):
         gw.check()
-    gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="gw"), reload=lambda: None).check()
+    gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="gw"), **ok).check()
+    assert set(tested) == {(hub / "auth.conf").read_text()}  # the current file passes nats-server -t
     with pytest.raises(ConfigError, match="reload-command"):
-        gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="gw")).check()
+        gateway.Gateway(
+            hub, "tls://127.0.0.1:4222", cfg=Config(agent="gw"), config_test=tested.append
+        ).check()
+    with pytest.raises(ConfigError, match="nats-server"):
+        gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="gw"), reload=lambda: None).check()
+    with pytest.raises(ConfigError, match="confirm that reloads"):
+        gateway.Gateway(hub, "tls://127.0.0.1:4222", **ok).check()  # no identity: no login probe
 
 
 def test_admin_invite_prints_the_token_once_and_lists_never_show_it(hub, capsys, tmp_path):
@@ -561,7 +824,7 @@ def test_admin_enrollments_revoke_removes_only_enrolled_identities(hub, capsys):
     assert "leaver" not in tomllib.loads((hub / "trusted_keys.toml").read_text())
     assert "leaver" not in (hub / "roles.conf").read_text()
     assert (hub / "pki" / "enrolled" / "leaver-cert.pem.revoked").exists()
-    assert (hub / ".auth.conf.prev").read_text() == auth_with
+    assert (hub / "onboarding" / "auth.conf.prev").read_text() == auth_with
     capsys.readouterr()
     assert cli.main(["admin", "enrollments", "list", "--hub-dir", str(hub), "--json"]) == 0
     events = [e["event"] for e in json.loads(capsys.readouterr().out)]
@@ -600,3 +863,198 @@ def test_gen_tls_ignores_enrolled_certificates(hub):
     assert out.returncode == 0, out.stderr
     assert (hub / "pki" / "enrolled" / "kept-cert.pem").read_bytes() == cert
     assert not (hub / "pki" / "clients" / "kept-cert.pem").exists()
+
+
+# -- slow clients and logs ---------------------------------------------------------------------------
+
+
+def test_query_strings_are_never_logged(hub, caplog):
+    caplog.set_level(logging.DEBUG)
+    with running(make_gateway(hub)) as url:
+        status, _ = raw_request(url, hub, "GET", "/openapi.json?token=cpinv1.secretvalue#frag")
+        assert status == 404  # no route takes a query string
+        assert raw_request(url, hub, "GET", "/ca.pem")[0] == 200
+    assert "secretvalue" not in caplog.text and "token=" not in caplog.text
+    assert "GET /openapi.json 404" in caplog.text and "GET /ca.pem 200" in caplog.text
+
+
+def _connect(url: str):
+    import socket as socketlib
+
+    target = onboard.parse_url(url)
+    return socketlib.create_connection((target.host, target.port), timeout=5)
+
+
+def _closed_by_server(sock, within: float) -> bool:
+    sock.settimeout(within)
+    try:
+        return sock.recv(1) == b""
+    except (ConnectionResetError, BrokenPipeError):
+        return True
+    except TimeoutError:
+        return False
+
+
+def test_one_source_cannot_hold_more_than_its_share_of_connections(hub):
+    with running(make_gateway(hub)) as url:
+        idle = [_connect(url) for _ in range(gateway.MAX_CONNECTIONS_PER_SOURCE)]
+        try:
+            time.sleep(0.3)
+            extra = _connect(url)  # dropped on accept, before any TLS or header byte
+            assert _closed_by_server(extra, 3)
+            extra.close()
+            assert not _closed_by_server(idle[0], 0.2)  # the earlier ones are still served
+        finally:
+            for s in idle:
+                s.close()
+        time.sleep(0.3)
+        assert raw_request(url, hub, "GET", "/ca.pem")[0] == 200  # slots are given back
+
+
+def test_a_client_trickling_its_headers_is_cut_off_at_the_deadline(hub, monkeypatch):
+    monkeypatch.setattr(gateway, "REQUEST_DEADLINE", 1.5)
+    with running(make_gateway(hub)) as url:
+        target = onboard.parse_url(url)
+        raw = _connect(url)
+        conn = ctx_for(hub).wrap_socket(raw, server_hostname=target.host)
+        start = time.monotonic()
+        conn.sendall(b"GET /ca.pem HTTP/1.1\r\n")
+        closed = False
+        try:
+            while time.monotonic() - start < 8:
+                conn.sendall(b"X-Slow: 1\r\n")  # each byte resets the per-read timeout ...
+                time.sleep(0.3)
+        except (OSError, ssl.SSLError):
+            closed = True  # ... but not the deadline of the whole exchange
+        conn.close()
+        assert closed and time.monotonic() - start < 5
+
+
+def test_enrolled_certificates_last_30_days_by_default(hub):
+    token, _ = invite(hub, "shortlived")
+    req, _ = request_for(token)
+    make_gateway(hub).enroll(json.dumps(req).encode(), "127.0.0.1")
+    cert = x509.load_pem_x509_certificate((hub / "pki" / "enrolled" / "shortlived-cert.pem").read_bytes())
+    lifetime = cert.not_valid_after_utc - cert.not_valid_before_utc
+    assert lifetime.days <= 31 and gateway.Gateway.cert_days == 30  # type: ignore[attr-defined]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to give files away")
+def test_files_written_by_root_keep_the_gateway_users_ownership(hub):
+    uid = 54321
+    store = hub / "onboarding"
+    store.mkdir(mode=0o700, exist_ok=True)
+    os.chown(store, uid, uid)
+    for sub in ("enrolled", "pki/enrolled"):
+        (hub / sub).mkdir(parents=True, exist_ok=True)
+        os.chown(hub / sub, uid, uid)
+    invite(hub, "owned")  # e.g. sudo cpeer admin invite
+    with invites.InviteStore(hub).locked():
+        invites.InviteStore(hub).record({"event": "test"})
+    for name in ("invites.json", "enrollments.jsonl", ".lock"):
+        assert os.stat(store / name).st_uid == uid, name
+    token, _ = invite(hub, "owned2")
+    req, _ = request_for(token)
+    make_gateway(hub).enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert os.stat(hub / "enrolled" / "owned2.toml").st_uid == uid
+    assert os.stat(hub / "pki" / "enrolled" / "owned2-cert.pem").st_uid == uid
+
+
+# -- deployment hardening ----------------------------------------------------------------------------
+
+DEPLOY_DIR = Path(__file__).resolve().parent.parent / "deploy"
+
+
+def _gateway_service() -> str:
+    text = (DEPLOY_DIR / "compose.yaml").read_text()
+    start = text.index("\n  gateway:\n")
+    end = text.index("\nvolumes:\n", start)
+    return text[start:end]
+
+
+def test_the_compose_gateway_runs_unprivileged_with_exactly_its_files():
+    svc = _gateway_service()
+    assert 'user: "${CPEER_GATEWAY_UID:-10001}' in svc
+    assert "cap_drop: [ALL]" in svc and "cap_add: [KILL]" in svc
+    assert 'security_opt: ["no-new-privileges:true"]' in svc and "read_only: true" in svc
+    mounts = [ln.strip()[2:] for ln in svc.splitlines() if ln.strip().startswith("- ./")]
+    sources = {m.split(":", 1)[0] for m in mounts}
+    assert sources == {
+        "./auth.conf",
+        "./roles.conf",
+        "./trusted_keys.toml",
+        "./enrolled",
+        "./pki/enrolled",
+        "./onboarding",
+        "./pki/ca-key.pem",
+        "./tls/ca.pem",
+        "./tls/server-cert.pem",
+        "./tls/server-key.pem",
+        "./secrets/${CPEER_GATEWAY_ID",
+        "./pki/clients/${CPEER_GATEWAY_ID",
+    }
+    writable = {m.split(":", 1)[0] for m in mounts if not m.endswith(":ro,z")}
+    assert writable == {
+        "./auth.conf",
+        "./roles.conf",
+        "./trusted_keys.toml",
+        "./enrolled",
+        "./pki/enrolled",
+        "./onboarding",
+    }
+    image = (DEPLOY_DIR / "gateway" / "Containerfile").read_text()
+    assert "\nUSER 10001:10001\n" in image and "COPY --from=nats /nats-server" in image
+
+
+def test_the_systemd_gateway_has_no_privilege_and_a_read_only_view():
+    unit = (DEPLOY_DIR / "gateway" / "cpeer-gateway.service").read_text()
+    lines = set(unit.splitlines())
+    for line in (
+        "User=cpeer-gateway",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "ProtectSystem=strict",
+        "ReadWritePaths=HUB_DIR/auth.conf HUB_DIR/roles.conf HUB_DIR/trusted_keys.toml",
+        "ReadWritePaths=HUB_DIR/enrolled HUB_DIR/pki/enrolled HUB_DIR/onboarding",
+        "TemporaryFileSystem=HUB_DIR/human:ro HUB_DIR/secrets:ro HUB_DIR/pki/clients:ro",
+    ):
+        assert line in lines, line
+    assert '--reload-command "/usr/bin/touch HUB_DIR/onboarding/reload-request"' in unit
+    path = (DEPLOY_DIR / "gateway" / "cpeer-hub-reload.path").read_text()
+    assert "PathChanged=HUB_DIR/onboarding/reload-request" in path
+    service = (DEPLOY_DIR / "gateway" / "cpeer-hub-reload.service").read_text()
+    assert "ExecStart=/usr/bin/podman kill --signal HUP cpeer-hub" in service
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_prepare_files_gives_the_gateway_user_its_files_and_nothing_else(hub):
+    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
+    out = subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    owned = {str(p.relative_to(hub)) for p in hub.rglob("*") if p.stat().st_uid == 54321}
+    assert owned >= {
+        "auth.conf",
+        "roles.conf",
+        "trusted_keys.toml",
+        "enrolled",
+        "pki/enrolled",
+        "onboarding",
+        "pki/ca-key.pem",
+        "tls/server-key.pem",
+        "secrets/gw.toml",
+        "pki/clients/gw-key.pem",
+    }
+    assert not any(
+        o.startswith(("human", "secrets/claude", "pki/clients/claude", "pki/clients/human")) for o in owned
+    )
+    refused = subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "0"], cwd=hub, capture_output=True, text=True
+    )
+    assert refused.returncode != 0 and "never runs as root" in refused.stderr

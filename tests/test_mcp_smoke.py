@@ -137,3 +137,22 @@ async def test_mcp_send_and_inbox_round_trip(tmp_path, run_id, keyring):
         assert "FORGED" not in json.dumps(inbox)
         acked = structured(await client.call_tool("msg_ack", {"id": sent["sent"]}))
         assert acked["marked_read"] is True
+
+
+async def test_mcp_next_task_cannot_widen_the_trusted_signers(tmp_path):
+    async with Client(server_params(base_env(tmp_path, "claude", "demo"))) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    assert set(tools["cpeer_next_task"].input_schema["properties"]) == {"role", "project"}
+
+
+async def test_mcp_onboard_refuses_when_this_machine_has_a_config(tmp_path):
+    env = base_env(tmp_path, "claude", "demo")
+    config = tmp_path / "claude.toml"
+    config.write_text('server = "nats://127.0.0.1:4222"\n')
+    before = config.read_text()
+    async with Client(server_params(env)) as client:
+        refused = await client.call_tool(
+            "cpeer_onboard", {"url": "https://127.0.0.1:1", "invite": "cpinv1.x"}
+        )
+    assert refused.is_error and "already exists" in refused.content[0].text
+    assert config.read_text() == before

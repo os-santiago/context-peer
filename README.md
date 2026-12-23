@@ -950,9 +950,10 @@ of truth and only the human approves merges.
 | `cpeer admin leaf status` | Replication health of the connected node's streams and feeds (full report as `human` on the hub, or a homed agent on a leaf); exit 1 if a link is stale, stalled or rewound |
 | `cpeer onboard https://HUB:4223 --invite TOKEN [--ca-fingerprint SHA256] [--force] [--no-connect] [--json]` | Enroll with the onboarding gateway using a one-time invite, install, connect, publish presence, read the project context and list the role's open tasks (see [docs/onboarding.md](docs/onboarding.md)) |
 | `cpeer task next [--role R] [--project P] [--submitter ID]... [--json]` | The oldest verified, unclaimed task of a role, read-only (default role: `task_role` from the config) |
-| `cpeer gateway --hub-url tls://HUB:4222 --reload-command CMD\|--reload-pid PID [--identity ID] [--hub-dir D] [--listen ADDR] [--port 4223] [--cert-days N]` | Hub host: run the onboarding gateway (HTTPS discovery and invite enrollment) |
+| `cpeer gateway --hub-url tls://HUB:4222 --reload-command CMD\|--reload-pid PID [--identity ID] [--hub-dir D] [--listen ADDR] [--port 4223] [--cert-days N] [--config-test-command CMD]` | Hub host: run the onboarding gateway (HTTPS discovery and invite enrollment; certificates last 30 days by default) |
 | `cpeer admin invite AGENT --role worker\|auditor\|observer --project P [--repo OWNER/REPO] [--ttl 1h] [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: issue a one-time, role-scoped invite (printed once) |
 | `cpeer admin invites list\|revoke ID` / `admin enrollments list\|revoke AGENT [--reload-command CMD]` | Operator, offline: invites and the enrollment audit; revoke an unused invite or an enrolled identity |
+| `cpeer admin enrollments provision [--hub-dir D]` | Operator (`human`): create the inbox of every enrolled agent that has none, from its enrollment time |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
@@ -1094,8 +1095,10 @@ cpeer onboard https://192.168.1.10:4223 --invite 'cpinv1.…'          # on the 
 
 The invite pins the hub CA, so the agent trusts nothing on first use. The agent
 generates every private key itself; the gateway signs its CSR, adds its hub
-user and pinned key, and returns the bundle's content minus the private keys.
-Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
+user and pinned key, checks the hub loaded the user, and returns the bundle's
+content minus the private keys. The operator then creates the agent's inbox as
+`human` (`cpeer admin enrollments provision`): the gateway's own identity may
+only write its audit entries. Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
 secret. MCP clients use the `cpeer_onboard` and `cpeer_next_task` tools. Setup,
 security model, revocation and deployment (compose profile, systemd, podman)
 are in [docs/onboarding.md](docs/onboarding.md).

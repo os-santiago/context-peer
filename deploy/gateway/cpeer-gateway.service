@@ -1,32 +1,72 @@
 # systemd unit for the context-peer onboarding gateway on the hub host (docs/onboarding.md).
 #
-#   sudo cp cpeer-gateway.service /etc/systemd/system/ && sudoedit /etc/systemd/system/cpeer-gateway.service
-#   sudo systemctl daemon-reload && sudo systemctl enable --now cpeer-gateway
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin cpeer-gateway
+#   cd HUB_DIR && sudo ./gateway/prepare-files.sh --uid "$(id -u cpeer-gateway)"
+#   sudo cp cpeer-gateway.service cpeer-hub-reload.path cpeer-hub-reload.service /etc/systemd/system/
+#   sudoedit /etc/systemd/system/cpeer-gateway.service /etc/systemd/system/cpeer-hub-reload.path
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cpeer-hub-reload.path cpeer-gateway
 #
-# Replace HUB_DIR (the deploy/ directory with gen-auth.sh and gen-tls.sh output), HUB_IP and USER.
-# Run it as the user that owns HUB_DIR and runs the hub container (podman), so the reload command
-# can signal it. The gateway holds the CA key (HUB_DIR/pki/ca-key.pem, mode 600): treat this
-# service as a high-value process. Open port 4223 in the firewall only for the agents' addresses.
+# Replace HUB_DIR (the deploy/ directory with gen-auth.sh and gen-tls.sh output) and HUB_IP, and
+# install nats-server (it checks every new auth.conf; docs/onboarding.md shows how to copy it out
+# of the hub image). The gateway holds the CA key, so it runs as its own unprivileged user without
+# any capability, sees the hub directory read-only except the files it changes, and cannot see
+# human/ or other identities' secrets and keys. It cannot signal the hub itself: it touches
+# onboarding/reload-request, and cpeer-hub-reload.path (root) runs the one fixed reload command.
+# Open port 4223 in the firewall only for the agents' addresses.
 [Unit]
 Description=context-peer onboarding gateway (HTTPS 4223)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target cpeer-hub-reload.path
+Wants=network-online.target cpeer-hub-reload.path
 
 [Service]
 Type=simple
-User=USER
+User=cpeer-gateway
+Group=cpeer-gateway
 WorkingDirectory=HUB_DIR
 ExecStart=/usr/local/bin/cpeer gateway --hub-dir HUB_DIR --hub-url tls://HUB_IP:4222 \
   --identity gateway --listen HUB_IP --port 4223 \
-  --reload-command "podman kill --signal HUP cpeer-hub"
+  --reload-command "/usr/bin/touch HUB_DIR/onboarding/reload-request"
 Restart=on-failure
 RestartSec=5
 UMask=0077
-NoNewPrivileges=yes
+StateDirectory=cpeer-gateway
+Environment=CPEER_STATE_DIR=/var/lib/cpeer-gateway
+
+# Filesystem: everything read-only; writable only the files the gateway changes in place and its
+# three directories. human/, secrets/, pki/clients/, observers/ and leaves/ are hidden; the gateway
+# identity's own credentials and client certificate are bound back read-only.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=HUB_DIR/auth.conf HUB_DIR/roles.conf HUB_DIR/trusted_keys.toml
+ReadWritePaths=HUB_DIR/enrolled HUB_DIR/pki/enrolled HUB_DIR/onboarding
+TemporaryFileSystem=HUB_DIR/human:ro HUB_DIR/secrets:ro HUB_DIR/pki/clients:ro
+InaccessiblePaths=-HUB_DIR/observers -HUB_DIR/leaves
+BindReadOnlyPaths=HUB_DIR/secrets/gateway.toml
+BindReadOnlyPaths=HUB_DIR/pki/clients/gateway-cert.pem
+BindReadOnlyPaths=HUB_DIR/pki/clients/gateway-key.pem
 PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
+PrivateDevices=yes
+
+# Privileges: none at all.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
 
 [Install]
 WantedBy=multi-user.target

@@ -8,6 +8,9 @@ Deterministic, standard library HTTP only. The flow:
 2. Read the descriptor (hub URL, protocol version).
 3. Generate the Ed25519 signing key, an EC P-256 TLS key with its CSR, and a hub password, here.
    Only the public key, the CSR and the password (stored by the hub as a bcrypt hash) are sent.
+   They are kept (mode 600) in ``STATE_DIR/onboarding/INVITE_ID.json`` before the request, and the
+   install document after it, so a failed local install is retried by running the same command
+   again (the invite is single use). The file is deleted once the install succeeded.
 4. Enroll, check the install document exactly like an onboarding bundle (bundle.from_files), and
    install it with the same code as ``cpeer init --bundle``.
 5. Connect (the hub applies the new user within seconds), publish presence, read the project's
@@ -17,12 +20,14 @@ Deterministic, standard library HTTP only. The flow:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import json
+import os
 import secrets
 import ssl
 import string
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -37,6 +42,7 @@ from . import bundle, invites, signing
 from .config import OBSERVER, Config, load, write
 from .envelope import loads_strict
 from .errors import ConfigError, CpeerError, NotFoundError, ValidationError
+from .state import default_state_dir
 
 MAX_RESPONSE_BYTES = 512 * 1024
 HTTP_TIMEOUT = 30.0
@@ -167,6 +173,56 @@ def generate_keys(agent: str, observer: bool) -> Keys:
     return Keys(seed, public, key_pem, csr.public_bytes(serialization.Encoding.PEM).decode(), password)
 
 
+# -- pending enrollments (retry without losing a spent invite) ---------------------------------------
+
+
+def pending_path(invite_id: str, state_dir: Path | None = None) -> Path:
+    if not invites._ID_RE.fullmatch(invite_id):  # noqa: SLF001 - same check as the token parser
+        raise ConfigError("malformed invite id")
+    return (state_dir or default_state_dir()) / "onboarding" / f"{invite_id}.json"
+
+
+def _save_pending(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _load_pending(
+    path: Path, token: invites.Token
+) -> tuple[Keys, dict[str, Any] | None, dict[str, Any] | None]:
+    try:
+        record = loads_strict(path.read_bytes())
+        if not isinstance(record, dict) or record.get("agent") != token.agent:
+            raise ValueError
+        keys = Keys(**record["keys"])
+        keys.tls_key_pem = (
+            keys.tls_key_pem.encode() if isinstance(keys.tls_key_pem, str) else keys.tls_key_pem
+        )
+        return keys, record.get("document"), record.get("descriptor")
+    except (OSError, ValueError, KeyError, TypeError, ValidationError):
+        raise CpeerError(f"{path} (a pending enrollment) is unreadable; move it away to start over") from None
+
+
+def _pending_record(
+    token: invites.Token, keys: Keys, document: Any = None, desc: Any = None
+) -> dict[str, Any]:
+    raw = asdict(keys)
+    raw["tls_key_pem"] = keys.tls_key_pem.decode()
+    return {"agent": token.agent, "keys": raw, "document": document, "descriptor": desc}
+
+
 def _credentials_toml(agent: str, keys: Keys) -> bytes:
     text = f'user = "{agent}"\npassword = "{keys.password}"\n'
     if keys.seed:
@@ -180,17 +236,27 @@ class Enrolled:
     task_role: str | None
     repo: str | None
     descriptor: dict[str, Any]
+    pending: Path | None = None
 
 
-def enroll(url: str, invite: str, ca_fingerprint: str | None = None) -> Enrolled:
-    """Steps 1-4 up to a verified Bundle (nothing written yet)."""
-    from .gateway import INSTALL_DOCUMENT, INSTALL_FORMAT, INSTALL_VERSION, PROTOCOL_VERSION
+def enroll(
+    url: str, invite: str, ca_fingerprint: str | None = None, state_dir: Path | None = None
+) -> Enrolled:
+    """Steps 1-4 up to a verified Bundle. Writes only the pending enrollment (keys, then the
+    install document); a retry with the same invite resumes from it."""
+    from .gateway import PROTOCOL_VERSION
 
     target = parse_url(url)
     token = invites.Token.parse(invite)
     pin = token.ca_fingerprint
     if ca_fingerprint is not None and invites.normalize_fingerprint(ca_fingerprint) != pin:
         raise CpeerError("--ca-fingerprint does not match the fingerprint in the invite")
+    pending = pending_path(token.invite_id, state_dir)
+    keys = doc = desc = None
+    if pending.exists():
+        keys, doc, desc = _load_pending(pending, token)
+    if doc is not None and desc is not None:  # enrolled before: install from what was kept
+        return _enrolled(token, keys, doc, desc, pending)  # type: ignore[arg-type]
     ca_pem = fetch_pinned_ca(target, pin)
     ctx = verified_context(ca_pem)
     status, raw = _request(target, ctx, "GET", "/.well-known/context-peer")
@@ -200,7 +266,9 @@ def enroll(url: str, invite: str, ca_fingerprint: str | None = None) -> Enrolled
     if desc.get("service") != "context-peer" or desc.get("protocol_version") != PROTOCOL_VERSION:
         raise CpeerError("the gateway speaks another protocol version; upgrade cpeer")
     observer = token.role == "observer"
-    keys = generate_keys(token.agent, observer)
+    if keys is None:
+        keys = generate_keys(token.agent, observer)
+        _save_pending(pending, _pending_record(token, keys))  # before the invite is spent
     request = {
         "invite": invite.strip(),
         "agent": token.agent,
@@ -212,6 +280,11 @@ def enroll(url: str, invite: str, ca_fingerprint: str | None = None) -> Enrolled
     if keys.public_key:
         request["signing_key"] = keys.public_key
     status, raw = _request(target, ctx, "POST", "/enrollments", request)
+    definitive = status == 500 or (status < 500 and status not in (201, 429))
+    if definitive:
+        # Refused, or failed and rolled back (the invite is spent either way): the keys are useless.
+        with contextlib.suppress(OSError):
+            pending.unlink()
     if status != 201:
         reason = {
             403: "the invite was refused (used, expired, revoked or not for this agent)",
@@ -220,7 +293,22 @@ def enroll(url: str, invite: str, ca_fingerprint: str | None = None) -> Enrolled
         detail = reason.get(status, "")
         raise CpeerError(f"enrollment failed (HTTP {status}{': ' + detail if detail else ''})")
     doc = _json(status, raw, "install document")
-    if any(True for _ in Draft202012Validator(INSTALL_DOCUMENT).iter_errors(doc)):
+    enrolled = _enrolled(token, keys, doc, desc, pending)
+    _save_pending(pending, _pending_record(token, keys, doc, desc))  # install can now be retried
+    return enrolled
+
+
+def _enrolled(
+    token: invites.Token, keys: Keys, doc: dict[str, Any], desc: dict[str, Any], pending: Path | None
+) -> Enrolled:
+    """Check an install document like an onboarding bundle."""
+    from .gateway import INSTALL_DOCUMENT, INSTALL_FORMAT, INSTALL_VERSION
+
+    pin = token.ca_fingerprint
+    observer = token.role == "observer"
+    if not isinstance(doc, dict) or any(
+        True for _ in Draft202012Validator(INSTALL_DOCUMENT).iter_errors(doc)
+    ):
         raise CpeerError("the gateway's install document is malformed")
     if doc["format"] != INSTALL_FORMAT or doc["version"] != INSTALL_VERSION:
         raise CpeerError("unknown install document version; upgrade cpeer")
@@ -237,14 +325,14 @@ def enroll(url: str, invite: str, ca_fingerprint: str | None = None) -> Enrolled
     files = {
         bundle.CREDENTIALS: _credentials_toml(token.agent, keys),
         bundle.TRUSTED: doc["files"][bundle.TRUSTED].encode(),
-        bundle.CA: ca_pem,
+        bundle.CA: doc_ca.public_bytes(serialization.Encoding.PEM),
         bundle.CERT: doc["files"][bundle.CERT].encode(),
         bundle.KEY: keys.tls_key_pem,
     }
     found = bundle.from_files(
         token.agent, doc["server"], token.project, files, role=OBSERVER if observer else None
     )
-    return Enrolled(found, doc["task_role"], doc["repo"], desc)
+    return Enrolled(found, doc["task_role"], doc["repo"], desc, pending)
 
 
 def install(enrolled: Enrolled, config_path: Path, force: bool = False) -> tuple[Config, list[str]]:
@@ -259,6 +347,9 @@ def install(enrolled: Enrolled, config_path: Path, force: bool = False) -> tuple
     notes: list[str] = []
     bundle.install(found, config_path.parent, force=force, report=notes)
     write(cfg, config_path)
+    if enrolled.pending is not None:  # installed: the keys live in the installed files now
+        with contextlib.suppress(OSError):
+            enrolled.pending.unlink()
     return cfg, notes
 
 
@@ -288,6 +379,7 @@ async def after_install(cfg: Config, attempts: int = CONNECT_ATTEMPTS) -> dict[s
         if not cfg.observer:
             await peer.presence_set("idle", "onboarded", project)
             summary["presence"] = "idle"
+            summary["inbox"] = await peer.inbox_status()
         for key in ("context", "environment"):
             try:
                 value, rev = await peer.ctx_get(project, key)

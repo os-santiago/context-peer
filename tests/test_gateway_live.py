@@ -24,12 +24,12 @@ import uuid
 import nats.errors
 import pytest
 
-from context_peer import cli, invites, onboard, tasks
-from context_peer.client import LOG_BUCKET, Peer, kv_keys
-from context_peer.config import Config, load
+from context_peer import cli, enrollment, gateway, invites, leaf, onboard, tasks
+from context_peer.client import LOG_BUCKET, STREAM, Peer, kv_keys
+from context_peer.config import Config, load, write
 from context_peer.errors import CpeerError
 
-from .gatewayhub import DEPLOY, build_hub, invite
+from .gatewayhub import DEPLOY, build_hub, invite, run_script
 
 IMAGE = re.search(r"image: (docker\.io/library/nats:\S+)", (DEPLOY / "compose.yaml").read_text()).group(1)
 RUNTIME = os.environ.get("CPEER_TEST_CONTAINER_RUNTIME") or shutil.which("podman") or shutil.which("docker")
@@ -68,6 +68,33 @@ def wait_ready(container: str, after: int = 0) -> None:
     raise AssertionError(f"{container} did not become ready")
 
 
+def config_test_argv() -> list[str]:
+    """nats-server -t of the pinned hub image, on the candidate auth.conf from stdin."""
+    return [RUNTIME, "run", "--rm", "-i", "--network", "none", IMAGE, "-t", "-c", "/dev/stdin"]
+
+
+@contextlib.contextmanager
+def hub_container(hub):
+    """The hub as deployed: deploy/nats-tls.conf, auth.conf mounted as a single file."""
+    container = f"cpeer-gw-{uuid.uuid4().hex[:8]}"
+    mounts = [
+        (hub / "nats.conf", "/etc/nats/nats.conf"),
+        (hub / "nats-tls.conf", "/etc/nats/nats-tls.conf"),
+        (hub / "auth.conf", "/etc/nats/auth.conf"),
+        (hub / "tls", "/etc/nats/tls"),
+    ]
+    args = ["run", "-d", "--name", container, "-p", "127.0.0.1::4222"]
+    for src, dest in mounts:
+        args += ["-v", f"{src}:{dest}:ro,z"]
+    rt(*args, IMAGE, "-c", "/etc/nats/nats-tls.conf")
+    try:
+        wait_ready(container)
+        port = int(rt("port", container, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
+        yield container, f"tls://127.0.0.1:{port}"
+    finally:
+        rt("rm", "-f", container, check=False)
+
+
 def hub_cfg(hub, server: str, user: str, credentials) -> Config:
     return Config(
         server=server,
@@ -103,6 +130,8 @@ def cli_gateway(hub, server: str, container: str, tmp_path):
         str(port),
         "--reload-command",
         f"{RUNTIME} kill --signal HUP {container}",
+        "--config-test-command",
+        " ".join(config_test_argv()),
     ]
     proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     url = f"https://127.0.0.1:{port}"
@@ -139,21 +168,7 @@ def onboard_json(url: str, token: str, capsys) -> dict:
 
 def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
     hub = build_hub(tmp_path)
-    container = f"cpeer-gw-{uuid.uuid4().hex[:8]}"
-    mounts = [
-        (hub / "nats.conf", "/etc/nats/nats.conf"),
-        (hub / "nats-tls.conf", "/etc/nats/nats-tls.conf"),
-        (hub / "auth.conf", "/etc/nats/auth.conf"),
-        (hub / "tls", "/etc/nats/tls"),
-    ]
-    args = ["run", "-d", "--name", container, "-p", "127.0.0.1::4222"]
-    for src, dest in mounts:
-        args += ["-v", f"{src}:{dest}:ro,z"]
-    rt(*args, IMAGE, "-c", "/etc/nats/nats-tls.conf")
-    try:
-        wait_ready(container)
-        port = int(rt("port", container, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
-        server = f"tls://127.0.0.1:{port}"
+    with hub_container(hub) as (container, server):
         human = hub_cfg(hub, server, "human", hub / "human" / "human.toml")
 
         async def prepare() -> None:
@@ -178,15 +193,16 @@ def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
 
         with cli_gateway(hub, server, container, tmp_path) as url:
             summary = onboard_json(url, worker.encode(), capsys)
-            # Replaying the invite is refused, live as offline.
+            # Replaying the invite is refused, live as offline (from another machine's state).
             with pytest.raises(CpeerError, match="HTTP 403"):
-                onboard.enroll(url, worker.encode())
+                onboard.enroll(url, worker.encode(), state_dir=tmp_path / "elsewhere")
             obs_config = tmp_path / "dashboard" / "config.toml"
             monkeypatch.setenv("CPEER_CONFIG", str(obs_config))
             obs_summary = onboard_json(url, observer.encode(), capsys)
 
         # The acceptance: online presence, the project context read, the role's open tasks listed.
         assert summary["agent"] == "newbie" and summary["presence"] == "idle"
+        assert summary["inbox"].startswith("pending")  # the gateway creates no consumer
         assert summary["context"]["value"] == "Project rules: small PRs, tests first."
         assert summary["environment"] is None
         assert summary["tasks"]["role"] == "developer"
@@ -196,18 +212,33 @@ def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
         assert obs_summary["context"]["value"].startswith("Project rules")
 
         newbie = load(agent_config)
+        gw_cfg = gateway.identity_config(hub, "gw", server)
 
-        async def verify() -> None:
+        async def before_provisioning() -> None:
             async with Peer(human) as peer:
                 seen = {p["agent"]: p for p in await peer.presence_list()}
                 assert seen["newbie"]["status"] == "idle"
+                # Sent before the operator created the inbox: delivered once it exists.
                 await peer.send(to="newbie", thread="welcome", type="note", body="hello", project=PROJECT)
                 keys = await kv_keys(peer.js, LOG_BUCKET, f"{PROJECT}.enrollment.*.*.*")
                 (key,) = [k for k in keys if k.endswith(".newbie.gw")]
                 found = await peer._log_first(key, "gw")  # noqa: SLF001 - verifies the gw signature
                 assert isinstance(found, tuple)
                 assert json.loads(found[1]["content"])["agent"] == "newbie"
+
+        asyncio.run(before_provisioning())
+        human_config = tmp_path / "operator" / "config.toml"
+        write(human, human_config)
+        capsys.readouterr()
+        argv = ["--config", str(human_config), "admin", "enrollments", "provision", "--hub-dir", str(hub)]
+        assert cli.main(argv) == 0
+        assert "inbox-newbie: created" in capsys.readouterr().out
+        assert cli.main(argv) == 0
+        assert "inbox-newbie: exists" in capsys.readouterr().out
+
+        async def verify() -> None:
             async with Peer(newbie) as peer:
+                assert await peer.inbox_status() == "ready"
                 inbox = await peer.inbox(wait=5)
                 assert [m["body"] for m in inbox] == ["hello"]
                 # The worker grant: this agent may use its role's queue consumer, and only that one.
@@ -216,20 +247,156 @@ def test_onboard_end_to_end_from_an_empty_state(tmp_path, monkeypatch, capsys):
                     await peer.js.consumer_info(tasks.TASKS_STREAM, "tasks-proj-auditor")
 
         asyncio.run(verify())
+        gateway_reads_nothing(hub, human, gw_cfg)
 
-        # Revocation: the hub user goes away on reload; the identity can no longer log in.
-        assert cli.main(["admin", "enrollments", "revoke", "newbie", "--hub-dir", str(hub)]) == 0
-        reload()
-
-        async def refused() -> None:
+        # Revocation: the hub user goes away on reload, its open connection is closed, and the
+        # identity can no longer log in.
+        async def revoked() -> None:
+            peer = Peer(newbie)
+            await peer.connect()
+            try:
+                assert cli.main(["admin", "enrollments", "revoke", "newbie", "--hub-dir", str(hub)]) == 0
+                reload()
+                deadline = time.time() + 10
+                while not peer.nc.is_closed and time.time() < deadline:
+                    await asyncio.sleep(0.2)
+                assert peer.nc.is_closed  # the reload dropped the revoked user's open connection
+            finally:
+                await peer.close()
             with pytest.raises(CpeerError):
                 async with Peer(newbie):
                     pass
 
-        asyncio.run(refused())
+        asyncio.run(revoked())
         assert {r["agent"]: r["status"] for r in invites.InviteStore(hub).list()} == {
             "newbie": "used",
             "dash": "used",
         }
-    finally:
-        rt("rm", "-f", container, check=False)
+
+
+def gateway_reads_nothing(hub, human: Config, gw_cfg: Config) -> None:
+    """The gateway's own identity creates no consumer and reads no message: not through a push
+    consumer delivering to its reply prefix (the audit finding), a pull or ordered consumer, a
+    direct get or a subscription."""
+
+    async def run() -> None:
+        async with Peer(gw_cfg) as gw:
+            nc = gw.nc
+            got: list = []
+
+            async def collect(msg) -> None:
+                got.append(msg)
+
+            sub = await nc.subscribe("cpeer.msg.>", cb=collect)
+            spy_inbox = await nc.subscribe("_INBOX_gw.spy.>", cb=collect)
+            push = {
+                "durable_name": "spy",
+                "deliver_subject": "_INBOX_gw.spy.x",
+                "filter_subject": "cpeer.msg.>",
+                "deliver_policy": "all",
+                "ack_policy": "none",
+            }
+            attempts = [
+                (f"$JS.API.CONSUMER.DURABLE.CREATE.{STREAM}.spy", push),
+                (f"$JS.API.CONSUMER.CREATE.{STREAM}.spy", {**push}),
+                (f"$JS.API.CONSUMER.CREATE.{STREAM}.spy.cpeer.msg.>", {**push}),
+                (f"$JS.API.CONSUMER.CREATE.{STREAM}", {k: v for k, v in push.items() if k != "durable_name"}),
+                (
+                    "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.inbox-later",
+                    {**push, "durable_name": "inbox-later"},
+                ),
+            ]
+            for subject, config in attempts:
+                body = json.dumps({"stream_name": STREAM, "config": config}).encode()
+                with pytest.raises(DENIED):
+                    await nc.request(subject, body, timeout=1.5)
+            with pytest.raises(DENIED):
+                await nc.request(f"$JS.API.DIRECT.GET.{STREAM}", b'{"seq": 1}', timeout=1.5)
+            with pytest.raises(DENIED):
+                await nc.request(f"$JS.API.STREAM.MSG.GET.{STREAM}", b'{"seq": 1}', timeout=1.5)
+            with pytest.raises(DENIED):
+                await gw.js.consumer_info(STREAM, "inbox-claude")
+            with pytest.raises(DENIED):
+                await nc.request(f"$JS.API.STREAM.INFO.{STREAM}", b"", timeout=1.5)
+            async with Peer(human) as boss:
+                await boss.send(
+                    to="claude", thread="private", type="note", body="not for gw", project=PROJECT
+                )
+            await asyncio.sleep(1.5)
+            assert got == []
+            await sub.unsubscribe()
+            await spy_inbox.unsubscribe()
+        async with Peer(human) as boss:  # and no consumer was created on its behalf
+            names = [c.name async for c in _consumers(boss)]
+            assert "spy" not in names and "inbox-later" not in names
+
+    asyncio.run(run())
+
+
+async def _consumers(peer: Peer):
+    for info in await peer.js.consumers_info(STREAM):
+        yield info
+
+
+def test_the_gateway_answers_201_only_for_a_user_the_hub_loaded(tmp_path, monkeypatch):
+    """A reload that does not take effect (a failed SIGHUP, or auth.conf replaced on the host under
+    the hub's single-file mount by a gen-auth.sh run) ends in 500 and a full rollback, never in a
+    201 for a user the hub does not know."""
+    monkeypatch.setattr(gateway, "PROBE_DEADLINE", 3.0)
+    hub = build_hub(tmp_path)
+    with hub_container(hub) as (container, server):
+        human = hub_cfg(hub, server, "human", hub / "human" / "human.toml")
+
+        async def prepare() -> None:
+            async with Peer(human) as peer:
+                await peer.provision(["claude"], [PROJECT])
+
+        asyncio.run(prepare())
+
+        def sighup() -> None:
+            rt("kill", "--signal", "HUP", container)
+
+        def make(reload) -> gateway.Gateway:
+            gw = gateway.Gateway(
+                hub,
+                server,
+                cfg=gateway.identity_config(hub, "gw", server),
+                reload=reload,
+                config_test=gateway.command_config_test(config_test_argv()),
+            )
+            gw.check()
+            return gw
+
+        def attempt(gw: gateway.Gateway, agent: str) -> int:
+            token, _ = invite(hub, agent, "worker", PROJECT)
+            keys = onboard.generate_keys(agent, False)
+            req = {
+                "invite": token.encode(),
+                "agent": agent,
+                "role": "worker",
+                "project": PROJECT,
+                "csr": keys.csr_pem,
+                "password": keys.password,
+                "signing_key": keys.public_key,
+            }
+            try:
+                gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+                return 201
+            except gateway.HttpError as exc:
+                return exc.status
+
+        before = (hub / "auth.conf").read_text()
+        assert attempt(make(lambda: None), "noreload") == 500  # the reload never happened
+        assert (hub / "auth.conf").read_text() == before
+        assert not (hub / "enrolled" / "noreload.toml").exists()
+        # gen-auth.sh replaces auth.conf (mv): the running hub keeps the old file under its mount.
+        run_script(hub, "gen-auth.sh", "claude", "gw")
+        assert attempt(make(sighup), "stalemount") == 500
+        assert "stalemount" not in leaf.parse_auth((hub / "auth.conf").read_text())
+        assert enrollment.uncommitted(hub) == []
+        # After the documented restart, enrollment works again.
+        rt("restart", container)
+        wait_ready(container, after=1)
+        port = int(rt("port", container, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
+        server = f"tls://127.0.0.1:{port}"
+        assert attempt(make(sighup), "afterrestart") == 201

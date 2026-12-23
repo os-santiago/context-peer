@@ -219,3 +219,80 @@ def test_stored_identities_are_checked_before_any_file_is_written():
     ):
         with pytest.raises(CpeerError):
             enrollment.check_identity(bad)
+
+
+def test_keys_are_kept_before_the_invite_is_spent_and_a_failed_install_is_retried(
+    hub, fake, tmp_path, monkeypatch
+):
+    import os
+    import stat
+
+    gw = fake()
+    token = token_for(hub[1])
+    pending = onboard.pending_path(token.invite_id)
+    seen: list[dict] = []
+    post = gw.request
+
+    def request(target, ctx, method, path, body=None):
+        if method == "POST":  # the keys are on disk, private, before the invite is spent
+            mode = stat.S_IMODE(os.stat(pending).st_mode)
+            assert mode == 0o600 and stat.S_IMODE(os.stat(pending.parent).st_mode) == 0o700
+            seen.append(json.loads(pending.read_text()))
+        return post(target, ctx, method, path, body)
+
+    monkeypatch.setattr(onboard, "_request", request)
+    enrolled = onboard.enroll(URL, token.encode())
+    assert seen[0]["keys"]["password"] == gw.posts[0]["password"] and seen[0]["document"] is None
+    real_install = bundle.install
+
+    def broken(*args, **kwargs):
+        raise CpeerError("disk full")
+
+    monkeypatch.setattr(bundle, "install", broken)
+    config = tmp_path / "fresh" / "config.toml"
+    with pytest.raises(CpeerError, match="disk full"):
+        onboard.install(enrolled, config)
+    assert pending.exists()
+    monkeypatch.setattr(bundle, "install", real_install)
+    monkeypatch.setattr(onboard, "fetch_pinned_ca", lambda *a: pytest.fail("no network on a retry"))
+    again = onboard.enroll(URL, token.encode())  # the same command again: no second request
+    assert len(gw.posts) == 1
+    assert again.bundle.files == enrolled.bundle.files
+    cfg, _ = onboard.install(again, config)
+    assert cfg.agent == "newbie" and not pending.exists()  # installed: the copy is gone
+
+
+@pytest.mark.parametrize("status, kept", [(403, False), (500, False), (400, False), (429, True), (503, True)])
+def test_pending_keys_are_dropped_only_when_the_invite_is_settled(hub, fake, monkeypatch, status, kept):
+    gw = fake()
+    token = token_for(hub[1])
+    post = gw.request
+
+    def request(target, ctx, method, path, body=None):
+        if method == "POST":
+            return status, b'{"error": "x"}'
+        return post(target, ctx, method, path, body)
+
+    monkeypatch.setattr(onboard, "_request", request)
+    with pytest.raises(CpeerError, match=f"HTTP {status}"):
+        onboard.enroll(URL, token.encode())
+    assert onboard.pending_path(token.invite_id).exists() is kept
+
+
+def test_a_retry_after_a_lost_answer_sends_the_same_keys(hub, fake, monkeypatch):
+    gw = fake()
+    token = token_for(hub[1])
+    post = gw.request
+    calls = []
+
+    def request(target, ctx, method, path, body=None):
+        if method == "POST" and not calls:
+            calls.append(body)
+            raise CpeerError("cannot reach the gateway")
+        return post(target, ctx, method, path, body)
+
+    monkeypatch.setattr(onboard, "_request", request)
+    with pytest.raises(CpeerError, match="cannot reach"):
+        onboard.enroll(URL, token.encode())
+    onboard.enroll(URL, token.encode())
+    assert gw.posts[0]["password"] == calls[0]["password"] and gw.posts[0]["csr"] == calls[0]["csr"]

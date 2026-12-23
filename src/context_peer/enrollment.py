@@ -12,9 +12,15 @@ material never existed on the hub:
   the public key is added to ``trusted_keys.toml``. For a worker or auditor, the work-queue grant
   is added to ``roles.conf``.
 
-The gateway changes ``auth.conf`` in place (the hub mounts the file itself, so a rename would not
-reach it) after keeping the previous version in ``.auth.conf.prev``, then asks the hub to reload.
-It never runs gen-auth.sh: that would need the operator's own credential.
+The gateway changes ``auth.conf``, ``roles.conf`` and ``trusted_keys.toml`` in place (the hub and
+the gateway container mount these files themselves, so a rename would not reach them) after keeping
+the previous ``auth.conf`` in ``onboarding/auth.conf.prev``, then asks the hub to reload. It never
+runs gen-auth.sh: that would need the operator's own credential.
+
+``enrolled/NAME.toml`` is the commit record and is written last, only after the hub loaded the new
+user and the audit entry exists (``commit``). gen-auth.sh rebuilds identities from these files, so
+an enrollment that failed or crashed half-way never becomes a working identity on a later run; the
+gateway also removes such leftovers at startup (``uncommitted``).
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import re
 import secrets
 import stat
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,7 +42,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from . import leaf
+from . import invites, leaf
 from .envelope import check_agent
 from .errors import ConfigError
 
@@ -43,8 +50,8 @@ ENROLLED_DIR = "enrolled"
 ENROLLED_CERTS = ("pki", "enrolled")
 CA_CERT = ("tls", "ca.pem")
 CA_KEY = ("pki", "ca-key.pem")
-AUTH_BACKUP = ".auth.conf.prev"
-CERT_DAYS_DEFAULT = 90
+AUTH_BACKUP = ("onboarding", "auth.conf.prev")
+CERT_DAYS_DEFAULT = 30
 CERT_DAYS_MAX = 365
 MAX_CSR_BYTES = 8 * 1024
 _HASH_RE = re.compile(r"\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}")
@@ -324,6 +331,7 @@ def _write_atomic(path: Path, data: str, mode: int) -> None:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        invites.match_dir_owner(fd, path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             os.fchmod(fh.fileno(), mode)
             fh.write(data)
@@ -336,19 +344,90 @@ def _write_atomic(path: Path, data: str, mode: int) -> None:
         raise
 
 
-def _rewrite_in_place(path: Path, data: str) -> None:
-    """Overwrite a file keeping its inode (a single-file bind mount in the hub container follows the
-    inode). The previous content is kept in AUTH_BACKUP first."""
-    old = path.read_text("utf-8")
-    _write_atomic(path.with_name(AUTH_BACKUP), old, 0o600)
-    raw = data.encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+def check_not_replaced(path: Path) -> None:
+    """Refuse a file that was replaced on the host under a single-file bind mount: the mount then
+    shows the old, unlinked inode (no links left), and changes to it would never reach the hub."""
     try:
-        os.pwrite(fd, raw, 0)
-        os.ftruncate(fd, len(raw))
-        os.fsync(fd)
+        st = os.stat(path)
+    except FileNotFoundError:
+        return
+    if st.st_nlink == 0:
+        raise ConfigError(
+            f"{path} was replaced on the host (gen-auth.sh?) after this process opened its mount: "
+            "recreate the gateway and hub containers"
+        )
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """pwrite every byte from offset 0 (os.pwrite may write less than asked)."""
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        n = os.pwrite(fd, view[offset:], offset)
+        if n <= 0:
+            raise OSError(f"short write at byte {offset}")
+        offset += n
+
+
+def _read_all(fd: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < size:
+        chunk = os.pread(fd, size - offset, offset)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        offset += len(chunk)
+    return b"".join(chunks)
+
+
+def _rewrite_in_place(path: Path, data: str) -> None:
+    """Overwrite a file keeping its inode (a single-file bind mount follows the inode).
+
+    Never torn at the logical level: the new text is first written padded with newlines to at least
+    the old length (blank lines are valid in every file rewritten here) and synced, then truncated
+    to its own length and read back. A crash before the truncate leaves the new text plus
+    blank lines; a short or failed write restores the previous bytes."""
+    check_not_replaced(path)
+    raw = data.encode("utf-8")
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        old_size = os.fstat(fd).st_size
+        old = _read_all(fd, old_size)
+        padded = raw + b"\n" * max(0, old_size - len(raw))
+        try:
+            _write_all(fd, padded)
+            os.fsync(fd)
+            os.ftruncate(fd, len(raw))
+            os.fsync(fd)
+            if os.fstat(fd).st_size != len(raw) or _read_all(fd, len(raw)) != raw:
+                raise OSError(f"{path}: the written bytes do not read back")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                _write_all(fd, old + b"\n" * max(0, len(padded) - old_size))
+                os.ftruncate(fd, old_size)
+                os.fsync(fd)
+            raise
     finally:
         os.close(fd)
+
+
+def _replace(path: Path, data: str, mode: int) -> None:
+    """In place when the file exists (it may be a bind mount), else created atomically."""
+    if path.exists():
+        _rewrite_in_place(path, data)
+    else:
+        _write_atomic(path, data, mode)
+
+
+def rewrite_auth(hub_dir: Path, data: str) -> None:
+    """auth.conf in place, its previous content kept in AUTH_BACKUP first."""
+    auth = hub_dir / "auth.conf"
+    check_not_replaced(auth)
+    backup = _path(hub_dir, AUTH_BACKUP)
+    backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_atomic(backup, auth.read_text("utf-8"), 0o600)
+    _rewrite_in_place(auth, data)
 
 
 def _set_trusted(hub_dir: Path, name: str, public_key: str | None) -> None:
@@ -359,7 +438,7 @@ def _set_trusted(hub_dir: Path, name: str, public_key: str | None) -> None:
         lines.append(f'{name} = "{public_key}"')
     new = "\n".join(lines) + "\n"
     tomllib.loads(new)  # never write a file the clients could not parse
-    _write_atomic(path, new, 0o644)
+    _replace(path, new, 0o644)
 
 
 def _set_grant(hub_dir: Path, name: str, project: str | None, task_role: str | None) -> None:
@@ -373,7 +452,7 @@ def _set_grant(hub_dir: Path, name: str, project: str | None, task_role: str | N
     if task_role and project:
         kept.append(f"worker {name} {project} {task_role}")
     if kept != lines or not path.exists():
-        _write_atomic(path, "\n".join(kept) + "\n", 0o644)
+        _replace(path, "\n".join(kept) + "\n", 0o644)
 
 
 def read_identity(hub_dir: Path, name: str) -> Identity | None:
@@ -405,49 +484,105 @@ def check_identity(identity: Identity) -> Identity:
     return identity
 
 
-def add(hub_dir: Path, identity: Identity, cert_pem: bytes) -> None:
-    """Write every hub-side file of a new identity. The caller reloads the hub afterwards, and
-    calls remove() if anything later fails."""
+def read_auth(hub_dir: Path) -> str:
+    """auth.conf, without the blank lines an interrupted in-place rewrite may leave at its end."""
+    return (hub_dir / "auth.conf").read_text("utf-8").rstrip("\n") + "\n"
+
+
+def candidate_auth(hub_dir: Path, identity: Identity) -> str:
+    """auth.conf as it will be with IDENTITY's user block (validated as gen-auth.sh output)."""
     check_identity(identity)
-    auth = hub_dir / "auth.conf"
-    text = auth.read_text("utf-8")
+    text = read_auth(hub_dir)
     new_text = splice_in(splice_out(text, identity.name), render_block(identity, text))
     leaf.parse_auth(new_text)  # the result must still parse as gen-auth.sh output
-    for sub, mode in ((hub_dir / ENROLLED_DIR, 0o700), (_path(hub_dir, ENROLLED_CERTS), 0o755)):
-        sub.mkdir(mode=mode, parents=True, exist_ok=True)
-    _write_atomic(hub_dir / ENROLLED_DIR / f"{identity.name}.toml", identity.toml(), 0o600)
+    return new_text
+
+
+def add(hub_dir: Path, identity: Identity, cert_pem: bytes, auth_text: str | None = None) -> None:
+    """Stage every hub-side file of a new identity but its commit record: the certificate, the
+    work-queue grant, the pinned key and the auth.conf user block. The caller reloads the hub,
+    checks the user can log in, then calls commit(); on any failure it calls remove(identity=...)."""
+    new_text = auth_text if auth_text is not None else candidate_auth(hub_dir, identity)
+    for name in ("auth.conf", "roles.conf", "trusted_keys.toml"):
+        check_not_replaced(hub_dir / name)
+    _path(hub_dir, ENROLLED_CERTS).mkdir(mode=0o755, parents=True, exist_ok=True)
     _write_atomic(_path(hub_dir, ENROLLED_CERTS) / f"{identity.name}-cert.pem", cert_pem.decode(), 0o644)
     if identity.task_role:
         _set_grant(hub_dir, identity.name, identity.project, identity.task_role)
     if identity.public_key:
         _set_trusted(hub_dir, identity.name, identity.public_key)
-    _rewrite_in_place(auth, new_text)
+    rewrite_auth(hub_dir, new_text)
 
 
-def remove(hub_dir: Path, name: str) -> bool:
-    """Undo add() (also used to revoke an enrollment). Returns whether anything was enrolled. The
-    caller reloads the hub afterwards. The certificate stays valid for TLS until it expires (NATS
-    has no revocation list), but without its hub user it logs in as nobody."""
+def commit(hub_dir: Path, identity: Identity) -> None:
+    """The commit record: from now on gen-auth.sh keeps this identity on every run."""
+    check_identity(identity)
+    (hub_dir / ENROLLED_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_atomic(hub_dir / ENROLLED_DIR / f"{identity.name}.toml", identity.toml(), 0o600)
+
+
+def uncommitted(hub_dir: Path) -> list[str]:
+    """Enrollments interrupted between add() and commit() (a crash): a gateway user block in
+    auth.conf, or an issued certificate (the first file add() writes), without a commit record.
+    They must be removed before the gateway serves again."""
+    try:
+        text = read_auth(hub_dir)
+    except FileNotFoundError:
+        text = ""
+    names = re.findall(r"(?m)^    # enrolled by cpeer gateway: ([a-z0-9][a-z0-9_-]{0,63})$", text)
+    certs = sorted(_path(hub_dir, ENROLLED_CERTS).glob("*-cert.pem"))
+    names += [c.name[: -len("-cert.pem")] for c in certs]
+    found = dict.fromkeys(n for n in names if not (hub_dir / ENROLLED_DIR / f"{n}.toml").exists())
+    return list(found)
+
+
+def remove(hub_dir: Path, name: str, identity: Identity | None = None) -> bool:
+    """Undo add() and commit() (also used to revoke an enrollment). Returns whether anything was
+    enrolled. The caller reloads the hub afterwards. The certificate stays valid for TLS until it
+    expires (NATS has no revocation list), but without its hub user it logs in as nobody.
+
+    With IDENTITY (the rollback of a failed enrollment) every file add() may have written is
+    removed even without a commit record or an auth.conf block. Every step is tried; the first
+    error is raised at the end."""
     check_agent(name)
     found = False
-    auth = hub_dir / "auth.conf"
-    text = auth.read_text("utf-8")
+    errors: list[BaseException] = []
+    text = read_auth(hub_dir)
     record = hub_dir / ENROLLED_DIR / f"{name}.toml"
-    identity = read_identity(hub_dir, name)
-    if identity is None and _marker(name) not in text:
+    stored = read_identity(hub_dir, name)
+    if stored is None and identity is None and _marker(name) not in text:
         return False  # not enrolled: identities of gen-auth.sh are never touched here
+    known = stored or identity
     new_text = splice_out(text, name)
     if new_text != text:
-        _rewrite_in_place(auth, new_text)
         found = True
-    if identity is not None:
+        try:
+            rewrite_auth(hub_dir, new_text)
+        except BaseException as exc:  # noqa: BLE001 - keep cleaning, re-raised below
+            errors.append(exc)
+    steps: list[tuple[bool, Callable[[], None]]] = [
+        (bool(known and known.public_key), lambda: _set_trusted(hub_dir, name, None)),
+        (bool(known and known.task_role), lambda: _set_grant(hub_dir, name, None, None)),
+        (record.exists(), record.unlink),
+    ]
+    for wanted, step in steps:
+        if not wanted:
+            continue
         found = True
-        if identity.public_key:
-            _set_trusted(hub_dir, name, None)
-        _set_grant(hub_dir, name, None, None)
-        record.unlink()
+        try:
+            step()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
     cert = _path(hub_dir, ENROLLED_CERTS) / f"{name}-cert.pem"
     if cert.exists():
         found = True
-        cert.rename(cert.with_name(f"{name}-cert.pem.revoked"))
+        try:
+            if stored is None:
+                cert.unlink()  # never committed: nothing to keep for the audit
+            else:
+                cert.rename(cert.with_name(f"{name}-cert.pem.revoked"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+    if errors:
+        raise errors[0]
     return found

@@ -57,8 +57,12 @@ them passing; see [docs/leaf-nodes.md](docs/leaf-nodes.md).
 The onboarding gateway (`cpeer gateway`, docs/onboarding.md) holds the CA key and rewrites the hub's
 `auth.conf`. Its user blocks must stay equal to what `deploy/gen-auth.sh` generates for the same role
 (`tests/test_gateway.py` compares them), every route must be in its OpenAPI document, and every
-enrollment refusal must keep the same fixed answer. Its live test (`tests/test_gateway_live.py`)
-starts its own TLS hub with podman or docker: set `CPEER_TEST_GATEWAY=1`.
+enrollment refusal must keep the same fixed answer. An enrollment is all or nothing: `enrolled/NAME.toml`
+is its commit record and is written last, and a failure at any step must leave nothing a later
+`gen-auth.sh` run turns into an identity (`tests/test_gateway.py` injects one at every step). The
+gateway's hub identity may only write its audit entries: never give it consumer creation or message
+reads. Its live test (`tests/test_gateway_live.py`) starts its own TLS hub with podman or docker: set
+`CPEER_TEST_GATEWAY=1`.
 
 Add or update a focused test beside every behavior change (`tests/test_*.py`).
 
