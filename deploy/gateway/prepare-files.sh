@@ -71,11 +71,17 @@ chmod 755 pki/enrolled
 chmod 600 auth.conf pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem"
 chmod 644 roles.conf trusted_keys.toml
 # The gateway's user chose these names: every byte that is not printable ASCII (escape sequences,
-# newlines) is shown as '?' so nothing it wrote reaches root's terminal as control characters.
+# newlines) is shown as '?' so nothing it wrote reaches root's terminal as control characters. find
+# writes to a file first, so a failing find still stops the script (set -e; a pipe would hide it).
+listing=$(mktemp)
+trap 'rm -f "$listing"' EXIT
 for d in enrolled pki/enrolled onboarding; do
-  others=$(find "$d" -mindepth 1 -maxdepth 1 ! -user "$uid" -print0 | LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n')
+  find "$d" -mindepth 1 -maxdepth 1 ! -user "$uid" -print0 > "$listing"
+  others=$(LC_ALL=C tr -c '[:print:]\000' '?' < "$listing" | tr '\000' '\n')
   [ -z "$others" ] || printf 'left as they are (not owned by uid %s; check them, e.g. ls -lb):\n%s\n' "$uid" "$others" >&2
 done
+rm -f "$listing"
+trap - EXIT
 # The reload trigger of the systemd deployment (cpeer-hub-reload.path watches it; the gateway touches
 # it). Created here, never by hand: with SELinux enforcing, a file that arrives with another label
 # (copied or moved in, or made by a root shell elsewhere) cannot be watched by the .path unit, and

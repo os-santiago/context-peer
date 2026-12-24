@@ -424,6 +424,34 @@ def test_a_post_refused_before_its_body_is_read_still_gets_its_answer(hub):
     with running(make_gateway(hub)) as url:
         for _ in range(5):
             assert raw_request(url, hub, "POST", "/nowhere", body, headers)[0] == 404
+        # Past int()'s digit limit (4300) and a digit that int() refuses: still the plain answer.
+        padded = {**headers, "Content-Length": "0" * 5000 + "1"}
+        assert raw_request(url, hub, "POST", "/nowhere", b"x", padded)[0] == 404
+        assert raw_request(url, hub, "POST", "/enrollments", b"x", padded)[0] == 400  # one byte, not JSON
+        # No body sent: one with an unusable length cannot be drained, so its bytes would reset.
+        superscript = {**headers, "Content-Length": "\u00b2"}
+        assert raw_request(url, hub, "POST", "/enrollments", b"", superscript)[0] == 400
+        assert raw_request(url, hub, "POST", "/nowhere", b"", superscript)[0] == 404
+
+
+@pytest.mark.parametrize(
+    ("header", "length"),
+    [
+        (None, None),
+        ("", None),
+        ("12", 12),
+        ("0" * 5000 + "7", 7),
+        ("0", 0),
+        ("9" * 5000, 10**18),  # capped, never converted
+        ("\u00b2", None),  # a digit to str.isdigit, not to int
+        ("1 2", None),
+        ("-1", None),
+    ],
+)
+def test_content_length_is_parsed_without_ever_raising(header, length):
+    handler = object.__new__(gateway._Handler)
+    handler.headers = {} if header is None else {"Content-Length": header}
+    assert handler._content_length() == length
 
 
 def test_request_size_framing_and_strict_schema(hub):
@@ -1474,6 +1502,18 @@ def test_prepare_files_refuses_a_gateway_directory_that_is_not_a_directory(hub, 
         assert out.returncode == 1 and f"{directory} is not a directory" in out.stderr
     assert ({p: _state(p) for p in (target / "keep",)}, os.stat(target)) == before
     assert os.lstat(path).st_uid != 54321 and (hub / "auth.conf").stat().st_uid != 54321  # nothing given
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_a_failing_listing_stops_prepare_files(hub, outside):
+    """The listing filters find's output: a find that fails must still stop the script, never end
+    in its success message."""
+    real = shutil.which("find")
+    shim = outside / "shim"
+    _shim(shim, "find", f'case " $* " in *" -print0 "*) exit 1 ;; esac\nexec {real} "$@"\n')
+    out = _prepare(hub, path=str(shim))
+    assert out.returncode != 0 and "owns the gateway's files" not in out.stderr
 
 
 @needs_scripts

@@ -1172,12 +1172,11 @@ class _Handler(BaseHTTPRequestHandler):
         """The request body, read fully before any refusal so the client gets the answer rather
         than a connection reset. No chunked bodies; at most MAX_BODY_BYTES; JSON only."""
         self._body_handled = True  # read or refused here: _dispatch must not drain it again
-        length = self.headers.get("Content-Length")
-        if length is None:
+        if self.headers.get("Content-Length") is None:
             raise HttpError(411)
-        if not length.isdigit():
+        n = self._content_length()
+        if n is None:
             raise HttpError(400)
-        n = int(length)
         if n > MAX_BODY_BYTES:
             if n <= DRAIN_MAX_BYTES:
                 with contextlib.suppress(OSError):
@@ -1191,15 +1190,25 @@ class _Handler(BaseHTTPRequestHandler):
             raise HttpError(400)
         return data
 
+    def _content_length(self) -> int | None:
+        """Content-Length as a number, or None unless it is plain ASCII digits ("²" is a digit to
+        str.isdigit, not to int). Leading zeros are dropped and an absurd length is capped, so int()
+        never meets Python's limit on the number of digits it converts."""
+        raw = self.headers.get("Content-Length") or ""
+        if not (raw.isascii() and raw.isdigit()):
+            return None
+        digits = raw.lstrip("0") or "0"
+        return int(digits) if len(digits) <= 18 else 10**18
+
     def _drain(self) -> None:
         """Read and drop the body of a request refused before _body (the per-source limit, an
         unknown route), so the client gets the answer rather than a connection reset. Only a body
         with a plain Content-Length of at most DRAIN_MAX_BYTES, within the read deadline."""
-        length = self.headers.get("Content-Length") or ""
-        if not length.isdigit() or int(length) > DRAIN_MAX_BYTES or self.headers.get("Transfer-Encoding"):
+        n = self._content_length()
+        if n is None or n > DRAIN_MAX_BYTES or self.headers.get("Transfer-Encoding"):
             return
         with contextlib.suppress(OSError):
-            self.rfile.read(int(length))
+            self.rfile.read(n)
 
     def _dispatch(self, method: str) -> None:
         gateway = self.server.gateway
