@@ -408,6 +408,106 @@ def test_rate_limits_per_source_and_per_invite(hub):
         assert post_json(url, hub, {"x": 1})[0] == 429
 
 
+def test_a_post_refused_before_its_body_is_read_still_gets_its_answer(hub):
+    """A refusal sent before the body was read (the per-source limit, an unknown route) closes the
+    connection with unread data, which the client sees as a reset instead of the answer: the gateway
+    drains such a body first (within DRAIN_MAX_BYTES and the read deadline)."""
+    headers = {"Content-Type": "application/json"}
+    body = b'{"pad": "' + b"x" * (gateway.MAX_BODY_BYTES - 16) + b'"}'
+    with running(make_gateway(hub, requests_per_minute=1)) as url:
+        assert raw_request(url, hub, "GET", "/ca.pem")[0] == 200
+        for _ in range(5):
+            assert raw_request(url, hub, "POST", "/enrollments", body, headers) == (
+                429,
+                b'{"error": "too many requests"}',
+            )
+    with running(make_gateway(hub)) as url:
+        for _ in range(5):
+            assert raw_request(url, hub, "POST", "/nowhere", body, headers)[0] == 404
+        # Past int()'s digit limit (4300) and a digit that int() refuses: still the plain answer.
+        padded = {**headers, "Content-Length": "0" * 5000 + "1"}
+        assert raw_request(url, hub, "POST", "/nowhere", b"x", padded)[0] == 404
+        assert raw_request(url, hub, "POST", "/enrollments", b"x", padded)[0] == 400  # one byte, not JSON
+        # No body sent: one with an unusable length cannot be drained, so its bytes would reset.
+        superscript = {**headers, "Content-Length": "\u00b2"}
+        assert raw_request(url, hub, "POST", "/enrollments", b"", superscript)[0] == 400
+        assert raw_request(url, hub, "POST", "/nowhere", b"", superscript)[0] == 404
+
+
+@pytest.mark.parametrize(
+    ("header", "length"),
+    [
+        (None, None),
+        ("", None),
+        ("12", 12),
+        ("0" * 5000 + "7", 7),
+        ("0", 0),
+        ("9" * 5000, 10**18),  # capped, never converted
+        ("\u00b2", None),  # a digit to str.isdigit, not to int
+        ("1 2", None),
+        ("-1", None),
+        (["2", "2"], None),  # more than one Content-Length header, even equal ones
+        (["2", "40"], None),
+    ],
+)
+def test_content_length_is_parsed_without_ever_raising(header, length):
+    handler = object.__new__(gateway._Handler)
+    handler.headers = http.client.HTTPMessage()
+    for value in [] if header is None else [header] if isinstance(header, str) else header:
+        handler.headers["Content-Length"] = value  # Message.__setitem__ appends
+    assert handler._content_length() == length
+
+
+def _answer_without_a_body(url: str, hub: Path, path: str, headers: list[tuple[str, str]]) -> int:
+    """Send only the headers of a POST and read the answer within 4 s: a gateway that waited for a
+    body it must not drain would answer only after SOCKET_TIMEOUT (10 s)."""
+    target = onboard.parse_url(url)
+    conn = http.client.HTTPSConnection(target.host, target.port, context=ctx_for(hub), timeout=4)
+    try:
+        conn.putrequest("POST", path, skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value)
+        conn.endheaders()
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_a_refusal_never_waits_for_a_body_it_must_not_drain(hub):
+    """_drain reads only a plain Content-Length of at most DRAIN_MAX_BYTES: a larger one, a chunked
+    request, two Content-Length headers or a client waiting for 100 Continue get the refusal at once
+    (and a reset if they did send)."""
+    json_ct = ("Content-Type", "application/json")
+    with running(make_gateway(hub)) as url:
+        for headers in (
+            [json_ct, ("Content-Length", str(gateway.DRAIN_MAX_BYTES + 1))],
+            [json_ct, ("Content-Length", "100"), ("Transfer-Encoding", "chunked")],
+            [json_ct, ("Content-Length", "100"), ("Content-Length", "100")],
+            [json_ct, ("Content-Length", "100"), ("Expect", "100-continue")],  # holds its body
+        ):
+            started = time.monotonic()
+            assert _answer_without_a_body(url, hub, "/nowhere", headers) == 404, headers
+            assert time.monotonic() - started < 4
+        twice = [json_ct, ("Content-Length", "2"), ("Content-Length", "2")]
+        assert _answer_without_a_body(url, hub, "/enrollments", twice) == 400
+
+
+def test_a_valid_enrollment_with_transfer_encoding_is_refused(hub):
+    """A valid JSON enrollment sent with Transfer-Encoding next to Content-Length is refused (a proxy
+    in front could frame it differently), and its invite stays usable."""
+    token, record = invite(hub, "framed")
+    data = json.dumps(request_for(token)[0]).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "Transfer-Encoding": "chunked",
+        "Content-Length": str(len(data)),
+    }
+    with running(make_gateway(hub)) as url:
+        assert raw_request(url, hub, "POST", "/enrollments", data, headers)[0] == 400
+        assert status_of(hub, record["id"]) == "active"
+        assert post_json(url, hub, request_for(token)[0])[0] == 201  # the control: it was valid
+
+
 def test_request_size_framing_and_strict_schema(hub):
     token, record = invite(hub, "strict")
     good, _ = request_for(token)
@@ -1114,24 +1214,71 @@ def _check_volume(tmp_path: Path, existing: list[str], *args: str) -> subprocess
     )
 
 
+MISSING, AMBIGUOUS = "does not exist, but these do", "exists, but so do these"
+
+
 @pytest.mark.parametrize(
-    ("existing", "args", "ok"),
+    ("existing", "args", "refusal"),
     [
-        ([], [], True),  # a new hub
-        (["cpeer-data"], [], True),
-        (["other", "cpeer-data"], ["cpeer-data"], True),
-        (["deploy_cpeer-data"], [], False),  # an older compose hub: its streams are there
-        (["deploy_cpeer-data"], ["cpeer-data"], False),
-        (["deploy_cpeer-data"], ["deploy_cpeer-data"], True),
-        (["cpeer-data"], ["deploy_cpeer-data"], False),  # a podman run hub, compose pointed elsewhere
-        (["unrelated"], [], True),
+        ([], [], None),  # a new hub
+        (["cpeer-data"], [], None),
+        (["other", "cpeer-data"], ["cpeer-data"], None),
+        (["deploy_cpeer-data"], [], MISSING),  # an older compose hub: its streams are there
+        (["deploy_cpeer-data"], ["cpeer-data"], MISSING),
+        (["deploy_cpeer-data"], ["deploy_cpeer-data"], None),
+        (["cpeer-data"], ["deploy_cpeer-data"], MISSING),  # a podman run hub, compose pointed elsewhere
+        (["unrelated"], [], None),
+        (["cpeer-data"], ["cpeer.data"], MISSING),  # a fixed string, not a pattern
+        (["cpeerXdata"], ["cpeer.data"], None),  # not a data volume (no "cpeer-data" in its name)
+        (["cpeer-data-old"], [], MISSING),  # a renamed copy is a data volume too
+        (["cpeer-data", "deploy_cpeer-data"], [], AMBIGUOUS),  # an empty cpeer-data next to the real one
+        (["deploy_cpeer-data", "cpeer-data"], ["deploy_cpeer-data"], AMBIGUOUS),
+        (["cpeer-data", "cpeer-data-old"], [], AMBIGUOUS),
+        (["cpeer-data", "cpeer-data-old"], ["--ignore", "cpeer-data-old"], None),  # a declared backup
+        (["cpeer-data", "cpeer-data-old"], ["--ignore", "cpeer-data-old", "cpeer-data"], None),
+        (["cpeer-data", "cpeer-data-old", "deploy_cpeer-data"], ["--ignore", "cpeer-data-old"], AMBIGUOUS),
+        (["cpeer-data-old"], ["--ignore", "cpeer-data-old"], None),  # only a backup: a new hub
+        (["cpeer-data.old"], ["--ignore", "cpeer-dataXold"], MISSING),  # --ignore is a fixed string too
     ],
 )
-def test_the_data_volume_check(tmp_path, existing, args, ok):
+def test_the_data_volume_check(tmp_path, existing, args, refusal):
     out = _check_volume(tmp_path, existing, *args)
-    assert (out.returncode == 0) is ok, out.stderr
-    if not ok:
-        assert out.returncode == 1 and "does not exist, but these do" in out.stderr
+    if refusal is None:
+        assert out.returncode == 0, out.stderr
+    else:
+        assert out.returncode == 1 and refusal in out.stderr, out.stderr
+        listed = [ln.strip() for ln in out.stderr.splitlines() if ln.startswith("  ")]
+        ignored = args[args.index("--ignore") + 1] if "--ignore" in args else None
+        volume = next((a for a in args if a != ignored and a != "--ignore"), "cpeer-data")
+        assert listed == [v for v in existing if "cpeer-data" in v and v not in (volume, ignored)]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--ignore", "bad name"],
+        ["--ignore"],
+        ["--ignore", "cpeer-data", "cpeer-data"],  # the volume itself
+        ["cpeer-data", "deploy_cpeer-data"],
+        ["--force"],
+    ],
+)
+def test_the_data_volume_check_refuses_bad_arguments(tmp_path, args):
+    assert _check_volume(tmp_path, ["cpeer-data"], *args).returncode == 2
+
+
+def test_the_data_volume_check_fails_closed_when_the_engine_fails(tmp_path):
+    engine = tmp_path / "engine"
+    engine.write_text("#!/bin/sh\nexit 125\n")
+    engine.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "CPEER_DATA_VOLUME"}
+    out = subprocess.run(
+        [str(DEPLOY_DIR / "check-data-volume.sh")],
+        capture_output=True,
+        text=True,
+        env={**env, "CPEER_ENGINE": str(engine)},
+    )
+    assert out.returncode != 0
 
 
 def test_the_data_volume_check_takes_the_compose_variable(tmp_path):
@@ -1253,9 +1400,11 @@ def outside() -> Path:
     shutil.rmtree(path)
 
 
-def _prepare(hub: Path, *args: str, path: str | None = None) -> subprocess.CompletedProcess:
+def _prepare(
+    hub: Path, *args: str, path: str | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
-    env = dict(os.environ)
+    env = {**os.environ, **(env or {})}
     if path is not None:
         env["PATH"] = f"{path}:{env['PATH']}"
     return subprocess.run(
@@ -1362,6 +1511,114 @@ def test_a_first_run_gives_away_what_root_put_in_its_own_directories(hub, outsid
     assert (hub / "onboarding" / "invites.json").stat().st_uid == 54321
     assert os.lstat(hub / "onboarding" / "stray").st_uid == 54321  # the link itself
     assert _state(victim) == before
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_a_first_run_gives_the_entries_away_before_their_directory(hub, outside):
+    """While root's chown -h walks a directory's entries, the directory is still root's: the
+    gateway's user cannot add or swap an entry (a hard link to a root file) in the meantime."""
+    real = shutil.which("chown")
+    shim, calls = outside / "shim", outside / "chown.calls"
+    _shim(
+        shim,
+        "chown",
+        f'case " $* " in *" onboarding/invites.json "*) stat -c %u onboarding >> {calls} ;; esac\n'
+        f'exec {real} "$@"\n',
+    )
+    (hub / "onboarding").mkdir(mode=0o700)
+    (hub / "onboarding" / "invites.json").write_text("{}")
+    out = _prepare(hub, path=str(shim))
+    assert out.returncode == 0, out.stderr
+    assert (hub / "onboarding" / "invites.json").stat().st_uid == 54321
+    assert calls.read_text().splitlines() == [str(os.geteuid())]  # onboarding/ was still root's
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+@pytest.mark.parametrize("directory", ["enrolled", "pki/enrolled", "onboarding"])
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_prepare_files_refuses_a_gateway_directory_that_is_not_a_directory(hub, outside, directory, kind):
+    """The three gateway directories must be real directories: through a symlink, root would hand the
+    gateway (or rewrite) whatever it points to."""
+    target = outside / "target"
+    target.mkdir()
+    (target / "keep").write_text("root's\n")
+    path = hub / directory
+    if path.exists() or path.is_symlink():
+        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+    if kind == "symlink":
+        path.symlink_to(target, target_is_directory=True)
+    else:
+        path.write_text("not a directory\n")
+    before = {p: _state(p) for p in (target / "keep",)}, os.stat(target)
+    out = _prepare(hub)
+    assert out.returncode != 0
+    if kind == "symlink":
+        assert out.returncode == 1 and f"{directory} is not a directory" in out.stderr
+    assert ({p: _state(p) for p in (target / "keep",)}, os.stat(target)) == before
+    assert os.lstat(path).st_uid != 54321 and (hub / "auth.conf").stat().st_uid != 54321  # nothing given
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_a_failing_listing_stops_prepare_files(hub, outside):
+    """The listing filters find's output: a find that fails must still stop the script, never end
+    in its success message."""
+    real = shutil.which("find")
+    shim = outside / "shim"
+    _shim(shim, "find", f'case " $* " in *" -print0 "*) exit 1 ;; esac\nexec {real} "$@"\n')
+    out = _prepare(hub, path=str(shim))
+    assert out.returncode != 0 and "owns the gateway's files" not in out.stderr
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_the_listing_file_never_lives_in_a_tmpdir_the_gateway_can_write(hub, outside):
+    """Root may run the script with a TMPDIR the gateway's user can write (sudo -E). The listing file
+    is reopened by path between directories, so it must live in the hub directory: here the gateway's
+    user swaps everything in its TMPDIR for a link to a root file each time tr runs."""
+    first = _prepare(hub)
+    assert first.returncode == 0, first.stderr
+    tmpdir = outside / "gateway-tmp"
+    tmpdir.mkdir(mode=0o700)
+    os.chown(tmpdir, 54321, 54321)
+    victim = outside / "victim"
+    victim.write_text("root's\n")
+    victim.chmod(0o600)
+    before = _state(victim)
+    real, shim = shutil.which("tr"), outside / "shim"
+    swap = f'for f in "$1"/*; do [ -e "$f" ] || continue; rm -f "$f"; ln -s {victim} "$f"; done'
+    _shim(
+        shim,
+        "tr",
+        f"setpriv --reuid=54321 --regid=54321 --clear-groups sh -c '{swap}' _ {tmpdir}\n"
+        f'ls -A {tmpdir} >> {outside}/seen\nexec {real} "$@"\n',
+    )
+    out = _prepare(hub, path=str(shim), env={"TMPDIR": str(tmpdir)})
+    assert out.returncode == 0, out.stderr
+    assert _state(victim) == before
+    assert not (outside / "seen").read_text().strip()  # nothing was ever created in TMPDIR
+    assert not list(hub.glob(".prepare-files.*"))  # and nothing is left in the hub
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_the_left_alone_listing_never_prints_control_characters(hub):
+    """The gateway's user picks the names in its directories: the listing of entries it does not own
+    shows every unprintable byte as '?', so no escape sequence reaches root's terminal."""
+    first = _prepare(hub)
+    assert first.returncode == 0, first.stderr
+    name = "x\x1b]0;owned\x07\nfake line\r\xc3\xa9"
+    (hub / "onboarding").joinpath(os.fsdecode(name.encode("latin-1"))).write_text("")
+    out = subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
+        cwd=hub,
+        capture_output=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert b"onboarding/x?]0;owned??fake line???\n" in out.stderr
+    assert not set(out.stderr) & (set(range(32)) - {10} | set(range(127, 256)))
 
 
 # -- rollback confirmation, deadlines, repair, lock ---------------------------------------------------

@@ -1171,12 +1171,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _body(self) -> bytes:
         """The request body, read fully before any refusal so the client gets the answer rather
         than a connection reset. No chunked bodies; at most MAX_BODY_BYTES; JSON only."""
-        length = self.headers.get("Content-Length")
-        if length is None:
+        self._body_handled = True  # read or refused here: _dispatch must not drain it again
+        if self.headers.get("Content-Length") is None:
             raise HttpError(411)
-        if not length.isdigit():
+        n = self._content_length()
+        if n is None:
             raise HttpError(400)
-        n = int(length)
         if n > MAX_BODY_BYTES:
             if n <= DRAIN_MAX_BYTES:
                 with contextlib.suppress(OSError):
@@ -1190,9 +1190,38 @@ class _Handler(BaseHTTPRequestHandler):
             raise HttpError(400)
         return data
 
+    def _content_length(self) -> int | None:
+        """Content-Length as a number, or None unless it is plain ASCII digits ("²" is a digit to
+        str.isdigit, not to int), and None for more than one Content-Length header. Leading zeros
+        are dropped and an absurd length is capped, so int() never meets Python's limit on the
+        number of digits it converts."""
+        values = self.headers.get_all("Content-Length") or []
+        if len(values) != 1:
+            return None
+        raw = values[0]
+        if not (raw.isascii() and raw.isdigit()):
+            return None
+        digits = raw.lstrip("0") or "0"
+        return int(digits) if len(digits) <= 18 else 10**18
+
+    def _drain(self) -> None:
+        """Read and drop the body of a request refused before _body (the per-source limit, an
+        unknown route), so the client gets the answer rather than a connection reset. Only a body
+        with a plain Content-Length of at most DRAIN_MAX_BYTES, within the read deadline. Never for
+        a client that sent Expect (100-continue): this HTTP/1.0 server sends no interim answer, so
+        such a client may hold its body until it hears back."""
+        n = self._content_length()
+        if n is None or n > DRAIN_MAX_BYTES or self.headers.get("Transfer-Encoding"):
+            return
+        if self.headers.get("Expect") is not None:
+            return
+        with contextlib.suppress(OSError):
+            self.rfile.read(n)
+
     def _dispatch(self, method: str) -> None:
         gateway = self.server.gateway
         source = self.client_address[0]
+        self._body_handled = False
         try:
             if not gateway.source_limiter.allow(source):
                 raise HttpError(429, retry_after=60)
@@ -1205,12 +1234,15 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._body() if method == "POST" else b""
             # Read in full: the read deadline ends here. Processing has its own (ENROLL_DEADLINE),
             # which rolls the enrollment back instead of cutting the connection mid-transaction.
+            self._body_handled = True  # nothing left to drain once the read deadline is gone
             timer = getattr(_READING, "timer", None)
             if timer is not None:
                 timer.cancel()
             status, data, ctype = getattr(gateway, name)(body, source)
             self._send(status, data, ctype)
         except HttpError as exc:
+            if not self._body_handled:
+                self._drain()
             self._send(exc.status, json.dumps({"error": ERRORS[exc.status]}).encode(), retry=exc.retry_after)
         except Exception as exc:  # never a traceback to the client
             log.error(
