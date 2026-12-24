@@ -62,7 +62,9 @@ is its commit record and is written last, and a failure at any step must leave n
 `gen-auth.sh` run turns into an identity (`tests/test_gateway.py` injects one at every step). The
 gateway's hub identity may only write its audit entries: never give it consumer creation or message
 reads. Its live test (`tests/test_gateway_live.py`) starts its own TLS hub with podman or docker: set
-`CPEER_TEST_GATEWAY=1`.
+`CPEER_TEST_GATEWAY=1`. The documented `podman run` path and `deploy/quadlet/` must keep the compose
+service's mounts and hardening (`tests/test_gateway.py` compares them), and invites never name a
+reserved agent id (`invites.RESERVED_PREFIXES`, which holds the reload canaries' prefix).
 
 Add or update a focused test beside every behavior change (`tests/test_*.py`).
 

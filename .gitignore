@@ -25,3 +25,5 @@ deploy/leaves/
 deploy/enrolled/
 deploy/onboarding/
 deploy/.auth.conf.prev
+# Per-deployment compose settings (CPEER_DATA_VOLUME, ...).
+deploy/.env

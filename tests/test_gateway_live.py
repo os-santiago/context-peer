@@ -27,7 +27,7 @@ import pytest
 from context_peer import cli, enrollment, gateway, invites, leaf, onboard, tasks
 from context_peer.client import LOG_BUCKET, STREAM, Peer, kv_keys
 from context_peer.config import Config, load, write
-from context_peer.errors import CpeerError
+from context_peer.errors import ConfigError, CpeerError
 
 from .gatewayhub import DEPLOY, build_hub, invite, run_script
 
@@ -418,6 +418,17 @@ def test_the_gateway_answers_201_only_for_a_user_the_hub_loaded(tmp_path, monkey
             async with Peer(fresh) as peer:
                 await peer.provision(["claude"], [PROJECT])
 
+        # A hub on empty storage (never provisioned, or started on a new data volume): the gateway
+        # refuses to start rather than enroll agents into a hub without their streams.
+        empty = gateway.Gateway(
+            hub,
+            server,
+            cfg=gateway.identity_config(hub, "gw", server),
+            reload=lambda: None,
+            config_test=gateway.command_config_test(config_test_argv()),
+        )
+        with pytest.raises(ConfigError, match="no KV_CPEER_LOG stream"):
+            empty.check()
         asyncio.run(provision_fresh())
 
         def sighup_new() -> None:

@@ -16,6 +16,10 @@
 #   sudo ./gateway/prepare-files.sh                                   # its files, for its own uid
 #   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP CPEER_HUB_URL=tls://HUB_IP:4222 \
 #     CPEER_GATEWAY_BIND=HUB_IP podman-compose --profile gateway up -d
+# Without podman-compose, docs/onboarding.md has the equivalent `podman run` commands; for a host that
+# reboots, deploy/quadlet/ has systemd units that start the gateway only after the hub.
+# The data volume must be chosen once, in deploy/.env (compose reads it): ./check-data-volume.sh,
+# then CPEER_DATA_VOLUME=cpeer-data for a new hub (see the end of this file). Compose refuses without.
 # After any gen-auth.sh run, recreate both containers (--force-recreate): auth.conf is replaced on
 # disk, and a single-file mount keeps showing the old file until then. The gateway refuses to
 # enroll meanwhile (it confirms each new user can log in).
@@ -89,3 +93,10 @@ services:
 
 volumes:
   cpeer-data:
+    # An explicit name, chosen by the operator: no default, so no compose run can silently start the
+    # hub on a new, empty volume. Without a name compose prefixes the project (directory) name, which
+    # misses a hub started with podman run (cpeer-data); a fixed default would miss a hub first started
+    # by an older compose file (PROJECT_cpeer-data). Run ./check-data-volume.sh, then put the name in
+    # deploy/.env: CPEER_DATA_VOLUME=cpeer-data for a new hub or a podman run one, or the existing
+    # PROJECT_cpeer-data.
+    name: ${CPEER_DATA_VOLUME:?set CPEER_DATA_VOLUME in deploy/.env first; run ./check-data-volume.sh (cpeer-data for a new hub)}
