@@ -1102,8 +1102,10 @@ only write its audit entries. Once the gateway's files are prepared
 (`prepare-files.sh`), run `gen-auth.sh` as root (`sudo ./gen-auth.sh ...`): it
 takes the gateway's lock and stops if it cannot. Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
 secret. MCP clients use the `cpeer_onboard` and `cpeer_next_task` tools. Setup,
-security model, revocation and deployment (compose profile, systemd, podman)
-are in [docs/onboarding.md](docs/onboarding.md).
+security model, revocation and deployment (compose profile, plain `podman run`,
+quadlets for boot order, systemd) are in [docs/onboarding.md](docs/onboarding.md).
+These commands are on `main` and in no release yet: see its [client
+version](docs/onboarding.md#client-version) note.
 
 ### Upgrading to per-recipient subjects
 

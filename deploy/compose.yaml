@@ -16,6 +16,9 @@
 #   sudo ./gateway/prepare-files.sh                                   # its files, for its own uid
 #   CPEER_NATS_CONF=nats-tls.conf CPEER_BIND=HUB_IP CPEER_HUB_URL=tls://HUB_IP:4222 \
 #     CPEER_GATEWAY_BIND=HUB_IP podman-compose --profile gateway up -d
+# Without podman-compose, docs/onboarding.md has the equivalent `podman run` commands; for a host that
+# reboots, deploy/quadlet/ has systemd units that start the gateway only after the hub.
+# The data volume is named cpeer-data (CPEER_DATA_VOLUME overrides it; see the end of this file).
 # After any gen-auth.sh run, recreate both containers (--force-recreate): auth.conf is replaced on
 # disk, and a single-file mount keeps showing the old file until then. The gateway refuses to
 # enroll meanwhile (it confirms each new user can log in).
@@ -89,3 +92,9 @@ services:
 
 volumes:
   cpeer-data:
+    # An explicit name, the one the README's `podman run` and the quadlets use. Without it compose
+    # prefixes the project (directory) name, and a compose run on a host that started the hub another
+    # way creates a new, empty volume: the hub then starts without its streams. A hub first started
+    # by an older compose file keeps its data in PROJECT_cpeer-data (see `podman volume ls`): set
+    # CPEER_DATA_VOLUME to that name.
+    name: ${CPEER_DATA_VOLUME:-cpeer-data}

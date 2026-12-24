@@ -11,6 +11,9 @@
 # With rootless podman, run it through the user namespace so the ids are the container's:
 #   podman unshare ./gateway/prepare-files.sh
 #
+# It also creates onboarding/reload-request (the systemd deployment's reload trigger) with the
+# SELinux label of onboarding/ (chcon --reference, only when SELinux is enabled).
+#
 # Written in place by the gateway: auth.conf, roles.conf, trusted_keys.toml (the containers mount
 # these files themselves), enrolled/, pki/enrolled/ and onboarding/. Read only: the CA key, the
 # hub's TLS files (its HTTPS certificate) and the gateway identity's own credentials and client
@@ -40,6 +43,17 @@ done
 grep -qx "gateway $id" roles.conf 2>/dev/null || {
   echo "roles.conf has no 'gateway $id' grant: run gen-auth.sh $id --gateway $id" >&2; exit 1; }
 mkdir -p enrolled pki/enrolled onboarding
+# The reload trigger of the systemd deployment (cpeer-hub-reload.path watches it; the gateway touches
+# it). Created here, never by hand: with SELinux enforcing, a file that arrives with another label
+# (copied or moved in, or made by a root shell elsewhere) cannot be watched by the .path unit, and
+# writes to it then do nothing, without an error. It gets onboarding/'s own label; without SELinux
+# this is a no-op.
+[ -e onboarding/reload-request ] || [ -L onboarding/reload-request ] || : > onboarding/reload-request
+[ -f onboarding/reload-request ] && [ ! -L onboarding/reload-request ] || {
+  echo "onboarding/reload-request is not a regular file" >&2; exit 1; }
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+  chcon --reference=onboarding onboarding/reload-request
+fi
 chown "$uid:$gid" auth.conf roles.conf trusted_keys.toml enrolled pki/enrolled onboarding \
   pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem"
 chmod 700 enrolled onboarding
@@ -47,7 +61,8 @@ chmod 700 enrolled onboarding
 chgrp "$gid" tls pki
 chmod 710 tls pki
 chmod 755 pki/enrolled
-chmod 600 auth.conf pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem"
+chmod 600 auth.conf pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem" \
+  onboarding/reload-request
 chmod 644 roles.conf trusted_keys.toml
 for f in enrolled/* onboarding/* onboarding/.lock pki/enrolled/*; do
   [ ! -e "$f" ] || chown "$uid:$gid" "$f"

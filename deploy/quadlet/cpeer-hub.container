@@ -1,0 +1,33 @@
+# Podman quadlet: the context-peer hub as a systemd service (docs/onboarding.md, "Boot order").
+# The same container as deploy/compose.yaml's "nats" service with CPEER_NATS_CONF=nats-tls.conf, but
+# systemd starts it at boot and starts cpeer-gateway.container only after it.
+#
+#   sudo cp cpeer-hub.container cpeer-gateway.container /etc/containers/systemd/
+#   sudoedit /etc/containers/systemd/cpeer-hub.container /etc/containers/systemd/cpeer-gateway.container
+#   sudo systemctl daemon-reload && sudo systemctl start cpeer-hub cpeer-gateway
+#
+# Replace HUB_DIR (the deploy/ directory) and HUB_IP. Rootless podman: ~/.config/containers/systemd/
+# and `systemctl --user` (enable lingering for the account so it starts at boot). Stop and remove a
+# hub started with podman run or compose first (`podman stop cpeer-hub && podman rm cpeer-hub`): the
+# container name is the same, and the data volume (cpeer-data) is kept and reused.
+[Unit]
+Description=context-peer hub (NATS JetStream, mTLS)
+
+[Container]
+Image=docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d
+ContainerName=cpeer-hub
+Exec=-c /etc/nats/nats-tls.conf
+PublishPort=HUB_IP:4222:4222
+PublishPort=127.0.0.1:8222:8222
+Volume=HUB_DIR/nats.conf:/etc/nats/nats.conf:ro,z
+Volume=HUB_DIR/nats-tls.conf:/etc/nats/nats-tls.conf:ro,z
+Volume=HUB_DIR/auth.conf:/etc/nats/auth.conf:ro,z
+Volume=HUB_DIR/tls:/etc/nats/tls:ro,z
+Volume=cpeer-data:/data
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

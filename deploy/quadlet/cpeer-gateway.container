@@ -1,0 +1,50 @@
+# Podman quadlet: the onboarding gateway (docs/onboarding.md) as a systemd service, started only
+# after the hub. It joins the hub's PID namespace (to send SIGHUP to its PID 1, nats-server), so it
+# cannot start before the hub: Requires= and After= order it, and a stop or restart of the hub stops
+# or restarts it too. The same hardening as deploy/compose.yaml's "gateway" service.
+#
+# Build the image first, from the repository root (Pull=never: it is never fetched):
+#   podman build -t localhost/context-peer-gateway:local -f deploy/gateway/Containerfile .
+# Then install it with cpeer-hub.container (see there). Replace HUB_DIR and HUB_IP. Run
+# deploy/gateway/prepare-files.sh first (rootless podman: through podman unshare).
+[Unit]
+Description=context-peer onboarding gateway (HTTPS 4223)
+Requires=cpeer-hub.service
+After=cpeer-hub.service
+
+[Container]
+Image=localhost/context-peer-gateway:local
+Pull=never
+ContainerName=cpeer-gateway
+User=10001
+Group=10001
+DropCapability=ALL
+AddCapability=KILL
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:size=16m,mode=1777
+PodmanArgs=--pid=container:cpeer-hub
+Exec=gateway --hub-dir=/hub --hub-url=tls://HUB_IP:4222 --identity=gateway --listen=0.0.0.0 --reload-pid=1
+PublishPort=HUB_IP:4223:4223
+# Written in place (the files keep their inode, so the hub's own mounts see the changes).
+Volume=HUB_DIR/auth.conf:/hub/auth.conf:z
+Volume=HUB_DIR/roles.conf:/hub/roles.conf:z
+Volume=HUB_DIR/trusted_keys.toml:/hub/trusted_keys.toml:z
+Volume=HUB_DIR/enrolled:/hub/enrolled:z
+Volume=HUB_DIR/pki/enrolled:/hub/pki/enrolled:z
+Volume=HUB_DIR/onboarding:/hub/onboarding:z
+# Read only: the CA key, the hub's TLS files and the gateway identity's own files.
+Volume=HUB_DIR/pki/ca-key.pem:/hub/pki/ca-key.pem:ro,z
+Volume=HUB_DIR/tls/ca.pem:/hub/tls/ca.pem:ro,z
+Volume=HUB_DIR/tls/server-cert.pem:/hub/tls/server-cert.pem:ro,z
+Volume=HUB_DIR/tls/server-key.pem:/hub/tls/server-key.pem:ro,z
+Volume=HUB_DIR/secrets/gateway.toml:/hub/secrets/gateway.toml:ro,z
+Volume=HUB_DIR/pki/clients/gateway-cert.pem:/hub/pki/clients/gateway-cert.pem:ro,z
+Volume=HUB_DIR/pki/clients/gateway-key.pem:/hub/pki/clients/gateway-key.pem:ro,z
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

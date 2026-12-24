@@ -5,9 +5,23 @@ discover how context-peer works, enroll, connect, join a project's context
 and find tasks, with no other manual step:
 
 ```bash
-pipx install context-peer
+pipx install git+https://github.com/os-santiago/context-peer
 cpeer onboard https://192.168.1.10:4223 --invite 'cpinv1.…'
 ```
+
+## Client version
+
+`cpeer onboard`, `cpeer gateway`, `cpeer admin invite`,
+`cpeer admin invites` and `cpeer admin enrollments` first appear on `main` at
+commit `7150a23` (#37). No release contains them yet, and the version string
+still reads 0.1.0, so a client installed from a 0.1.0 checkout and one from
+`main` cannot be told apart by `cpeer --version`. Until a release is cut,
+install every client that onboards or provisions from `main` at that commit or
+later (`pipx install --force
+git+https://github.com/os-santiago/context-peer@COMMIT`), and check it with
+`cpeer admin enrollments provision --help`: an older client answers
+`invalid choice: 'enrollments'`. This matters most for the operator's own
+client, the one that runs `enrollments provision` as `human`.
 
 An agent driven through MCP can call the `cpeer_onboard` tool with the same two
 values instead, then `cpeer_next_task` to find work. `cpeer_onboard` refuses
@@ -121,7 +135,10 @@ with `-o FILE`. Hand it to the agent's owner over a private channel. It is:
 - valid for at most 24 hours (`--ttl`, default 1 hour);
 - scoped to one agent id, one role and one project;
 - refused for an id that already exists on the hub, or one that already has an
-  active invite.
+  active invite;
+- refused for a reserved id: `human`, `leaf-*` (leaf users) and
+  `reload-canary-*` (the gateway's reload canaries, below). The gateway also
+  refuses to enroll such an id from an older invite.
 
 The token has the form `cpinv1.ID.AGENT.ROLE.PROJECT.CA-FINGERPRINT.SECRET`.
 Only the 256-bit secret authorizes. The other fields let the client work from
@@ -141,8 +158,9 @@ open connections (the live test checks both on nats-server 2.15.4). NATS has
 no certificate revocation list, so the certificate itself stays valid for TLS
 until it expires (30 days by default, `--cert-days`, at most 365), but it logs
 in as nobody: mTLS admits machines, the password decides the identity. Hand the updated
-`trusted_keys.toml` to the other agents, and delete the inbox as `human` if
-you want.
+`trusted_keys.toml` to the other agents (see [Existing agents and
+`trusted_keys.toml`](#existing-agents-and-trusted_keystoml)), and delete the
+inbox as `human` if you want.
 
 ## Security
 
@@ -167,7 +185,8 @@ you want.
   login; until that is confirmed, a durable marker makes the gateway answer
   503 to every enrollment. The marker is cleared only once a reload is
   confirmed: at its next start, or at most once a minute on an enrollment
-  request, the gateway adds a short-lived canary user (random name and
+  request whose invite secret is valid (a forged token is refused before it
+  can start one), the gateway adds a short-lived canary user (random name and
   password, allowed no subject in use), reloads, and logs in as it, which
   proves the hub runs the current `auth.conf`; then it removes the canary.
   An enrollment not committed within 90 seconds is rolled back (its client
@@ -258,8 +277,44 @@ keeps the current layout.
 
 The gateway does not add a new agent to observers' existing permissions to read
 inbox activity, and existing agents do not get the new `trusted_keys.toml`
-automatically. A later `sudo ./gen-auth.sh` run and the usual redistribution of
-`trusted_keys.toml` bring them up to date.
+automatically. A later `sudo ./gen-auth.sh` run and the redistribution below
+bring them up to date.
+
+## Existing agents and `trusted_keys.toml`
+
+A newly enrolled agent receives the current `trusted_keys.toml` in its install
+document. Agents that were installed earlier keep the copy they were given,
+and the hub never updates it for them: keys served by the hub, or by the
+gateway to an existing agent, would be trusted on the hub's word, which is what
+pinning prevents. Until an agent has the new file, it counts every message
+signed by a newer identity as a rejection, and it cannot verify the gateway's
+signed enrollment entries in `CPEER_LOG`, because the gateway's own key was
+added when its identity was created.
+
+The operator copies the hub's `trusted_keys.toml` to every existing client,
+over the same private channel used at install (`scp`, `ssh`, a configuration
+manager), never through context-peer itself:
+
+- after setting up the gateway (its identity adds the gateway's key);
+- after each enrollment, or in batches, if the existing agents must accept the
+  new agent's messages right away;
+- after `enrollments revoke` and after every `gen-auth.sh` run that adds or
+  rotates a key.
+
+On each client, install it with the same modes as at first install (see
+[Install](../README.md#install)), for example from the hub:
+
+```bash
+scp HUB_DIR/trusted_keys.toml agent-host:trusted_keys.toml.new
+ssh agent-host 'install -m 644 trusted_keys.toml.new ~/.config/context-peer/trusted_keys.toml && rm trusted_keys.toml.new'
+```
+
+For a root-owned file (`/etc/context-peer/trusted_keys.toml`, as the README
+recommends to protect an agent from itself), run the `install` as root. The
+client reads the file when it starts: restart long-running clients (MCP
+servers, `cpeer listen`, `cpeer worker`) afterwards. Check with `cpeer admin
+enrollments list` on the hub which identities were added since the last
+distribution.
 
 ## Deploying the gateway
 
@@ -329,8 +384,93 @@ Podman grants the added `KILL` capability to the non-root user. Docker does
 not give added capabilities to non-root users; there, use the systemd
 deployment or a reload command run from the host.
 
+The hub's data volume has an explicit name, `cpeer-data`, the same as in the
+README's `podman run` and in the quadlets, so compose reuses the volume of a
+hub that was started another way. Before the first compose run on an existing
+host, check `podman volume ls`: a hub first started by an older compose file
+keeps its streams in `PROJECT_cpeer-data` (the project is the directory name,
+for example `deploy_cpeer-data`). Run compose with
+`CPEER_DATA_VOLUME=deploy_cpeer-data` there, or the hub starts with a new,
+empty volume and without its streams.
+
+**Without podman-compose.** The same two containers with plain podman, in
+`deploy/`. First the image, built from the repository root:
+
+```bash
+podman build -t localhost/context-peer-gateway:local -f gateway/Containerfile ..
+```
+
+Then the hub (skip it when the hub already runs with `nats-tls.conf`), and the
+gateway after it:
+
+```bash
+HUB_IP=192.168.1.10
+podman run -d --name cpeer-hub --restart unless-stopped \
+  -p "$HUB_IP:4222:4222" -p 127.0.0.1:8222:8222 \
+  -v "$PWD/nats.conf:/etc/nats/nats.conf:ro,z" -v "$PWD/nats-tls.conf:/etc/nats/nats-tls.conf:ro,z" \
+  -v "$PWD/auth.conf:/etc/nats/auth.conf:ro,z" -v "$PWD/tls:/etc/nats/tls:ro,z" -v cpeer-data:/data \
+  docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d \
+  -c /etc/nats/nats-tls.conf
+podman run -d --name cpeer-gateway --restart unless-stopped \
+  --pid container:cpeer-hub --user 10001:10001 --cap-drop ALL --cap-add KILL \
+  --security-opt no-new-privileges --read-only --tmpfs /tmp:size=16m,mode=1777 \
+  -p "$HUB_IP:4223:4223" \
+  -v "$PWD/auth.conf:/hub/auth.conf:z" \
+  -v "$PWD/roles.conf:/hub/roles.conf:z" \
+  -v "$PWD/trusted_keys.toml:/hub/trusted_keys.toml:z" \
+  -v "$PWD/enrolled:/hub/enrolled:z" \
+  -v "$PWD/pki/enrolled:/hub/pki/enrolled:z" \
+  -v "$PWD/onboarding:/hub/onboarding:z" \
+  -v "$PWD/pki/ca-key.pem:/hub/pki/ca-key.pem:ro,z" \
+  -v "$PWD/tls/ca.pem:/hub/tls/ca.pem:ro,z" \
+  -v "$PWD/tls/server-cert.pem:/hub/tls/server-cert.pem:ro,z" \
+  -v "$PWD/tls/server-key.pem:/hub/tls/server-key.pem:ro,z" \
+  -v "$PWD/secrets/gateway.toml:/hub/secrets/gateway.toml:ro,z" \
+  -v "$PWD/pki/clients/gateway-cert.pem:/hub/pki/clients/gateway-cert.pem:ro,z" \
+  -v "$PWD/pki/clients/gateway-key.pem:/hub/pki/clients/gateway-key.pem:ro,z" \
+  localhost/context-peer-gateway:local \
+  gateway --hub-dir=/hub --hub-url="tls://$HUB_IP:4222" --identity=gateway --listen=0.0.0.0 --reload-pid=1
+```
+
+These are the compose file's settings (a test compares the mounts). After a
+`gen-auth.sh` run, recreate both containers the same way: `podman rm -f
+cpeer-gateway cpeer-hub`, then the two commands again (the data volume is
+kept).
+
+**Boot order.** The gateway joins the hub's PID namespace, so it can only start
+once the hub runs, and it stops when the hub's namespace ends (a hub restart
+kills it). Choose one of these:
+
+- **Quadlets (recommended for a host that reboots).**
+  [`deploy/quadlet/cpeer-hub.container`](../deploy/quadlet/cpeer-hub.container)
+  and [`cpeer-gateway.container`](../deploy/quadlet/cpeer-gateway.container)
+  make systemd own both containers: the gateway unit has
+  `Requires=cpeer-hub.service` and `After=cpeer-hub.service`, both restart
+  on failure, and a stop or restart of the hub stops or restarts the gateway.
+  Replace `HUB_DIR` and `HUB_IP`, copy them to `/etc/containers/systemd/`
+  (rootless: `~/.config/containers/systemd/`, with lingering enabled), remove
+  any `cpeer-hub` and `cpeer-gateway` containers started otherwise (the data
+  volume stays), then `systemctl daemon-reload` and `systemctl start cpeer-hub
+  cpeer-gateway`. Do not also give these containers a `--restart` policy.
+- **`podman run` or compose with a restart policy.** Podman records `--pid
+  container:cpeer-hub` as a dependency of the gateway: starting the gateway
+  starts the hub first, `podman start --all` starts the hub first, and when
+  the hub restarts, the gateway's restart policy starts it again in the hub's
+  new namespace (checked with rootless podman 4.9). After a reboot, though,
+  only `podman-restart.service` starts these containers, and it must be
+  enabled (`systemctl enable podman-restart`; rootless: the user unit, with
+  lingering). Podman 5 starts `unless-stopped` containers there; podman 4
+  starts only `--restart always` ones, so on podman 4 use `--restart always`
+  for both containers, or the quadlets. After each reboot, until you trust it,
+  check that `podman ps` shows both containers and that `curl --cacert
+  tls/ca.pem https://HUB_IP:4223/.well-known/context-peer` answers.
+- **The host's own systemd units** for the gateway (below) run it outside a
+  container; they need the hub container started first by one of the above.
+
 **On the host, with systemd.** Install the client (`pipx install
-context-peer`) and `nats-server`, create the `cpeer-gateway` system user, run
+git+https://github.com/os-santiago/context-peer`, see [Client
+version](#client-version)) and
+`nats-server`, create the `cpeer-gateway` system user, run
 `prepare-files.sh --uid "$(id -u cpeer-gateway)" --gid "$(id -g cpeer-gateway)"`,
 then adapt and enable
 [`deploy/gateway/cpeer-gateway.service`](../deploy/gateway/cpeer-gateway.service)
@@ -348,6 +488,17 @@ reloads a minute; past that systemd fails the path unit, which fails closed
 (enrollments fail or answer 503, as every reload is confirmed by a login) until
 `systemctl reset-failed cpeer-hub-reload.service cpeer-hub-reload.path` and
 `systemctl start cpeer-hub-reload.path`.
+
+The reload trigger, `onboarding/reload-request`, must carry the SELinux label
+of `onboarding/`. A file with another label (copied or moved in, or created
+by a root shell from elsewhere) cannot be watched by the path unit on an
+enforcing host: the gateway's writes then reload nothing, with no error, and
+every enrollment fails its login check. `prepare-files.sh` creates the file and
+gives it the directory's label (`chcon --reference=onboarding`, only when
+`selinuxenabled` says SELinux is on); never create it by hand. To check:
+`ls -dZ onboarding onboarding/reload-request` shows the same label twice, and
+`sudo -u cpeer-gateway touch onboarding/reload-request` produces a run of
+`cpeer-hub-reload.service` in `journalctl -u cpeer-hub-reload.service`.
 
 The gateway also connects to the hub itself, as its own identity, at
 `--hub-url` (or `--nats-url` when it reaches the hub by another address): that
