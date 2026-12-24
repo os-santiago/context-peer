@@ -475,13 +475,15 @@ def _answer_without_a_body(url: str, hub: Path, path: str, headers: list[tuple[s
 
 def test_a_refusal_never_waits_for_a_body_it_must_not_drain(hub):
     """_drain reads only a plain Content-Length of at most DRAIN_MAX_BYTES: a larger one, a chunked
-    request or two Content-Length headers get the refusal at once (and a reset if they did send)."""
+    request, two Content-Length headers or a client waiting for 100 Continue get the refusal at once
+    (and a reset if they did send)."""
     json_ct = ("Content-Type", "application/json")
     with running(make_gateway(hub)) as url:
         for headers in (
             [json_ct, ("Content-Length", str(gateway.DRAIN_MAX_BYTES + 1))],
             [json_ct, ("Content-Length", "100"), ("Transfer-Encoding", "chunked")],
             [json_ct, ("Content-Length", "100"), ("Content-Length", "100")],
+            [json_ct, ("Content-Length", "100"), ("Expect", "100-continue")],  # holds its body
         ):
             started = time.monotonic()
             assert _answer_without_a_body(url, hub, "/nowhere", headers) == 404, headers

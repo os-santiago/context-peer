@@ -1207,9 +1207,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _drain(self) -> None:
         """Read and drop the body of a request refused before _body (the per-source limit, an
         unknown route), so the client gets the answer rather than a connection reset. Only a body
-        with a plain Content-Length of at most DRAIN_MAX_BYTES, within the read deadline."""
+        with a plain Content-Length of at most DRAIN_MAX_BYTES, within the read deadline. Never for
+        a client that sent Expect (100-continue): this HTTP/1.0 server sends no interim answer, so
+        such a client may hold its body until it hears back."""
         n = self._content_length()
         if n is None or n > DRAIN_MAX_BYTES or self.headers.get("Transfer-Encoding"):
+            return
+        if self.headers.get("Expect") is not None:
             return
         with contextlib.suppress(OSError):
             self.rfile.read(n)
