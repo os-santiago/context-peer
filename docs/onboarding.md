@@ -388,12 +388,18 @@ deployment or a reload command run from the host.
 (contexts, claims, the `CPEER_LOG` audit), with no error, so every deployment
 path checks it first:
 
-- `deploy/check-data-volume.sh [NAME]` passes when the volume exists, or when
-  no context-peer data volume exists yet (a new hub). It refuses when `NAME` is
-  missing but another `*cpeer-data` volume exists: a hub first started by an
-  older compose file keeps its streams in `PROJECT_cpeer-data` (for example
-  `deploy_cpeer-data`), one started with the README's `podman run` in
-  `cpeer-data`.
+- `deploy/check-data-volume.sh [--ignore NAME]... [NAME]` treats every volume
+  whose name contains `cpeer-data` as a context-peer data volume, and compares
+  names as fixed strings. A hub first started by an older compose file keeps
+  its streams in `PROJECT_cpeer-data` (for example `deploy_cpeer-data`), one
+  started with the README's `podman run` in `cpeer-data`, and a renamed copy
+  such as `cpeer-data-old` counts too. The check passes when `NAME` exists and
+  is the only data volume, or when none exists yet (a new hub). It refuses when
+  `NAME` is missing but another data volume exists, and when `NAME` exists next
+  to another one: an empty `cpeer-data` created by mistake next to the real
+  `deploy_cpeer-data` looks like a valid hub volume. Once you know which volume
+  the hub used last, declare each other one, a backup for example, with
+  `--ignore NAME` (for the quadlet, on its `ExecStartPre=` line), or remove it.
 - Compose has no default name: it refuses to start until `CPEER_DATA_VOLUME` is
   set. Run `./check-data-volume.sh`, then write the name once in `deploy/.env`
   (compose reads it): `echo CPEER_DATA_VOLUME=cpeer-data > .env` for a new hub

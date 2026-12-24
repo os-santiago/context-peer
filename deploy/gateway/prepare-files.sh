@@ -56,6 +56,11 @@ for d in enrolled pki/enrolled onboarding; do
   # root can give its entries away (without following links, chown -h). Otherwise leave them alone.
   [ "$(stat -c %u "$d")" = "$me" ] && fresh="$fresh $d"
 done
+# Contents first, directory last: while a directory is still root's, the gateway's user cannot add,
+# remove or swap anything in it (for example a hard link to a root file) between find and chown.
+for d in $fresh; do
+  find "$d" -mindepth 1 -maxdepth 1 -exec chown -h "$uid:$gid" {} +
+done
 chown -h "$uid:$gid" auth.conf roles.conf trusted_keys.toml enrolled pki/enrolled onboarding \
   pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem"
 chmod 700 enrolled onboarding
@@ -65,12 +70,11 @@ chmod 710 tls pki
 chmod 755 pki/enrolled
 chmod 600 auth.conf pki/ca-key.pem tls/server-key.pem "secrets/$id.toml" "pki/clients/$id-key.pem"
 chmod 644 roles.conf trusted_keys.toml
-for d in $fresh; do
-  find "$d" -mindepth 1 -maxdepth 1 -exec chown -h "$uid:$gid" {} +
-done
+# The gateway's user chose these names: every byte that is not printable ASCII (escape sequences,
+# newlines) is shown as '?' so nothing it wrote reaches root's terminal as control characters.
 for d in enrolled pki/enrolled onboarding; do
-  others=$(find "$d" -mindepth 1 -maxdepth 1 ! -user "$uid" -print)
-  [ -z "$others" ] || printf 'left as they are (not owned by uid %s; check them):\n%s\n' "$uid" "$others" >&2
+  others=$(find "$d" -mindepth 1 -maxdepth 1 ! -user "$uid" -print0 | LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n')
+  [ -z "$others" ] || printf 'left as they are (not owned by uid %s; check them, e.g. ls -lb):\n%s\n' "$uid" "$others" >&2
 done
 # The reload trigger of the systemd deployment (cpeer-hub-reload.path watches it; the gateway touches
 # it). Created here, never by hand: with SELinux enforcing, a file that arrives with another label

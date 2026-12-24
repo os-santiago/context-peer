@@ -1171,6 +1171,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _body(self) -> bytes:
         """The request body, read fully before any refusal so the client gets the answer rather
         than a connection reset. No chunked bodies; at most MAX_BODY_BYTES; JSON only."""
+        self._body_handled = True  # read or refused here: _dispatch must not drain it again
         length = self.headers.get("Content-Length")
         if length is None:
             raise HttpError(411)
@@ -1190,9 +1191,20 @@ class _Handler(BaseHTTPRequestHandler):
             raise HttpError(400)
         return data
 
+    def _drain(self) -> None:
+        """Read and drop the body of a request refused before _body (the per-source limit, an
+        unknown route), so the client gets the answer rather than a connection reset. Only a body
+        with a plain Content-Length of at most DRAIN_MAX_BYTES, within the read deadline."""
+        length = self.headers.get("Content-Length") or ""
+        if not length.isdigit() or int(length) > DRAIN_MAX_BYTES or self.headers.get("Transfer-Encoding"):
+            return
+        with contextlib.suppress(OSError):
+            self.rfile.read(int(length))
+
     def _dispatch(self, method: str) -> None:
         gateway = self.server.gateway
         source = self.client_address[0]
+        self._body_handled = False
         try:
             if not gateway.source_limiter.allow(source):
                 raise HttpError(429, retry_after=60)
@@ -1211,6 +1223,8 @@ class _Handler(BaseHTTPRequestHandler):
             status, data, ctype = getattr(gateway, name)(body, source)
             self._send(status, data, ctype)
         except HttpError as exc:
+            if not self._body_handled:
+                self._drain()
             self._send(exc.status, json.dumps({"error": ERRORS[exc.status]}).encode(), retry=exc.retry_after)
         except Exception as exc:  # never a traceback to the client
             log.error(
