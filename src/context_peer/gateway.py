@@ -1192,9 +1192,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _content_length(self) -> int | None:
         """Content-Length as a number, or None unless it is plain ASCII digits ("²" is a digit to
-        str.isdigit, not to int). Leading zeros are dropped and an absurd length is capped, so int()
-        never meets Python's limit on the number of digits it converts."""
-        raw = self.headers.get("Content-Length") or ""
+        str.isdigit, not to int), and None for more than one Content-Length header. Leading zeros
+        are dropped and an absurd length is capped, so int() never meets Python's limit on the
+        number of digits it converts."""
+        values = self.headers.get_all("Content-Length") or []
+        if len(values) != 1:
+            return None
+        raw = values[0]
         if not (raw.isascii() and raw.isdigit()):
             return None
         digits = raw.lstrip("0") or "0"
@@ -1226,6 +1230,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._body() if method == "POST" else b""
             # Read in full: the read deadline ends here. Processing has its own (ENROLL_DEADLINE),
             # which rolls the enrollment back instead of cutting the connection mid-transaction.
+            self._body_handled = True  # nothing left to drain once the read deadline is gone
             timer = getattr(_READING, "timer", None)
             if timer is not None:
                 timer.cancel()

@@ -400,6 +400,10 @@ path checks it first:
   `deploy_cpeer-data` looks like a valid hub volume. Once you know which volume
   the hub used last, declare each other one, a backup for example, with
   `--ignore NAME` (for the quadlet, on its `ExecStartPre=` line), or remove it.
+  When you upgrade an existing host, run the new script by hand with the
+  unit's arguments before you replace `HUB_DIR/check-data-volume.sh`. That way
+  a stale backup volume is found in the maintenance window. Otherwise the hub
+  refuses to start at the next reboot.
 - Compose has no default name: it refuses to start until `CPEER_DATA_VOLUME` is
   set. Run `./check-data-volume.sh`, then write the name once in `deploy/.env`
   (compose reads it): `echo CPEER_DATA_VOLUME=cpeer-data > .env` for a new hub

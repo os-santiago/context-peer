@@ -446,12 +446,64 @@ def test_a_post_refused_before_its_body_is_read_still_gets_its_answer(hub):
         ("\u00b2", None),  # a digit to str.isdigit, not to int
         ("1 2", None),
         ("-1", None),
+        (["2", "2"], None),  # more than one Content-Length header, even equal ones
+        (["2", "40"], None),
     ],
 )
 def test_content_length_is_parsed_without_ever_raising(header, length):
     handler = object.__new__(gateway._Handler)
-    handler.headers = {} if header is None else {"Content-Length": header}
+    handler.headers = http.client.HTTPMessage()
+    for value in [] if header is None else [header] if isinstance(header, str) else header:
+        handler.headers["Content-Length"] = value  # Message.__setitem__ appends
     assert handler._content_length() == length
+
+
+def _answer_without_a_body(url: str, hub: Path, path: str, headers: list[tuple[str, str]]) -> int:
+    """Send only the headers of a POST and read the answer within 4 s: a gateway that waited for a
+    body it must not drain would answer only after SOCKET_TIMEOUT (10 s)."""
+    target = onboard.parse_url(url)
+    conn = http.client.HTTPSConnection(target.host, target.port, context=ctx_for(hub), timeout=4)
+    try:
+        conn.putrequest("POST", path, skip_accept_encoding=True)
+        for name, value in headers:
+            conn.putheader(name, value)
+        conn.endheaders()
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_a_refusal_never_waits_for_a_body_it_must_not_drain(hub):
+    """_drain reads only a plain Content-Length of at most DRAIN_MAX_BYTES: a larger one, a chunked
+    request or two Content-Length headers get the refusal at once (and a reset if they did send)."""
+    json_ct = ("Content-Type", "application/json")
+    with running(make_gateway(hub)) as url:
+        for headers in (
+            [json_ct, ("Content-Length", str(gateway.DRAIN_MAX_BYTES + 1))],
+            [json_ct, ("Content-Length", "100"), ("Transfer-Encoding", "chunked")],
+            [json_ct, ("Content-Length", "100"), ("Content-Length", "100")],
+        ):
+            started = time.monotonic()
+            assert _answer_without_a_body(url, hub, "/nowhere", headers) == 404, headers
+            assert time.monotonic() - started < 4
+        twice = [json_ct, ("Content-Length", "2"), ("Content-Length", "2")]
+        assert _answer_without_a_body(url, hub, "/enrollments", twice) == 400
+
+
+def test_a_valid_enrollment_with_transfer_encoding_is_refused(hub):
+    """A valid JSON enrollment sent with Transfer-Encoding next to Content-Length is refused (a proxy
+    in front could frame it differently), and its invite stays usable."""
+    token, record = invite(hub, "framed")
+    data = json.dumps(request_for(token)[0]).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "Transfer-Encoding": "chunked",
+        "Content-Length": str(len(data)),
+    }
+    with running(make_gateway(hub)) as url:
+        assert raw_request(url, hub, "POST", "/enrollments", data, headers)[0] == 400
+        assert status_of(hub, record["id"]) == "active"
+        assert post_json(url, hub, request_for(token)[0])[0] == 201  # the control: it was valid
 
 
 def test_request_size_framing_and_strict_schema(hub):
@@ -1346,9 +1398,11 @@ def outside() -> Path:
     shutil.rmtree(path)
 
 
-def _prepare(hub: Path, *args: str, path: str | None = None) -> subprocess.CompletedProcess:
+def _prepare(
+    hub: Path, *args: str, path: str | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
-    env = dict(os.environ)
+    env = {**os.environ, **(env or {})}
     if path is not None:
         env["PATH"] = f"{path}:{env['PATH']}"
     return subprocess.run(
@@ -1514,6 +1568,36 @@ def test_a_failing_listing_stops_prepare_files(hub, outside):
     _shim(shim, "find", f'case " $* " in *" -print0 "*) exit 1 ;; esac\nexec {real} "$@"\n')
     out = _prepare(hub, path=str(shim))
     assert out.returncode != 0 and "owns the gateway's files" not in out.stderr
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_the_listing_file_never_lives_in_a_tmpdir_the_gateway_can_write(hub, outside):
+    """Root may run the script with a TMPDIR the gateway's user can write (sudo -E). The listing file
+    is reopened by path between directories, so it must live in the hub directory: here the gateway's
+    user swaps everything in its TMPDIR for a link to a root file each time tr runs."""
+    first = _prepare(hub)
+    assert first.returncode == 0, first.stderr
+    tmpdir = outside / "gateway-tmp"
+    tmpdir.mkdir(mode=0o700)
+    os.chown(tmpdir, 54321, 54321)
+    victim = outside / "victim"
+    victim.write_text("root's\n")
+    victim.chmod(0o600)
+    before = _state(victim)
+    real, shim = shutil.which("tr"), outside / "shim"
+    swap = f'for f in "$1"/*; do [ -e "$f" ] || continue; rm -f "$f"; ln -s {victim} "$f"; done'
+    _shim(
+        shim,
+        "tr",
+        f"setpriv --reuid=54321 --regid=54321 --clear-groups sh -c '{swap}' _ {tmpdir}\n"
+        f'ls -A {tmpdir} >> {outside}/seen\nexec {real} "$@"\n',
+    )
+    out = _prepare(hub, path=str(shim), env={"TMPDIR": str(tmpdir)})
+    assert out.returncode == 0, out.stderr
+    assert _state(victim) == before
+    assert not (outside / "seen").read_text().strip()  # nothing was ever created in TMPDIR
+    assert not list(hub.glob(".prepare-files.*"))  # and nothing is left in the hub
 
 
 @needs_scripts

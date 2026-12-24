@@ -73,7 +73,10 @@ chmod 644 roles.conf trusted_keys.toml
 # The gateway's user chose these names: every byte that is not printable ASCII (escape sequences,
 # newlines) is shown as '?' so nothing it wrote reaches root's terminal as control characters. find
 # writes to a file first, so a failing find still stops the script (set -e; a pipe would hide it).
-listing=$(mktemp)
+# The file lives in the hub directory (root's, which the gateway's user cannot write), never in
+# $TMPDIR: it is reopened by path, and a TMPDIR the gateway's user can write (sudo -E) would let it
+# swap the file for a link that root then writes through.
+listing=$(mktemp -p "$PWD" .prepare-files.XXXXXX)
 trap 'rm -f "$listing"' EXIT
 for d in enrolled pki/enrolled onboarding; do
   find "$d" -mindepth 1 -maxdepth 1 ! -user "$uid" -print0 > "$listing"
