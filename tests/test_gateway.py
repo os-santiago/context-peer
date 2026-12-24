@@ -8,6 +8,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -1071,6 +1072,121 @@ def test_prepare_files_gives_the_gateway_user_its_files_and_nothing_else(hub):
     assert refused.returncode != 0 and "never runs as root" in refused.stderr
 
 
+def _compose_mounts(service: str) -> set[str]:
+    """The bind mounts of a compose service, as SOURCE:TARGET:OPTIONS with ./ for the hub directory."""
+    return {ln.strip()[2:] for ln in service.splitlines() if ln.strip().startswith("- ./")}
+
+
+def _gateway_mounts_for(identity: str) -> set[str]:
+    return {m.replace("${CPEER_GATEWAY_ID:-gateway}", identity) for m in _compose_mounts(_gateway_service())}
+
+
+def _quadlet(name: str) -> list[str]:
+    return (DEPLOY_DIR / "quadlet" / name).read_text().splitlines()
+
+
+def test_the_data_volume_has_one_name_everywhere():
+    """compose, the README's podman run and the quadlet use the same volume, so switching between
+    them never starts the hub on a new, empty volume."""
+    compose = (DEPLOY_DIR / "compose.yaml").read_text()
+    volumes = compose.split("\nvolumes:\n", 1)[1]
+    assert "  cpeer-data:\n" in volumes and "    name: ${CPEER_DATA_VOLUME:-cpeer-data}\n" in volumes
+    assert "      - cpeer-data:/data\n" in compose
+    readme = (DEPLOY_DIR.parent / "README.md").read_text()
+    assert "-v cpeer-data:/data" in readme
+    assert "Volume=cpeer-data:/data" in _quadlet("cpeer-hub.container")
+
+
+def test_the_gateway_quadlet_starts_after_the_hub_with_the_compose_settings():
+    hub, gw = _quadlet("cpeer-hub.container"), _quadlet("cpeer-gateway.container")
+    assert "Requires=cpeer-hub.service" in gw and "After=cpeer-hub.service" in gw
+    assert "ContainerName=cpeer-hub" in hub and "ContainerName=cpeer-gateway" in gw
+    assert "PodmanArgs=--pid=container:cpeer-hub" in gw
+    for line in ("User=10001", "Group=10001", "DropCapability=ALL", "AddCapability=KILL"):
+        assert line in gw, line
+    assert "NoNewPrivileges=true" in gw and "ReadOnly=true" in gw and "Pull=never" in gw
+    assert sum(ln.startswith("AddCapability=") for ln in gw) == 1
+    assert all("Restart=always" in unit for unit in (hub, gw))
+    mounts = {ln.split("=", 1)[1].replace("HUB_DIR/", "./") for ln in gw if ln.startswith("Volume=")}
+    assert mounts == _gateway_mounts_for("gateway")
+    image = re.search(r"image: (docker\.io/library/nats:\S+)", (DEPLOY_DIR / "compose.yaml").read_text())
+    assert f"Image={image.group(1)}" in hub
+    hub_mounts = {
+        ln.split("=", 1)[1].replace("HUB_DIR/", "./") for ln in hub if ln.startswith("Volume=HUB_DIR/")
+    }
+    compose = (DEPLOY_DIR / "compose.yaml").read_text()
+    nats = compose[compose.index("\n  nats:\n") : compose.index("\n  gateway:\n")]
+    assert hub_mounts <= _compose_mounts(nats) and "./auth.conf:/etc/nats/auth.conf:ro,z" in hub_mounts
+
+
+def test_the_documented_podman_run_gateway_matches_compose():
+    """docs/onboarding.md's podman run path for hosts without podman-compose: the same mounts and
+    the same hardening as the compose service."""
+    doc = (DEPLOY_DIR.parent / "docs" / "onboarding.md").read_text()
+    section = doc.split("**Without podman-compose.**", 1)[1].split("**Boot order.**", 1)[0]
+    run = section[section.index("podman run -d --name cpeer-gateway") :].split("```", 1)[0]
+    mounts = {m.replace('"$PWD/', "./").rstrip('"') for m in re.findall(r'-v ("\$PWD/[^"]+")', run)}
+    assert mounts == _gateway_mounts_for("gateway")
+    for flag in (
+        "--pid container:cpeer-hub",
+        "--user 10001:10001",
+        "--cap-drop ALL --cap-add KILL",
+        "--security-opt no-new-privileges",
+        "--read-only",
+        "--tmpfs /tmp:size=16m,mode=1777",
+        "--reload-pid=1",
+    ):
+        assert flag in run, flag
+    assert run.count("--cap-add") == 1
+
+
+def _shim(directory: Path, name: str, script: str) -> None:
+    directory.mkdir(exist_ok=True)
+    (directory / name).write_text("#!/bin/sh\n" + script)
+    (directory / name).chmod(0o755)
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+@pytest.mark.parametrize("selinux", [True, False])
+def test_prepare_files_creates_the_reload_trigger_with_its_directorys_label(hub, tmp_path, selinux):
+    """The .path unit cannot watch a trigger with another SELinux label: prepare-files.sh creates it
+    and runs chcon --reference=onboarding on it, only when SELinux is enabled."""
+    shim, calls = tmp_path / "shim", tmp_path / "chcon.calls"
+    _shim(shim, "selinuxenabled", f"exit {0 if selinux else 1}\n")
+    _shim(shim, "chcon", f'echo "$@" >> {calls}\n')
+    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
+    out = subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"},
+    )
+    assert out.returncode == 0, out.stderr
+    trigger = hub / "onboarding" / "reload-request"
+    assert trigger.is_file() and not trigger.is_symlink()
+    assert trigger.stat().st_uid == 54321 and trigger.stat().st_mode & 0o777 == 0o600
+    called = calls.read_text().splitlines() if calls.exists() else []
+    assert called == (["--reference=onboarding onboarding/reload-request"] if selinux else [])
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_prepare_files_refuses_a_reload_trigger_that_is_a_symlink(hub, tmp_path):
+    (hub / "onboarding").mkdir(mode=0o700)
+    (hub / "onboarding" / "reload-request").symlink_to(tmp_path / "elsewhere")
+    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
+    out = subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 1 and "not a regular file" in out.stderr
+    assert not (tmp_path / "elsewhere").exists()
+
+
 # -- rollback confirmation, deadlines, repair, lock ---------------------------------------------------
 
 
@@ -1125,6 +1241,84 @@ def test_an_owed_reload_is_retried_on_a_request_once_the_retry_interval_passed(h
     gw.probe = rec.probe  # now the canary logs in: confirmed, and the enrollment proceeds
     gw.enroll(json.dumps(req2).encode(), "127.0.0.1")
     assert not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+
+
+def test_a_forged_token_never_starts_a_reload_confirmation(hub, monkeypatch):
+    """With a reload owed, only a request with the invite's real secret may retry confirming it:
+    a well-formed token with a wrong secret is refused (403) before any auth.conf write or reload."""
+    rec = Recorder(fail=True)
+    gw = make_gateway(hub, rec)
+    gw.refused = _boom
+    token, _ = invite(hub, "sticky")
+    with pytest.raises(gateway.HttpError):
+        gw.enroll(json.dumps(request_for(token)[0]).encode(), "127.0.0.1")
+    assert (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    rec.fail = False
+    monkeypatch.setattr(gateway, "RELOAD_RETRY", 0.0)  # a retry would be due
+    real, record = invite(hub, "next")
+    forged = invites.Token(real.invite_id, real.agent, real.role, real.project, real.ca_fingerprint, "0" * 64)
+    req, _ = request_for(forged)
+    auth_before, reloads, probes = (hub / "auth.conf").read_bytes(), rec.reloads, len(rec.probes)
+    with pytest.raises(gateway.HttpError) as caught:
+        gw.enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert caught.value.status == 403
+    assert rec.reloads == reloads and len(rec.probes) == probes  # no confirmation cycle
+    assert (hub / "auth.conf").read_bytes() == auth_before
+    assert (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+    assert status_of(hub, record["id"]) == "active"
+    # Control: the real secret retries the confirmation, and the enrollment proceeds.
+    gw.enroll(json.dumps(request_for(real)[0]).encode(), "127.0.0.1")
+    assert rec.reloads > reloads and not (hub / "onboarding" / gateway.RELOAD_PENDING).exists()
+
+
+def test_the_reload_canary_has_exactly_its_own_subject(hub):
+    """The canary is allowed exactly CANARY_SUBJECT, both ways, as a standard client: nothing
+    wider (no wildcard, no other subject), checked in the auth.conf the hub reloads with it."""
+    seen: list[leaf.UserBlock] = []
+    rec = Recorder()
+
+    def reload() -> None:
+        rec.reload()
+        users = leaf.parse_auth((hub / "auth.conf").read_text())
+        seen.extend(b for n, b in users.items() if n.startswith(gateway.CANARY_PREFIX))
+
+    gw = make_gateway(hub, rec)
+    gw.reload = reload
+    gw._confirm_reload()  # noqa: SLF001
+    assert len(seen) == 1, "the canary is in auth.conf for exactly one reload"
+    block = seen[0]
+    assert block.publish == (enrollment.CANARY_SUBJECT,)
+    assert block.subscribe == (enrollment.CANARY_SUBJECT,)
+    assert block.connection_types == ("STANDARD",)
+    assert rec.probes == [(block.user, rec.probes[0][1])]
+    assert not any(
+        n.startswith(gateway.CANARY_PREFIX) for n in leaf.parse_auth((hub / "auth.conf").read_text())
+    )
+
+
+def test_an_invite_for_a_reserved_agent_id_is_refused_at_enrollment(hub):
+    """An invite store written before the canary prefix was reserved (or edited by hand) cannot
+    enroll a reload-canary-* id: the fixed 403, and the invite stays unspent."""
+    token, record = invite(hub, "canaryish")
+    path = hub / "onboarding" / invites.INVITES_FILE
+    stored = json.loads(path.read_text())
+    stored["invites"][record["id"]]["agent"] = gateway.CANARY_PREFIX + "abcd"
+    path.write_text(json.dumps(stored))
+    forged = invites.Token(
+        token.invite_id,
+        gateway.CANARY_PREFIX + "abcd",
+        token.role,
+        token.project,
+        token.ca_fingerprint,
+        token.secret,
+    )
+    req, _ = request_for(forged)
+    rec = Recorder()
+    with pytest.raises(gateway.HttpError) as caught:
+        make_gateway(hub, rec).enroll(json.dumps(req).encode(), "127.0.0.1")
+    assert caught.value.status == 403 and rec.reloads == 0
+    assert status_of(hub, record["id"]) == "active"
+    assert invites.InviteStore(hub).ledger()[-1]["reason"] == "reserved agent id"
 
 
 def test_a_retry_finishes_a_rollback_whose_removal_failed(hub, monkeypatch):
@@ -1262,6 +1456,37 @@ def test_a_torn_write_with_zero_bytes_past_the_old_end_is_restored(hub, monkeypa
     _crash_mid_rewrite(hub, monkeypatch, new, len(good) - 2)
     auth.write_bytes(auth.read_bytes() + b"\0" * 5)
     assert make_gateway(hub).check() and auth.read_bytes() == good
+
+
+@pytest.mark.parametrize("byte", [b"\n", b"\0"])
+def test_a_blank_or_zero_byte_before_the_old_end_is_not_a_torn_mix(byte):
+    """Blank lines and zero bytes are accepted only past the old end, a region the write extended.
+    Before it, every byte must be the old or the new text's at that offset."""
+    pre, new = b"authorization {\n  users: [\n  ]\n}\n", b"authorization {\n  users: [\n    x\n  ]\n}\n"
+    offset = 3  # inside "authorization": neither text has a newline or zero byte there
+    assert pre[offset : offset + 1] not in (b"\n", b"\0") and new[offset : offset + 1] not in (b"\n", b"\0")
+    assert enrollment._torn_between(pre[:offset] + byte + pre[offset + 1 :], pre, new) is False  # noqa: SLF001
+    assert enrollment._torn_between(new[:offset] + byte + new[offset + 1 :], pre, new) is False  # noqa: SLF001
+    # Control: the same byte past the old end is a state the interrupted write can leave.
+    assert enrollment._torn_between(new[: len(pre)] + byte, pre, new) is True  # noqa: SLF001
+
+
+@pytest.mark.parametrize("byte", [b"\n", b"\0"])
+def test_a_torn_mix_with_a_foreign_blank_or_zero_byte_before_the_old_end_is_not_restored(
+    hub, monkeypatch, byte
+):
+    auth = hub / "auth.conf"
+    good = auth.read_bytes()
+    new = _with_user(hub, "foreign")
+    _crash_mid_rewrite(hub, monkeypatch, new, len(good) - 2)
+    torn = auth.read_bytes()
+    offset = torn.index(b"authorization") + 3  # equal in both texts, and neither a newline nor a zero
+    auth.write_bytes(torn[:offset] + byte + torn[offset + 1 :])
+    changed = auth.read_bytes()
+    with pytest.raises(ConfigError, match="changed after the gateway's interrupted write"):
+        make_gateway(hub).check()
+    assert auth.read_bytes() == changed  # nothing restored over it
+    assert (hub / "onboarding" / "auth.intent").exists()
 
 
 def test_startup_repair_waits_for_the_lock_gen_auth_holds(hub, monkeypatch):
@@ -1482,6 +1707,38 @@ def test_gen_auth_creates_a_missing_lock_only_as_root(hub):
         assert lock.stat().st_mode & 0o077 == 0
     else:
         assert out.returncode == 1 and ".lock is missing" in out.stderr
+
+
+@needs_scripts
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock(1)")
+@pytest.mark.parametrize("uid", ["1000", "0"])
+def test_gen_auth_creates_a_missing_lock_only_when_id_says_root(hub, tmp_path, uid):
+    """The 'not root and no .lock yet' check on its own, under any real uid: an `id` on PATH reports
+    UID. As non-root the script stops before creating the lock, even where it could create it (its
+    own directory); uid 0 is the control."""
+    if uid == "0" and os.geteuid() != 0:
+        pytest.skip("chown --reference to another owner needs real root")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    fake_id = shim / "id"
+    fake_id.write_text(f'#!/bin/sh\n[ "$1" = -u ] && {{ echo {uid}; exit 0; }}\nexec /usr/bin/id "$@"\n')
+    fake_id.chmod(0o755)
+    (hub / "onboarding").mkdir(mode=0o700)
+    before = _snapshot(hub)
+    out = subprocess.run(
+        [str(hub / "gen-auth.sh"), "claude", "gw", "--gateway", "gw"],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"},
+    )
+    if uid == "0":
+        assert out.returncode == 0 and (hub / "onboarding" / ".lock").is_file()
+    else:
+        assert out.returncode == 1 and ".lock is missing" in out.stderr
+        assert not (hub / "onboarding" / ".lock").exists()
+        assert _snapshot(hub) == before
 
 
 def test_recovery_removes_a_crash_right_after_the_certificate_write(hub):

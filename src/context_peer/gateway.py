@@ -76,7 +76,8 @@ PROBE_DEADLINE = 15.0  # how long the hub may take to apply a reload
 ENROLL_DEADLINE = 90.0  # an enrollment not committed by then is rolled back (the client gave up)
 RELOAD_PENDING = "reload-pending"  # in onboarding/: a reload that must still take effect
 RELOAD_RETRY = 60.0  # while a reload is owed, an enrollment request retries confirming it this often
-CANARY_PREFIX = "reload-canary-"  # short-lived users that prove the hub loaded the current auth.conf
+# Short-lived users that prove the hub loaded the current auth.conf; invites never name one.
+CANARY_PREFIX = invites.CANARY_PREFIX
 CONFIG_TEST_COMMAND = "nats-server -t -c /dev/stdin"
 REPO_URL = "https://github.com/os-santiago/context-peer"
 DOCS = f"{REPO_URL}/blob/main/docs"
@@ -741,22 +742,12 @@ class Gateway:
         if token.ca_fingerprint != self._ca_fp_hex:
             self._refuse("invite pins another CA", source, token.invite_id)
         with self.store.locked():
-            if self._reload_pending():
-                # A rolled-back user may still be loaded in the hub: no new identity until a reload
-                # is confirmed (retried here at most every RELOAD_RETRY seconds, and at each start).
-                due = time.monotonic() - self._last_settle >= RELOAD_RETRY
-                if not (due and self._settle_pending()):
-                    log.error("refusing enrollments: a rollback's reload is not confirmed")
-                    raise HttpError(503, retry_after=int(RELOAD_RETRY))
-            try:
-                self.store.peek(token)
-                if token.agent in enrollment.existing_identities(self.hub_dir):
-                    raise invites.Refused("agent id already exists")
-                record = self.store.consume(token)
-            except invites.Refused as exc:
-                reason = exc.reason
-            else:
-                reason = None
+            reason = self._redeem_checks(token)
+            if reason is None:
+                try:
+                    record = self.store.consume(token)  # rechecks (a settle may have taken seconds)
+                except invites.Refused as exc:
+                    reason = exc.reason
             if reason is None:
                 try:
                     return self._create(record, req, csr, source)
@@ -777,6 +768,30 @@ class Gateway:
                     raise HttpError(500) from None
         self._refuse(reason, source, token.invite_id)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _redeem_checks(self, token: invites.Token) -> str | None:
+        """Under the store lock: why TOKEN cannot be redeemed now (None: it can). Raises HttpError(503)
+        while a rollback's reload is owed.
+
+        The invite secret is checked first, so a forged token, however well formed, never reaches
+        the reload confirmation (which rewrites auth.conf and reloads the hub)."""
+        try:
+            self.store.peek(token)
+        except invites.Refused as exc:
+            return exc.reason
+        if self._reload_pending():
+            # A rolled-back user may still be loaded in the hub: no new identity until a reload is
+            # confirmed (retried here at most every RELOAD_RETRY seconds, and at each start). The
+            # invite is not spent.
+            due = time.monotonic() - self._last_settle >= RELOAD_RETRY
+            if not (due and self._settle_pending()):
+                log.error("refusing enrollments: a rollback's reload is not confirmed")
+                raise HttpError(503, retry_after=int(RELOAD_RETRY))
+        if invites.is_reserved(token.agent):  # an invite issued before the name was reserved
+            return "reserved agent id"
+        if token.agent in enrollment.existing_identities(self.hub_dir):
+            return "agent id already exists"
+        return None
 
     def _create(
         self, record: dict[str, Any], req: dict[str, Any], csr: x509.CertificateSigningRequest, source: str

@@ -50,6 +50,10 @@ INVITES_FILE = "invites.json"
 LEDGER_FILE = "enrollments.jsonl"
 LOCK_FILE = ".lock"
 RESERVED_IDS = ("human",)
+# Agent-id prefixes an invite never names: leaf users, and the gateway's short-lived reload canaries
+# (gateway.CANARY_PREFIX), which must never collide with or be mistaken for an enrolled agent.
+CANARY_PREFIX = "reload-canary-"
+RESERVED_PREFIXES = ("leaf-", CANARY_PREFIX)
 _ID_RE = re.compile(r"[0-9a-f]{16}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _REPO_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}/[A-Za-z0-9._-]{1,100}")
@@ -106,6 +110,11 @@ class Token:
     @property
     def secret_sha256(self) -> str:
         return hashlib.sha256(self.secret.encode()).hexdigest()
+
+
+def is_reserved(agent: str) -> bool:
+    """Whether an invite may never name AGENT (RESERVED_IDS, RESERVED_PREFIXES)."""
+    return agent in RESERVED_IDS or agent.startswith(RESERVED_PREFIXES)
 
 
 def normalize_fingerprint(value: str) -> str:
@@ -230,7 +239,7 @@ class InviteStore:
             raise ConfigError("'dlq' is reserved and cannot be a project")
         if role not in ROLES:
             raise ConfigError(f"--role must be one of {', '.join(ROLES)}")
-        if agent in RESERVED_IDS or agent.startswith("leaf-"):
+        if is_reserved(agent):
             raise ConfigError(f"'{agent}' is reserved")
         if not 60 <= ttl_seconds <= TTL_MAX_SECONDS:
             raise ConfigError("an invite lives between 1 minute and 24 hours")

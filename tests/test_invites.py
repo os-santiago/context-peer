@@ -83,6 +83,7 @@ def test_create_refuses_bad_scope_and_lifetimes(store):
         {"role": "admin"},
         {"agent": "human"},
         {"agent": "leaf-x"},
+        {"agent": "reload-canary-x"},
         {"agent": "Bad"},
         {"project": "dlq"},
         {"project": "a.b"},
