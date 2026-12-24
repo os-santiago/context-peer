@@ -394,14 +394,19 @@ for example `deploy_cpeer-data`). Run compose with
 empty volume and without its streams.
 
 **Without podman-compose.** The same two containers with plain podman, in
-`deploy/`. First the image, built from the repository root:
+`deploy/`. Run every command as the account that owns the hub container
+(rootful: root, so `sudo podman ...`): each account has its own image and
+volume store, and a gateway started by another account finds neither the image
+nor the hub. First the image, built from the repository root:
 
 ```bash
 podman build -t localhost/context-peer-gateway:local -f gateway/Containerfile ..
 ```
 
 Then the hub (skip it when the hub already runs with `nats-tls.conf`), and the
-gateway after it:
+gateway after it. `-v cpeer-data:/data` is the data volume: on a host whose hub
+keeps its streams in another volume (for example `deploy_cpeer-data`, see
+`podman volume ls`), put that name there instead.
 
 ```bash
 HUB_IP=192.168.1.10
@@ -447,10 +452,17 @@ kills it). Choose one of these:
   make systemd own both containers: the gateway unit has
   `Requires=cpeer-hub.service` and `After=cpeer-hub.service`, both restart
   on failure, and a stop or restart of the hub stops or restarts the gateway.
-  Replace `HUB_DIR` and `HUB_IP`, copy them to `/etc/containers/systemd/`
-  (rootless: `~/.config/containers/systemd/`, with lingering enabled), remove
-  any `cpeer-hub` and `cpeer-gateway` containers started otherwise (the data
-  volume stays), then `systemctl daemon-reload` and `systemctl start cpeer-hub
+  Replace `HUB_DIR` and `HUB_IP`. Check `podman volume ls` first: if the hub's
+  streams are in another volume than `cpeer-data` (for example
+  `deploy_cpeer-data`), change `Volume=cpeer-data:/data` in
+  `cpeer-hub.container` to that name, or the hub starts on an empty volume.
+  Build the gateway image as the account that runs the units (`sudo podman
+  build ...` for `/etc/containers/systemd/`; the user itself for rootless
+  units): the units use `Pull=never` and only see that account's image store.
+  Copy them to `/etc/containers/systemd/` (rootless:
+  `~/.config/containers/systemd/`, with lingering enabled), remove any
+  `cpeer-hub` and `cpeer-gateway` containers started otherwise (the data volume
+  stays), then `systemctl daemon-reload` and `systemctl start cpeer-hub
   cpeer-gateway`. Do not also give these containers a `--restart` policy.
 - **`podman run` or compose with a restart policy.** Podman records `--pid
   container:cpeer-hub` as a dependency of the gateway: starting the gateway

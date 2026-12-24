@@ -3,8 +3,11 @@
 # cannot start before the hub: Requires= and After= order it, and a stop or restart of the hub stops
 # or restarts it too. The same hardening as deploy/compose.yaml's "gateway" service.
 #
-# Build the image first, from the repository root (Pull=never: it is never fetched):
-#   podman build -t localhost/context-peer-gateway:local -f deploy/gateway/Containerfile .
+# Build the image first, from the repository root, as the account that runs this unit: each account
+# has its own image store, and Pull=never means the image is never fetched. For a system unit in
+# /etc/containers/systemd/ that is root:
+#   sudo podman build -t localhost/context-peer-gateway:local -f deploy/gateway/Containerfile .
+# For a rootless unit (~/.config/containers/systemd/), the same command without sudo, as that user.
 # Then install it with cpeer-hub.container (see there). Replace HUB_DIR and HUB_IP. Run
 # deploy/gateway/prepare-files.sh first (rootless podman: through podman unshare).
 [Unit]

@@ -23,6 +23,9 @@ Volume=HUB_DIR/nats.conf:/etc/nats/nats.conf:ro,z
 Volume=HUB_DIR/nats-tls.conf:/etc/nats/nats-tls.conf:ro,z
 Volume=HUB_DIR/auth.conf:/etc/nats/auth.conf:ro,z
 Volume=HUB_DIR/tls:/etc/nats/tls:ro,z
+# The data volume. If `podman volume ls` shows the hub's streams in another volume (a hub first
+# started by an older compose file uses PROJECT_cpeer-data, e.g. deploy_cpeer-data), put that name
+# here: otherwise the hub starts on a new, empty volume.
 Volume=cpeer-data:/data
 
 [Service]
