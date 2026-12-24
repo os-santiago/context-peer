@@ -690,5 +690,81 @@ async def status(peer: Any, project: str | None = None) -> dict[str, Any]:
     }
 
 
+NEXT_SCAN_MAX = TASKS_PER_SUBJECT + 64  # stored entries read per (project, role); bounds a flood
+NEXT_LIST_MAX = 10
+
+
+async def next_tasks(
+    peer: Any, project: str, role: str, submitters: set[str] | None = None
+) -> dict[str, Any]:
+    """The queued tasks of one project and role that verify and whose issue has no live claim,
+    oldest first (queue order), without taking any: ``next`` is the one a worker of the role would
+    get first. Claiming stays explicit and atomic (``cpeer worker`` pulls; ``cpeer issue claim``).
+
+    Read-only (observers too): stored tasks are read by sequence, never pulled. Each one is
+    verified like a worker does (signature by 'human' or one of ``submitters``, subject, issue in
+    the project's pinned repository, age); anything else is counted as rejected."""
+    from .claims import Claims
+    from .client import HUMAN
+
+    leaf.refuse_behind_leaf(peer.cfg, "cpeer task next")
+    subject = task_subject(project, role)
+    pinned = (peer.cfg.issue_repos or {}).get(project)
+    allowed = {HUMAN, *(submitters or ())}
+    try:
+        info = await peer.js.stream_info(TASKS_STREAM)
+    except js_errors.NotFoundError:
+        raise ConfigError(
+            f"the work queue does not exist on the hub; the operator creates it with "
+            f"cpeer admin provision --queue {project}"
+        ) from None
+    seq, last = int(info.state.first_seq or 1), int(info.state.last_seq or 0)
+    verified: list[dict[str, Any]] = []
+    unverified = reads = 0
+    exhausted = False
+    while seq <= last and reads < NEXT_SCAN_MAX:
+        try:
+            raw = await peer.js.get_msg(TASKS_STREAM, seq=seq, next=True, subject=subject)
+        except js_errors.NotFoundError:
+            exhausted = True  # nothing more on this subject: the scan is complete
+            break
+        reads += 1
+        seq = int(raw.seq) + 1
+        if raw.subject != subject:
+            peer._reject("foreign task entry")
+            unverified += 1
+            continue
+        task, _why = verify_task(peer, raw.data, raw.subject, submitters=allowed, pinned=pinned)
+        if task is None:
+            unverified += 1
+            continue
+        verified.append({**task, "seq": int(raw.seq)})
+    claims = Claims(peer)
+    open_tasks, claimed = [], 0
+    for task in verified:
+        try:
+            held = await claims.get(project, task["issue_number"])
+        except ConfigError:  # no claims bucket yet: nothing is claimed
+            held = None
+        if held is None:
+            open_tasks.append(task)
+        else:
+            claimed += 1
+    return {
+        "project": project,
+        "role": role,
+        "next": open_tasks[0] if open_tasks else None,
+        "open": open_tasks[:NEXT_LIST_MAX],
+        "open_count": len(open_tasks),
+        "claimed": claimed,
+        "unverified": unverified,
+        "pinned_repo": pinned,
+        "truncated": not exhausted and seq <= last,
+        "take_with": f"cpeer worker --role {role} --project {project}"
+        + "".join(f" --submitter {s}" for s in sorted(allowed - {HUMAN}))
+        + " --exec CMD",
+    }
+
+
 def to_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2)

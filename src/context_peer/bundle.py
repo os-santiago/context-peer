@@ -317,12 +317,37 @@ def read(path: Path) -> tuple[Bundle, list[str]]:
             raise ConfigError(f"bundle {path}: {name} does not match its digest in the manifest")
     if not {CREDENTIALS, TRUSTED} <= set(files):
         raise ConfigError(f"bundle {path} lacks the credentials or the trusted keys")
+    return from_files(agent, server, project, files, role, f"bundle {path}", _sha256(raw)), warnings
+
+
+def from_files(
+    agent: str,
+    server: str,
+    project: str | None,
+    files: dict[str, bytes],
+    role: str | None = None,
+    where: str = "enrollment",
+    sha256: str | None = None,
+) -> Bundle:
+    """A verified Bundle from its pieces: the checks of read() after the archive is parsed. Also
+    used by ``cpeer onboard``, which assembles the same files from the gateway's install document
+    and the keys it generated locally."""
+    check_agent(agent)
+    if role not in (None, OBSERVER):
+        raise ConfigError(f"{where}: unknown role {role!r}")
+    if project is not None:
+        check_token(project, "project")
+    if not {CREDENTIALS, TRUSTED} <= set(files):
+        raise ConfigError(f"{where} lacks the credentials or the trusted keys")
+    if set(files) - {CREDENTIALS, TRUSTED, *TLS_FILES}:
+        raise ConfigError(f"{where} has unexpected files")
     present = [n for n in TLS_FILES if n in files]
     if present and len(present) != len(TLS_FILES):
-        raise ConfigError(f"bundle {path} has only part of the TLS files")
+        raise ConfigError(f"{where} has only part of the TLS files")
     _check_server(server, tls=bool(present))
-    _check_consistency(agent, files, f"bundle {path}", observer=role == OBSERVER)
-    return Bundle(agent, server, project, files, _sha256(raw), role), warnings
+    _check_consistency(agent, files, where, observer=role == OBSERVER)
+    digest = sha256 or _sha256(b"".join(_sha256(files[n]).encode() for n in sorted(files)))
+    return Bundle(agent, server, project, files, digest, role)
 
 
 CONNECTION_SETTINGS = (

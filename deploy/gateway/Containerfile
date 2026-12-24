@@ -1,0 +1,27 @@
+# context-peer onboarding gateway (cpeer gateway), for deploy/compose.yaml's "gateway" profile.
+# Build context: the repository root (compose sets it). See docs/onboarding.md.
+#
+# The gateway holds the hub CA key and rewrites the hub's auth.conf: it is a high-value process.
+# It runs as an unprivileged user (uid 10001); compose drops every capability but KILL (SIGHUP to
+# the hub) and mounts only the files it needs (deploy/gateway/prepare-files.sh).
+# htpasswd (apache2-utils) makes the same bcrypt hashes as gen-auth.sh; nats-server (from the same
+# pinned image as the hub) checks every new auth.conf before it is written (nats-server -t).
+FROM docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d AS nats
+
+FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends apache2-utils \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=nats /nats-server /usr/local/bin/nats-server
+COPY pyproject.toml README.md LICENSE /src/
+COPY src /src/src
+RUN pip install --no-cache-dir /src && rm -rf /src \
+ && groupadd --system --gid 10001 cpeer-gateway \
+ && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin cpeer-gateway
+# Its client state (unused beyond a connection) lives on the tmpfs compose mounts at /tmp.
+ENV CPEER_STATE_DIR=/tmp/cpeer-state
+USER 10001:10001
+EXPOSE 4223
+ENTRYPOINT ["cpeer"]
+CMD ["gateway", "--help"]

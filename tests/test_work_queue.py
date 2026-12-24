@@ -624,3 +624,34 @@ async def test_timeout_and_signal_are_not_permanent(factory, tmp_path, timeout):
     assert len(lines(out)) == 2 * tasks.TASK_MAX_ATTEMPTS
     assert "permanent" not in entry["reason"]
     assert ("timed out" if timeout else "exit status -15") in entry["reason"]
+
+
+async def test_next_task_lists_verified_unclaimed_tasks_and_takes_nothing(factory):
+    """cpeer task next / cpeer_next_task: a read path over stored tasks. Junk, an untrusted signer,
+    a task of another role and a claimed issue are skipped (counted), and nothing is consumed."""
+    p, boss = factory.project, factory.boss
+    await boss.js.publish(tasks.task_subject(p, "developer"), b"not json at all")
+    rogue = await factory.peer("rogue", pin=False)
+    await tasks.submit(rogue, project=p, role="developer", issue=issue(30))  # untrusted signer
+    first = await tasks.submit(boss, project=p, role="developer", issue=issue(31))
+    second = await tasks.submit(boss, project=p, role="developer", issue=issue(32))
+    await tasks.submit(boss, project=p, role="auditor", issue=issue(33))
+    await Claims(boss).claim(p, 31, ttl=600)
+    before = await stored(boss, p)
+    reader = await factory.peer("reader")
+    found = await tasks.next_tasks(reader, p, "developer", {boss.cfg.agent})
+    assert [t["id"] for t in found["open"]] == [second["id"]]
+    assert found["next"]["issue"] == issue(32) and found["next"]["from"] == boss.cfg.agent
+    assert found["claimed"] == 1 and found["unverified"] == 2 and found["open_count"] == 1
+    # An auditor task follows the last developer task: the scan still ends complete.
+    assert found["truncated"] is False
+    # The suggested command keeps the submitters the listing trusted, or the worker would refuse it.
+    assert f"--submitter {boss.cfg.agent}" in found["take_with"]
+    assert "--submitter" not in (await tasks.next_tasks(reader, p, "auditor"))["take_with"]
+    assert reader.rejected  # the junk and the untrusted task were seen and counted
+    assert first["id"] not in [t["id"] for t in found["open"]]
+    assert await stored(boss, p) == before  # read by sequence, never pulled
+    # Without the submitter, the boss's tasks do not verify; without a pin, nothing does.
+    assert (await tasks.next_tasks(reader, p, "developer"))["next"] is None
+    reader.cfg.issue_repos = None
+    assert (await tasks.next_tasks(reader, p, "developer", {boss.cfg.agent}))["next"] is None

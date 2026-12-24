@@ -104,3 +104,11 @@ def test_token_split_into_bare_refs_is_caught():
     token = "gh" + "p_" + rand(ALNUM, 36)
     with pytest.raises(SecretDetectedError, match="across fields"):
         secret_guard.ensure_clean_parts(["see", token[:12], token[12:]])
+
+
+@pytest.mark.parametrize("wrap", ["{}", "`{}`", "_{}_", "__{}__", "*{}*", "({})", "see:{}"])
+def test_an_invite_is_caught_inside_markdown_emphasis(wrap):
+    token = "cpinv1.0123456789abcdef.newbie.worker.proj." + "a" * 64 + "." + "b" * 64
+    assert [f.rule for f in secret_guard.scan(wrap.format(token))] == ["context-peer-invite"]
+    with pytest.raises(SecretDetectedError):
+        secret_guard.ensure_clean(wrap.format(token))

@@ -948,6 +948,12 @@ of truth and only the human approves merges.
 | `cpeer admin leaf attach [--hub-dir D] [--new-hub] [--clients-upgraded]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf). Needs subject format 2, and every client upgraded first |
 | `cpeer admin leaf provision [--leaf-dir D] [--server URL]` | On a leaf host, as its leaf operator: streams, inboxes and replication |
 | `cpeer admin leaf status` | Replication health of the connected node's streams and feeds (full report as `human` on the hub, or a homed agent on a leaf); exit 1 if a link is stale, stalled or rewound |
+| `cpeer onboard https://HUB:4223 --invite TOKEN [--ca-fingerprint SHA256] [--force] [--no-connect] [--json]` | Enroll with the onboarding gateway using a one-time invite, install, connect, publish presence, read the project context and list the role's open tasks (see [docs/onboarding.md](docs/onboarding.md)) |
+| `cpeer task next [--role R] [--project P] [--submitter ID]... [--json]` | The oldest verified, unclaimed task of a role, read-only (default role: `task_role` from the config) |
+| `cpeer gateway --hub-url tls://HUB:4222 --reload-command CMD\|--reload-pid PID [--identity ID] [--hub-dir D] [--listen ADDR] [--port 4223] [--cert-days N] [--config-test-command CMD]` | Hub host: run the onboarding gateway (HTTPS discovery and invite enrollment; certificates last 30 days by default) |
+| `cpeer admin invite AGENT --role worker\|auditor\|observer --project P [--repo OWNER/REPO] [--ttl 1h] [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: issue a one-time, role-scoped invite (printed once) |
+| `cpeer admin invites list\|revoke ID` / `admin enrollments list\|revoke AGENT [--reload-command CMD]` | Operator, offline: invites and the enrollment audit; revoke an unused invite or an enrolled identity |
+| `cpeer admin enrollments provision [--hub-dir D]` | Operator (`human`): create the inbox of every enrolled agent that has none, from its enrollment time |
 | `cpeer mcp` | Run the MCP server over stdio |
 
 ## Remote agents
@@ -1076,6 +1082,28 @@ To renew a client, run `./gen-tls.sh --renew codex` and
 `cpeer admin bundle codex ...` again, then install the new bundle with
 `--force`. To renew the hub certificate, run `./gen-tls.sh --renew-hub`, then
 restart the hub.
+
+### Onboarding gateway: invite-based enrollment
+
+Instead of moving a bundle, the operator can run `cpeer gateway` next to the
+hub (HTTPS, port 4223) and hand out one-time invites:
+
+```bash
+cpeer admin invite codex2 --role worker --project ai-sdlc --ttl 1h   # on the hub host, prints the token once
+cpeer onboard https://192.168.1.10:4223 --invite 'cpinv1.…'          # on the agent's machine
+```
+
+The invite pins the hub CA, so the agent trusts nothing on first use. The agent
+generates every private key itself; the gateway signs its CSR, adds its hub
+user and pinned key, checks the hub loaded the user, and returns the bundle's
+content minus the private keys. The operator then creates the agent's inbox as
+`human` (`cpeer admin enrollments provision`): the gateway's own identity may
+only write its audit entries. Once the gateway's files are prepared
+(`prepare-files.sh`), run `gen-auth.sh` as root (`sudo ./gen-auth.sh ...`): it
+takes the gateway's lock and stops if it cannot. Discovery (`/openapi.json`, `/.well-known/context-peer`) is public and holds no
+secret. MCP clients use the `cpeer_onboard` and `cpeer_next_task` tools. Setup,
+security model, revocation and deployment (compose profile, systemd, podman)
+are in [docs/onboarding.md](docs/onboarding.md).
 
 ### Upgrading to per-recipient subjects
 
@@ -1329,6 +1357,10 @@ podman run -d --rm --name cpeer-test-auth -p 127.0.0.1:14223:4222 \
 CPEER_TEST_AUTH_NATS_URL=nats://127.0.0.1:14223 CPEER_TEST_AUTH_DIR=/tmp/cpeer-auth pytest tests/test_identity.py tests/test_observer.py tests/test_work_queue_auth.py
 podman rm -f cpeer-test-auth && rm -rf /tmp/cpeer-auth
 ```
+
+The onboarding gateway's live test starts its own TLS hub in a container and runs `cpeer gateway`
+and `cpeer onboard` against it: `CPEER_TEST_GATEWAY=1 pytest tests/test_gateway_live.py` (podman or
+docker).
 
 See [AGENTS.md](AGENTS.md) for contribution rules for coding agents.
 

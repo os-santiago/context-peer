@@ -22,3 +22,6 @@ deploy/pki/
 *.cpeer-bundle.tar
 deploy/leaves/
 *.cpeer-leaf.tar
+deploy/enrolled/
+deploy/onboarding/
+deploy/.auth.conf.prev

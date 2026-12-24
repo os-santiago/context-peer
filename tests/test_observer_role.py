@@ -124,6 +124,7 @@ async def test_mcp_offers_an_observer_only_reading_tools(tmp_path):
         "handoff_write",
         "decision_add",
         "presence_set",
+        "cpeer_onboard",
     }
 
 
@@ -190,6 +191,7 @@ def test_the_gate_is_deny_by_default():
         ("issue", "claims"),
         ("task", "status"),
         ("task", "dlq"),
+        ("task", "next"),
     }
     assert set(allowed) == reads | {("config", None), ("thread", None), ("mcp", None)}
     assert ("send", None) in refused and ("issue", "claim") in refused
