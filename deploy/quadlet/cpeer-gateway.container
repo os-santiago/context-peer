@@ -12,6 +12,10 @@
 # deploy/gateway/prepare-files.sh first (rootless podman: through podman unshare).
 [Unit]
 Description=context-peer onboarding gateway (HTTPS 4223)
+# Requires= is enough: if the hub dies on its own, the kernel ends the gateway with the hub's PID
+# namespace, and Restart=always brings it back into the new one once the hub runs. An explicit stop or
+# restart of the hub stops or restarts the gateway. (BindsTo= is not used; its interaction with the
+# hub's automatic restarts is untested here.)
 Requires=cpeer-hub.service
 After=cpeer-hub.service
 

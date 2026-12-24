@@ -488,6 +488,13 @@ class RateLimiter:
                 self._hits.popitem(last=False)
             return allowed
 
+    def refund(self, key: str) -> None:
+        """Take back KEY's most recent hit (a request that turned out not to count)."""
+        with self._lock:
+            hits = self._hits.get(key)
+            if hits:
+                hits.pop()
+
 
 @dataclass
 class Limits:
@@ -528,6 +535,8 @@ class Gateway:
     probe: Callable[[str, str], None] | None = None
     # Confirms the hub unloaded a rolled-back user: raises while (user, password) can still log in.
     refused: Callable[[str, str], None] | None = None
+    # Raises ConfigError unless the hub holds the log bucket (provisioned, on its own data volume).
+    hub_ready: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         self.hub_dir = Path(self.hub_dir).expanduser().absolute()
@@ -548,6 +557,8 @@ class Gateway:
             self.probe = self._login_probe
         if self.refused is None and self.cfg is not None:
             self.refused = self._refused_probe
+        if self.hub_ready is None and self.cfg is not None:
+            self.hub_ready = self._hub_log_check
 
     def check(self) -> list[str]:
         """Startup checks; returns warnings. Raises ConfigError for anything that must be fixed."""
@@ -572,17 +583,17 @@ class Gateway:
         if self.probe is None:
             raise ConfigError("the gateway needs its hub identity to confirm that reloads took effect")
         self.config_test(text)
-        if self.cfg is None or self.hub_steps != self._nats_steps:
-            return warnings
-        agent = self.cfg.require_agent()
-        roles = (
-            (self.hub_dir / "roles.conf").read_text("utf-8") if (self.hub_dir / "roles.conf").exists() else ""
-        )
-        if f"gateway {agent}" not in roles.splitlines():
-            raise ConfigError(
-                f"'{agent}' has no gateway grant: run gen-auth.sh {agent} --gateway {agent} "
-                "and reload the hub"
-            )
+        if self.cfg is not None and self.hub_steps == self._nats_steps:
+            agent = self.cfg.require_agent()
+            roles_file = self.hub_dir / "roles.conf"
+            roles = roles_file.read_text("utf-8") if roles_file.exists() else ""
+            if f"gateway {agent}" not in roles.splitlines():
+                raise ConfigError(
+                    f"'{agent}' has no gateway grant: run gen-auth.sh {agent} --gateway {agent} "
+                    "and reload the hub"
+                )
+        if self.hub_ready is not None:  # last: the only check that needs the hub
+            self.hub_ready()
         return warnings
 
     def recover(self) -> list[str]:
@@ -682,7 +693,12 @@ class Gateway:
     def post_enrollment(self, body: bytes, source: str) -> tuple[int, bytes, str]:
         if not self.enroll_limiter.allow(source):
             raise HttpError(429, retry_after=int(self.limits.enrollment_window))
-        doc = self.enroll(body, source)
+        try:
+            doc = self.enroll(body, source)
+        except HttpError as exc:
+            if exc.status == 503:  # a valid invite, turned away while a reload is owed: no attempt
+                self.enroll_limiter.refund(source)
+            raise
         return 201, json.dumps(doc, indent=2).encode(), "application/json"
 
     # -- enrollment --------------------------------------------------------------------------------
@@ -737,6 +753,18 @@ class Gateway:
             self._refuse("malformed invite", source, None)
         if not self.invite_limiter.allow(token.invite_id):
             raise HttpError(429, retry_after=int(self.limits.invite_window))
+        try:
+            return self._enroll(token, req, csr, source)
+        except HttpError as exc:
+            # 503 comes only after the secret checked out (_redeem_checks): the holder of a valid
+            # invite retrying through an owed reload must not use up its attempts.
+            if exc.status == 503:
+                self.invite_limiter.refund(token.invite_id)
+            raise
+
+    def _enroll(
+        self, token: invites.Token, req: dict[str, Any], csr: x509.CertificateSigningRequest, source: str
+    ) -> dict[str, Any]:
         if (req["agent"], req["role"], req["project"]) != (token.agent, token.role, token.project):
             self._refuse("request does not match the invite's scope", source, token.invite_id)
         if token.ca_fingerprint != self._ca_fp_hex:
@@ -942,6 +970,32 @@ class Gateway:
                 )
 
         asyncio.run(run())
+
+    def _hub_log_check(self) -> None:
+        """As the gateway identity (its grant allows exactly this read): the hub must have the log
+        bucket's stream. Without it the hub was never provisioned, or it was started on a new, empty
+        data volume and serves none of its streams; enrolling then would hand agents a hub without
+        their context, claims or audit."""
+        import nats.js.errors
+
+        from .client import LOG_BUCKET, Peer
+
+        assert self.cfg is not None
+
+        async def run() -> bool:
+            async with Peer(self.cfg) as peer:
+                try:
+                    await peer.js.stream_info(f"KV_{LOG_BUCKET}")
+                except nats.js.errors.NotFoundError:
+                    return False
+            return True
+
+        if not asyncio.run(run()):
+            raise ConfigError(
+                f"the hub has no KV_{LOG_BUCKET} stream: it was never provisioned, or it runs on a new, "
+                "empty data volume (check CPEER_DATA_VOLUME and deploy/check-data-volume.sh). Refusing "
+                "to serve enrollments"
+            )
 
     def _refused_probe(self, user: str, password: str) -> None:
         assert self.cfg is not None

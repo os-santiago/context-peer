@@ -324,6 +324,7 @@ the other machine can reach it, or to `127.0.0.1` for local use only:
 
 ```bash
 BIND=192.168.1.10   # this machine's LAN IP
+./check-data-volume.sh cpeer-data &&  # refuses if the hub's data is in another volume
 podman run -d --name cpeer-hub --restart unless-stopped \
   -p "$BIND:4222:4222" -p 127.0.0.1:8222:8222 \
   -v "$PWD/nats.conf:/etc/nats/nats.conf:ro,z" -v "$PWD/auth.conf:/etc/nats/auth.conf:ro,z" \
@@ -331,7 +332,11 @@ podman run -d --name cpeer-hub --restart unless-stopped \
   docker.io/library/nats:2.15.4@sha256:a12897667ebef56d372cf2d3cc18bdea3491c1af362e641e28668f71e83fe23d -c /etc/nats/nats.conf
 ```
 
-`docker run` takes the same arguments. With compose instead, run
+`docker run` takes the same arguments. With compose instead, choose the data
+volume once (compose has no default, so it can never start the hub on a new,
+empty volume by mistake): `./check-data-volume.sh && echo
+CPEER_DATA_VOLUME=cpeer-data > .env` (a hub first started by an older compose
+file: its existing `PROJECT_cpeer-data`, see `podman volume ls`). Then run
 `CPEER_BIND=192.168.1.10 podman-compose up -d` or `docker compose up -d`.
 podman-compose may need installing first, for example with `pipx install
 podman-compose` or from your distribution's packages. The compose file binds

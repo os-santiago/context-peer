@@ -384,14 +384,24 @@ Podman grants the added `KILL` capability to the non-root user. Docker does
 not give added capabilities to non-root users; there, use the systemd
 deployment or a reload command run from the host.
 
-The hub's data volume has an explicit name, `cpeer-data`, the same as in the
-README's `podman run` and in the quadlets, so compose reuses the volume of a
-hub that was started another way. Before the first compose run on an existing
-host, check `podman volume ls`: a hub first started by an older compose file
-keeps its streams in `PROJECT_cpeer-data` (the project is the directory name,
-for example `deploy_cpeer-data`). Run compose with
-`CPEER_DATA_VOLUME=deploy_cpeer-data` there, or the hub starts with a new,
-empty volume and without its streams.
+**Data volume.** A hub started on the wrong volume serves none of its streams
+(contexts, claims, the `CPEER_LOG` audit), with no error, so every deployment
+path checks it first:
+
+- `deploy/check-data-volume.sh [NAME]` passes when the volume exists, or when
+  no context-peer data volume exists yet (a new hub). It refuses when `NAME` is
+  missing but another `*cpeer-data` volume exists: a hub first started by an
+  older compose file keeps its streams in `PROJECT_cpeer-data` (for example
+  `deploy_cpeer-data`), one started with the README's `podman run` in
+  `cpeer-data`.
+- Compose has no default name: it refuses to start until `CPEER_DATA_VOLUME` is
+  set. Run `./check-data-volume.sh`, then write the name once in `deploy/.env`
+  (compose reads it): `echo CPEER_DATA_VOLUME=cpeer-data > .env` for a new hub
+  or one started with `podman run`, or the existing `PROJECT_cpeer-data`.
+- The `podman run` commands below run the check first, and the hub quadlet
+  runs it as `ExecStartPre=`.
+- The gateway refuses to start when the hub has no `KV_CPEER_LOG` stream (a hub
+  that was never provisioned, or one started on an empty volume).
 
 **Without podman-compose.** The same two containers with plain podman, in
 `deploy/`. Run every command as the account that owns the hub container
@@ -404,12 +414,12 @@ podman build -t localhost/context-peer-gateway:local -f gateway/Containerfile ..
 ```
 
 Then the hub (skip it when the hub already runs with `nats-tls.conf`), and the
-gateway after it. `-v cpeer-data:/data` is the data volume: on a host whose hub
-keeps its streams in another volume (for example `deploy_cpeer-data`, see
-`podman volume ls`), put that name there instead.
+gateway after it. `cpeer-data` is the data volume: where the check names
+another one, use that name in both places.
 
 ```bash
 HUB_IP=192.168.1.10
+./check-data-volume.sh cpeer-data &&
 podman run -d --name cpeer-hub --restart unless-stopped \
   -p "$HUB_IP:4222:4222" -p 127.0.0.1:8222:8222 \
   -v "$PWD/nats.conf:/etc/nats/nats.conf:ro,z" -v "$PWD/nats-tls.conf:/etc/nats/nats-tls.conf:ro,z" \
@@ -452,10 +462,11 @@ kills it). Choose one of these:
   make systemd own both containers: the gateway unit has
   `Requires=cpeer-hub.service` and `After=cpeer-hub.service`, both restart
   on failure, and a stop or restart of the hub stops or restarts the gateway.
-  Replace `HUB_DIR` and `HUB_IP`. Check `podman volume ls` first: if the hub's
-  streams are in another volume than `cpeer-data` (for example
-  `deploy_cpeer-data`), change `Volume=cpeer-data:/data` in
-  `cpeer-hub.container` to that name, or the hub starts on an empty volume.
+  Replace `HUB_DIR` and `HUB_IP`. If the hub's streams are in another volume
+  than `cpeer-data` (for example `deploy_cpeer-data`), change
+  `Volume=cpeer-data:/data` and the `ExecStartPre=` check in
+  `cpeer-hub.container` to that name: the check otherwise refuses to start the
+  hub.
   Build the gateway image as the account that runs the units (`sudo podman
   build ...` for `/etc/containers/systemd/`; the user itself for rootless
   units): the units use `Pull=never` and only see that account's image store.

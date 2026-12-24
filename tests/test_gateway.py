@@ -753,7 +753,7 @@ def test_the_gateway_needs_its_grant_and_a_reload_command(hub):
     from context_peer.config import Config
 
     tested: list[str] = []
-    ok = {"reload": lambda: None, "config_test": tested.append}
+    ok = {"reload": lambda: None, "config_test": tested.append, "hub_ready": lambda: None}
     gw = gateway.Gateway(hub, "tls://127.0.0.1:4222", cfg=Config(agent="claude"), **ok)
     with pytest.raises(ConfigError, match="no gateway grant"):
         gw.check()
@@ -1085,16 +1085,111 @@ def _quadlet(name: str) -> list[str]:
     return (DEPLOY_DIR / "quadlet" / name).read_text().splitlines()
 
 
-def test_the_data_volume_has_one_name_everywhere():
-    """compose, the README's podman run and the quadlet use the same volume, so switching between
-    them never starts the hub on a new, empty volume."""
+def test_every_hub_start_path_checks_the_data_volume():
+    """No path starts the hub on a volume chosen by default: compose has no default name (it refuses
+    without CPEER_DATA_VOLUME), and the documented podman run and the quadlet run the check first."""
     compose = (DEPLOY_DIR / "compose.yaml").read_text()
     volumes = compose.split("\nvolumes:\n", 1)[1]
-    assert "  cpeer-data:\n" in volumes and "    name: ${CPEER_DATA_VOLUME:-cpeer-data}\n" in volumes
+    assert "  cpeer-data:\n" in volumes and "    name: ${CPEER_DATA_VOLUME:?" in volumes
     assert "      - cpeer-data:/data\n" in compose
     readme = (DEPLOY_DIR.parent / "README.md").read_text()
-    assert "-v cpeer-data:/data" in readme
-    assert "Volume=cpeer-data:/data" in _quadlet("cpeer-hub.container")
+    assert "./check-data-volume.sh cpeer-data &&" in readme and "-v cpeer-data:/data" in readme
+    doc = (DEPLOY_DIR.parent / "docs" / "onboarding.md").read_text()
+    assert "./check-data-volume.sh cpeer-data &&\npodman run -d --name cpeer-hub" in doc
+    hub = _quadlet("cpeer-hub.container")
+    assert "Volume=cpeer-data:/data" in hub and "ExecStartPre=HUB_DIR/check-data-volume.sh cpeer-data" in hub
+    assert (DEPLOY_DIR.parent / ".gitignore").read_text().count("deploy/.env\n") == 1
+
+
+def _check_volume(tmp_path: Path, existing: list[str], *args: str) -> subprocess.CompletedProcess:
+    engine = tmp_path / "engine"
+    engine.write_text("#!/bin/sh\n" + "".join(f"echo {v}\n" for v in existing))
+    engine.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "CPEER_DATA_VOLUME"}
+    return subprocess.run(
+        [str(DEPLOY_DIR / "check-data-volume.sh"), *args],
+        capture_output=True,
+        text=True,
+        env={**env, "CPEER_ENGINE": str(engine)},
+    )
+
+
+@pytest.mark.parametrize(
+    ("existing", "args", "ok"),
+    [
+        ([], [], True),  # a new hub
+        (["cpeer-data"], [], True),
+        (["other", "cpeer-data"], ["cpeer-data"], True),
+        (["deploy_cpeer-data"], [], False),  # an older compose hub: its streams are there
+        (["deploy_cpeer-data"], ["cpeer-data"], False),
+        (["deploy_cpeer-data"], ["deploy_cpeer-data"], True),
+        (["cpeer-data"], ["deploy_cpeer-data"], False),  # a podman run hub, compose pointed elsewhere
+        (["unrelated"], [], True),
+    ],
+)
+def test_the_data_volume_check(tmp_path, existing, args, ok):
+    out = _check_volume(tmp_path, existing, *args)
+    assert (out.returncode == 0) is ok, out.stderr
+    if not ok:
+        assert out.returncode == 1 and "does not exist, but these do" in out.stderr
+
+
+def test_the_data_volume_check_takes_the_compose_variable(tmp_path):
+    engine = tmp_path / "engine"
+    engine.write_text("#!/bin/sh\necho deploy_cpeer-data\n")
+    engine.chmod(0o755)
+    out = subprocess.run(
+        [str(DEPLOY_DIR / "check-data-volume.sh")],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CPEER_ENGINE": str(engine), "CPEER_DATA_VOLUME": "deploy_cpeer-data"},
+    )
+    assert out.returncode == 0, out.stderr
+    assert _check_volume(tmp_path, ["x"], "bad name").returncode == 2
+
+
+def test_the_gateway_refuses_to_start_on_a_hub_without_its_log(hub):
+    gw = make_gateway(hub)
+
+    def missing() -> None:
+        raise ConfigError("the hub has no KV_CPEER_LOG stream")
+
+    gw.hub_ready = missing
+    with pytest.raises(ConfigError, match="KV_CPEER_LOG"):
+        gw.check()
+    ready: list[int] = []
+    gw.hub_ready = lambda: ready.append(1)
+    gw.check()
+    assert ready == [1]
+
+
+def test_a_503_for_a_valid_invite_uses_no_attempt(hub, monkeypatch):
+    """While a reload is owed, the holder of a valid invite gets 503 as often as it retries, without
+    using up its per-invite or per-source attempts; a forged token still does."""
+    rec = Recorder(fail=True)
+    gw = make_gateway(hub, rec, attempts_per_invite=2, enrollments_per_source=3)
+    gw.refused = _boom
+    token, _ = invite(hub, "sticky")
+    with pytest.raises(gateway.HttpError):
+        gw.post_enrollment(json.dumps(request_for(token)[0]).encode(), "10.0.0.9")  # owes a reload
+    rec.fail = False
+    gw.probe = _boom  # the reload stays unconfirmed
+    monkeypatch.setattr(gateway, "RELOAD_RETRY", 0.0)
+    valid, _ = invite(hub, "patient")
+    body = json.dumps(request_for(valid)[0]).encode()
+    for _ in range(6):
+        with pytest.raises(gateway.HttpError) as caught:
+            gw.post_enrollment(body, "10.0.0.1")
+        assert caught.value.status == 503
+    forged = invites.Token(
+        valid.invite_id, valid.agent, valid.role, valid.project, valid.ca_fingerprint, "0" * 64
+    )
+    statuses = []
+    for _ in range(3):
+        with pytest.raises(gateway.HttpError) as caught:
+            gw.post_enrollment(json.dumps(request_for(forged)[0]).encode(), "10.0.0.2")
+        statuses.append(caught.value.status)
+    assert statuses == [403, 403, 429]  # forged attempts count
 
 
 def test_the_gateway_quadlet_starts_after_the_hub_with_the_compose_settings():
@@ -1142,33 +1237,54 @@ def test_the_documented_podman_run_gateway_matches_compose():
 
 def _shim(directory: Path, name: str, script: str) -> None:
     directory.mkdir(exist_ok=True)
+    directory.chmod(0o755)
     (directory / name).write_text("#!/bin/sh\n" + script)
     (directory / name).chmod(0o755)
+
+
+@pytest.fixture
+def outside() -> Path:
+    """A directory outside the hub that any uid can traverse (shims, call logs, victims)."""
+    import tempfile
+
+    path = Path(tempfile.mkdtemp(prefix="cpeer-outside-", dir="/var/tmp"))
+    path.chmod(0o755)
+    yield path
+    shutil.rmtree(path)
+
+
+def _prepare(hub: Path, *args: str, path: str | None = None) -> subprocess.CompletedProcess:
+    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
+    env = dict(os.environ)
+    if path is not None:
+        env["PATH"] = f"{path}:{env['PATH']}"
+    return subprocess.run(
+        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw", *args],
+        cwd=hub,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
 
 
 @needs_scripts
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
 @pytest.mark.parametrize("selinux", [True, False])
-def test_prepare_files_creates_the_reload_trigger_with_its_directorys_label(hub, tmp_path, selinux):
-    """The .path unit cannot watch a trigger with another SELinux label: prepare-files.sh creates it
-    and runs chcon --reference=onboarding on it, only when SELinux is enabled."""
-    shim, calls = tmp_path / "shim", tmp_path / "chcon.calls"
+def test_prepare_files_creates_the_reload_trigger_with_its_directorys_label(hub, outside, selinux):
+    """The .path unit cannot watch a trigger with another SELinux label: prepare-files.sh creates it,
+    as the gateway's user, and runs chcon --reference on it (onboarding/ itself) only when SELinux is
+    enabled."""
+    shim, calls = outside / "shim", outside / "chcon.calls"
     _shim(shim, "selinuxenabled", f"exit {0 if selinux else 1}\n")
-    _shim(shim, "chcon", f'echo "$@" >> {calls}\n')
-    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
-    out = subprocess.run(
-        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
-        cwd=hub,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"},
-    )
+    _shim(shim, "chcon", f'echo "$(id -u) $@" >> {calls}\n')
+    calls.touch(mode=0o666)
+    calls.chmod(0o666)
+    out = _prepare(hub, path=str(shim))
     assert out.returncode == 0, out.stderr
     trigger = hub / "onboarding" / "reload-request"
     assert trigger.is_file() and not trigger.is_symlink()
     assert trigger.stat().st_uid == 54321 and trigger.stat().st_mode & 0o777 == 0o600
-    called = calls.read_text().splitlines() if calls.exists() else []
-    assert called == (["--reference=onboarding onboarding/reload-request"] if selinux else [])
+    assert calls.read_text().splitlines() == (["54321 --reference=. reload-request"] if selinux else [])
 
 
 @needs_scripts
@@ -1176,15 +1292,76 @@ def test_prepare_files_creates_the_reload_trigger_with_its_directorys_label(hub,
 def test_prepare_files_refuses_a_reload_trigger_that_is_a_symlink(hub, tmp_path):
     (hub / "onboarding").mkdir(mode=0o700)
     (hub / "onboarding" / "reload-request").symlink_to(tmp_path / "elsewhere")
-    shutil.copy(DEPLOY_DIR / "gateway" / "prepare-files.sh", hub / "prepare-files.sh")
-    out = subprocess.run(
-        [str(hub / "prepare-files.sh"), "--uid", "54321", "--identity", "gw"],
-        cwd=hub,
-        capture_output=True,
-        text=True,
-    )
+    out = _prepare(hub)
     assert out.returncode == 1 and "not a regular file" in out.stderr
     assert not (tmp_path / "elsewhere").exists()
+
+
+def _state(path: Path) -> tuple:
+    st = os.stat(path, follow_symlinks=False)
+    try:
+        label = os.getxattr(path, "security.selinux", follow_symlinks=False)
+    except OSError:
+        label = None
+    return st.st_uid, st.st_gid, st.st_mode, label, path.read_bytes()
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+@pytest.mark.parametrize("trigger_link", [False, True])
+def test_a_rerun_as_root_never_follows_links_the_gateway_planted(hub, outside, trigger_link):
+    """The gateway's user owns enrolled/, pki/enrolled/ and onboarding/ and can plant symlinks (and,
+    where the kernel allows it, hard links) there. Rerunning prepare-files.sh as root, as the docs
+    ask after every gen-tls.sh run, must not change the owner, mode, label or content of any file
+    outside the hub through them."""
+    first = _prepare(hub)
+    assert first.returncode == 0, first.stderr
+    victims = {}
+    for n in ("onboarding", "enrolled", "pki-enrolled", "hardlink", "trigger"):
+        # A hard link needs the same file system as the hub: that victim sits next to the hub.
+        v = (hub.parent if n == "hardlink" else outside) / f"victim-{n}"
+        v.write_text("root's\n")
+        v.chmod(0o644)
+        victims[n] = v
+    plants = {
+        "onboarding": hub / "onboarding" / "evil",
+        "enrolled": hub / "enrolled" / "evil.toml",
+        "pki-enrolled": hub / "pki" / "enrolled" / "evil-cert.pem",
+    }
+    for n, link in plants.items():
+        link.symlink_to(victims[n])
+        os.lchown(link, 54321, 54321)
+    os.link(victims["hardlink"], hub / "onboarding" / "hard")  # protected_hardlinks off, or same owner
+    if trigger_link:
+        (hub / "onboarding" / "reload-request").unlink()
+        (hub / "onboarding" / "reload-request").symlink_to(victims["trigger"])
+        os.lchown(hub / "onboarding" / "reload-request", 54321, 54321)
+    before = {n: _state(v) for n, v in victims.items()}
+    out = _prepare(hub)
+    assert {n: _state(v) for n, v in victims.items()} == before
+    if trigger_link:
+        assert out.returncode == 1 and "not a regular file" in out.stderr
+    else:
+        assert out.returncode == 0, out.stderr
+        assert "onboarding/hard" in out.stderr  # reported, not given away
+
+
+@needs_scripts
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="prepare-files.sh runs as root")
+def test_a_first_run_gives_away_what_root_put_in_its_own_directories(hub, outside):
+    """Before the gateway ever owned them, the directories hold only what root wrote (e.g. sudo cpeer
+    admin invite): those entries go to the gateway's user, without following links."""
+    (hub / "onboarding").mkdir(mode=0o700)
+    (hub / "onboarding" / "invites.json").write_text("{}")
+    victim = outside / "victim"
+    victim.write_text("root's\n")
+    (hub / "onboarding" / "stray").symlink_to(victim)
+    before = _state(victim)
+    out = _prepare(hub)
+    assert out.returncode == 0, out.stderr
+    assert (hub / "onboarding" / "invites.json").stat().st_uid == 54321
+    assert os.lstat(hub / "onboarding" / "stray").st_uid == 54321  # the link itself
+    assert _state(victim) == before
 
 
 # -- rollback confirmation, deadlines, repair, lock ---------------------------------------------------

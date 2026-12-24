@@ -29,6 +29,9 @@ Volume=HUB_DIR/tls:/etc/nats/tls:ro,z
 Volume=cpeer-data:/data
 
 [Service]
+# Refuses to start on a missing volume while another *cpeer-data volume exists (the streams are
+# probably there). Replace HUB_DIR; keep the name equal to Volume= above.
+ExecStartPre=HUB_DIR/check-data-volume.sh cpeer-data
 Restart=always
 RestartSec=5
 
