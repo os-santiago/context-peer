@@ -47,7 +47,7 @@ jobs:
       - name: Check that the image dependencies follow pyproject.toml
         run: python3 -I verify/check_requirements.py
       - name: Build
-        run: docker build --pull -t context-peer-verify:ci verify
+        run: docker build --pull -f verify/Containerfile -t context-peer-verify:ci verify
       - name: Unit tests offline in the image (twice, read-only, uid 1000)
         run: |
           for run in 1 2; do
@@ -84,7 +84,7 @@ jobs:
           persist-credentials: false
       - name: Build
         run: |
-          docker build --pull \
+          docker build --pull -f verify/Containerfile \
             --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
             --label org.opencontainers.image.revision="${GITHUB_SHA}" \
             --label org.opencontainers.image.description="Offline verification image for context-peer" \

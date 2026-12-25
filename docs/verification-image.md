@@ -75,7 +75,7 @@ Static analysis runs offline in the same image:
 ## Reproduce locally
 
 ```sh
-podman build -t localhost/context-peer-verify:dev verify
+podman build -f verify/Containerfile -t localhost/context-peer-verify:dev verify
 podman run --rm --network none --read-only --user 1000:1000 \
   --tmpfs /tmp:rw,size=1g,mode=1777 --memory 1g \
   -v "$PWD:/workspaces/repository:ro,Z" -w /workspaces/repository \
