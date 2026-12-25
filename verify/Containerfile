@@ -26,5 +26,9 @@ RUN pip install --no-cache-dir --require-hashes --only-binary=:all: \
  && python -I -c "import cryptography, jsonschema, mcp, nats, pytest, pytest_asyncio" \
  && ruff --version
 
-# The verifier sets its own user; this default keeps a plain `podman run` non-root too.
+# Verifiers run the tests as uid/gid 1000 (ai-sdlc does), and some tests look their own user up
+# (pwd.getpwuid). Docker and Kubernetes add no passwd entry for a numeric user, so the image has one.
+RUN groupadd --gid 1000 cpeer-verify \
+ && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
+      cpeer-verify
 USER 1000:1000

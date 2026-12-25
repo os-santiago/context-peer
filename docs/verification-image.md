@@ -55,6 +55,9 @@ As a verifier argument list it is `["/bin/sh", "-c", "<the lines above joined wi
 - The tests write and execute scripts (copies of `deploy/*.sh`) under
   `$TMPDIR`, so it must be writable and allow execution. Docker mounts
   `--tmpfs` as `noexec` unless told `exec`.
+- The image has a passwd entry for uid 1000 (`cpeer-verify`), the user the
+  tests run as: some of them look their own user up. Docker and Kubernetes add
+  no entry for a numeric user (podman does).
 
 ### What does not run offline
 
