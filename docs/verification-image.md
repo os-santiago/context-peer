@@ -24,8 +24,9 @@ publishes `ghcr.io/os-santiago/context-peer-verify` (tags `main` and
 `sha-<commit>`) with the workflow's `GITHUB_TOKEN`. The job summary of the
 **Verification image** workflow shows the reference to pin, for example
 `ghcr.io/os-santiago/context-peer-verify@sha256:...`. Always pin the digest,
-never a tag. Pull requests build the image and run the tests in it, but
-publish nothing.
+never a tag. The published image is the one the workflow
+tested, not a rebuild. Pull requests build the image and run the tests in it,
+but publish nothing.
 
 ## Test command
 
@@ -88,7 +89,8 @@ podman run --rm --network none --read-only --user 1000:1000 \
 `verify/requirements.in` lists the same requirements and ranges as
 `pyproject.toml` (`dependencies` plus the `dev` extra);
 `verify/check_requirements.py` (run by `tests/test_verify_image.py` and the
-workflow) fails when they drift. After changing `pyproject.toml`, update
+workflow) fails when they drift or
+when a pin in `verify/requirements.txt` falls outside its declared range. After changing `pyproject.toml`, update
 `verify/requirements.in` and regenerate the hash-pinned lock in the image's
 base:
 

@@ -22,3 +22,16 @@ def test_requirement_names_are_normalized():
     canonical = load_checker().canonical
     assert canonical("Pytest_Asyncio >= 0.23, <2") == "pytest-asyncio>=0.23,<2"
     assert canonical("nats.py>=2.17,<3") == "nats-py>=2.17,<3"
+
+
+def test_a_pin_outside_the_declared_range_is_refused(tmp_path, monkeypatch, capsys):
+    checker = load_checker()
+    (tmp_path / "verify").mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndependencies = ["ruff>=0.18,<1"]\n[project.optional-dependencies]\ndev = []\n'
+    )
+    (tmp_path / "verify" / "requirements.in").write_text("ruff>=0.18,<1\n")
+    (tmp_path / "verify" / "requirements.txt").write_text("ruff==0.17.8 \\\n    --hash=sha256:00\n")
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    assert checker.main() == 1
+    assert "pins ruff==0.17.8, outside ruff>=0.18,<1" in capsys.readouterr().err

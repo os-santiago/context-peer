@@ -2,13 +2,16 @@
 
 verify/requirements.in must name exactly the runtime and dev dependencies of pyproject.toml, with
 the same version ranges, and verify/requirements.txt must pin each of them with hashes. Run from the
-repository root: python3 -I verify/check_requirements.py
+repository root: python3 -I verify/check_requirements.py (needs `packaging`, which the image and the
+dev dependencies have through pytest).
 """
 
 import re
 import sys
 import tomllib
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -36,10 +39,17 @@ def main() -> int:
         for r in sorted(declared - expected):
             errors.append(f"verify/requirements.in has {r}, which pyproject.toml does not declare")
     locked = (ROOT / "verify" / "requirements.txt").read_text()
-    pins = {canonical(m.group(1)) for m in re.finditer(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==", locked, re.M)}
+    pins = {
+        canonical(m.group(1)): m.group(2)
+        for m in re.finditer(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)", locked, re.M)
+    }
     for r in sorted(declared):
-        if NAME.match(r).group(1) not in pins:
-            errors.append(f"verify/requirements.txt does not pin {NAME.match(r).group(1)}")
+        requirement = Requirement(r)
+        name = canonical(requirement.name)
+        if name not in pins:
+            errors.append(f"verify/requirements.txt does not pin {name}")
+        elif not requirement.specifier.contains(pins[name], prereleases=True):
+            errors.append(f"verify/requirements.txt pins {name}=={pins[name]}, outside {r}")
     for error in errors:
         print(error, file=sys.stderr)
     if errors:
