@@ -52,6 +52,9 @@ As a verifier argument list it is `["/bin/sh", "-c", "<the lines above joined wi
   pytest cache out of the checkout, so it can be mounted read-only.
 - `-I` keeps the working directory and `PYTHON*` variables out of the test
   runner's start-up.
+- The tests write and execute scripts (copies of `deploy/*.sh`) under
+  `$TMPDIR`, so it must be writable and allow execution. Docker mounts
+  `--tmpfs` as `noexec` unless told `exec`.
 
 ### What does not run offline
 
@@ -78,7 +81,7 @@ Static analysis runs offline in the same image:
 ```sh
 podman build -f verify/Containerfile -t localhost/context-peer-verify:dev verify
 podman run --rm --network none --read-only --user 1000:1000 \
-  --tmpfs /tmp:rw,size=1g,mode=1777 --memory 1g \
+  --tmpfs /tmp:rw,exec,size=1g,mode=1777 --memory 1g \
   -v "$PWD:/workspaces/repository:ro,Z" -w /workspaces/repository \
   -e HOME=/tmp -e TMPDIR=/tmp \
   localhost/context-peer-verify:dev /bin/sh -c "$(sed -n '/^set -eu$/,/^exec /p' docs/verification-image.md | paste -sd ';')"
