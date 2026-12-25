@@ -71,10 +71,11 @@ As a verifier argument list it is `["/bin/sh", "-c", "<the lines above joined wi
   has no `.git` directory.
 
 Measured on 2026-12-25 with podman (`--network none --read-only --user
-1000:1000 --tmpfs /tmp`, 1 GiB memory, checkout mounted read-only): 824
-passed, 51 skipped, 1 expected failure, 143 deselected, in about 80 seconds
-on one or two CPUs, with a peak of about 200 MB. Two consecutive runs gave the
-same result.
+1000:1000 --tmpfs /tmp`, no injected passwd entry, 1 GiB memory, 1 CPU,
+checkout mounted read-only, no `.git`): 825 passed, 51 skipped, 1 expected
+failure, 143 deselected, in 95 to 110 seconds, with a peak of about 200 MB.
+Two consecutive runs gave the same result. With a `.git` checkout, as in the
+workflow, the two git tests also run (827 passed).
 
 Static analysis runs offline in the same image:
 `ruff check --no-cache .` and `ruff format --check --no-cache .`.
