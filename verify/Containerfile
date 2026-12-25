@@ -1,0 +1,30 @@
+# Offline verification image for context-peer: the toolchain an automated verifier (for example
+# an ai-sdlc installation) runs the unit tests in, with no network, a read-only root filesystem and
+# a non-root user. See docs/verification-image.md.
+#
+# It holds only the interpreter, the hash-pinned runtime and test dependencies (requirements.txt)
+# and the tools the offline tests call (openssl, htpasswd and git for deploy/gen-auth.sh and
+# deploy/gen-tls.sh). No project source is copied in: the verifier mounts the checkout and the test
+# command puts its src/ on the path. Build context: this directory.
+#
+# The checkout belongs to another user than the one the tests run as, so git would refuse it as
+# "dubious ownership" and the .gitignore tests would fail when it holds a .git directory. The
+# system-wide safe.directory accepts it; the image only ever runs the tests of the mounted checkout.
+FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends apache2-utils git openssl \
+ && rm -rf /var/lib/apt/lists/* \
+ && git config --system --add safe.directory '*'
+
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: \
+      --root-user-action=ignore -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt \
+ && python -I -c "import cryptography, jsonschema, mcp, nats, pytest, pytest_asyncio" \
+ && ruff --version
+
+# The verifier sets its own user; this default keeps a plain `podman run` non-root too.
+USER 1000:1000

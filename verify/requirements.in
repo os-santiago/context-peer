@@ -1,0 +1,11 @@
+# Inputs of requirements.txt, the hash-pinned dependencies of the offline verification image
+# (verify/Containerfile). Keep these ranges equal to pyproject.toml's runtime and dev dependencies
+# (the CI unit job installs .[dev], without the nkeys extra), then regenerate requirements.txt as
+# described in docs/verification-image.md.
+nats-py>=2.17,<3
+mcp>=2.3,<3
+jsonschema>=4.20,<5
+cryptography>=42,<60
+pytest>=8,<10
+pytest-asyncio>=0.23,<2
+ruff>=0.6,<1

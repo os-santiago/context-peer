@@ -1369,6 +1369,9 @@ The onboarding gateway's live test starts its own TLS hub in a container and run
 and `cpeer onboard` against it: `CPEER_TEST_GATEWAY=1 pytest tests/test_gateway_live.py` (podman or
 docker).
 
+Automated verifiers run the unit tests offline in the image built from `verify/Containerfile`; see
+[docs/verification-image.md](docs/verification-image.md).
+
 See [AGENTS.md](AGENTS.md) for contribution rules for coding agents.
 
 ## License
