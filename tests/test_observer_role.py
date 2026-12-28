@@ -125,6 +125,14 @@ async def test_mcp_offers_an_observer_only_reading_tools(tmp_path):
         "decision_add",
         "presence_set",
         "cpeer_onboard",
+        "mesh_send",
+        "mesh_inbox",
+        "mesh_ack",
+        "mesh_context",
+        "mesh_context_put",
+        "mesh_context_sync",
+        "mesh_retry",
+        "mesh_outbox",
     }
 
 

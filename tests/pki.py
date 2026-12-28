@@ -47,7 +47,13 @@ class CA:
         return self.cert.public_bytes(serialization.Encoding.PEM)
 
     def issue(
-        self, cn: str, *, client: bool = True, valid_from: float = -300, valid_for: float = 86400, ips=()
+        self,
+        cn: str,
+        *,
+        client: bool | None = True,
+        valid_from: float = -300,
+        valid_for: float = 86400,
+        ips=(),
     ) -> tuple[bytes, bytes]:
         """(cert PEM, key PEM). valid_from/valid_for in seconds relative to now."""
         key = ec.generate_private_key(ec.SECP256R1())
@@ -64,7 +70,9 @@ class CA:
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(
                 x509.ExtendedKeyUsage(
-                    [ExtendedKeyUsageOID.CLIENT_AUTH if client else ExtendedKeyUsageOID.SERVER_AUTH]
+                    [ExtendedKeyUsageOID.CLIENT_AUTH, ExtendedKeyUsageOID.SERVER_AUTH]
+                    if client is None
+                    else [ExtendedKeyUsageOID.CLIENT_AUTH if client else ExtendedKeyUsageOID.SERVER_AUTH]
                 ),
                 critical=False,
             )

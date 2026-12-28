@@ -37,6 +37,7 @@ ENV_VARS = {
     "role": "CPEER_ROLE",
     "hub_domain": "CPEER_HUB_DOMAIN",
     "task_role": "CPEER_TASK_ROLE",
+    "mesh_config": "CPEER_MESH_CONFIG",
 }
 OBSERVER = "observer"
 DEFAULT_MAX_MESSAGE_AGE_DAYS = 7
@@ -68,6 +69,7 @@ class Config:
     hub_domain: str | None = None
     # Work-queue role this agent was enrolled for (cpeer onboard): the default of cpeer task next.
     task_role: str | None = None
+    mesh_config: str | None = None
     account: str | None = None
     cooldown_seconds: int = 900
     usage_limit_codes: list[int] = field(default_factory=list)
@@ -205,7 +207,7 @@ def _coerce(data: dict[str, Any], origin: str) -> dict[str, Any]:
         out["task_role"] = task_role
     if "issue_repos" in out:
         out["issue_repos"] = _issue_repos(out["issue_repos"], origin)
-    for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys"):
+    for key in ("credentials", "tls_ca", "tls_cert", "tls_key", "trusted_keys", "mesh_config"):
         if out.get(key):
             out[key] = str(Path(str(out[key])).expanduser())
     return out

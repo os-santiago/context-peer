@@ -118,6 +118,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "tls_cert": args.tls_cert,
         "tls_key": args.tls_key,
         "trusted_keys": args.trusted_keys,
+        "mesh_config": args.mesh_config,
     }
     dropped: tuple[str, ...] = ()
     if args.leaf is not None:
@@ -1099,6 +1100,61 @@ def cmd_mcp(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_mesh(args: argparse.Namespace, cfg: Config) -> int:
+    from . import mesh
+
+    async def run() -> int:
+        node = mesh.from_config(cfg)
+        try:
+            if args.mesh_cmd == "listen":
+                host, port = await node.start()
+                print(f"mesh node {node.identity} listening on {host}:{port}", flush=True)
+                await asyncio.Event().wait()
+            if args.mesh_cmd == "send":
+                env = await node.send(
+                    to=args.to,
+                    thread=args.thread,
+                    type=args.type,
+                    body=args.body,
+                    refs=args.ref,
+                    reply_to=args.reply_to,
+                    project=args.project,
+                )
+                print(f"sent {env['id']} to {env['to']} on {env['project']}")
+            elif args.mesh_cmd == "inbox":
+                messages = node.inbox(args.limit)
+                _print_messages(messages, args.json, "no unread mesh messages")
+                if args.ack:
+                    print(f"acknowledged {args.ack}" if node.ack(args.ack) else f"not pending {args.ack}")
+            elif args.mesh_cmd == "context":
+                print(to_json({"project": node.project, "context": node.context()}))
+            elif args.mesh_cmd == "context-put":
+                try:
+                    value = json.loads(args.value)
+                except json.JSONDecodeError:
+                    raise CpeerError("--value must be valid JSON") from None
+                print(to_json(await node.put_context(to=args.to, key=args.key, value=value)))
+            elif args.mesh_cmd == "sync-context":
+                print(f"synced {await node.sync_context(args.to)} context record(s) to {args.to}")
+            elif args.mesh_cmd == "retry":
+                print(to_json(await node.retry_outbox()))
+            elif args.mesh_cmd == "outbox":
+                print(to_json({"messages": node.outbox()}))
+            return 0
+        finally:
+            if summary := node.rejected_summary():
+                print(f"warning: {summary}", file=sys.stderr)
+            if node.handler_failures:
+                print(
+                    f"warning: {node.handler_failures} mesh listener handler(s) failed locally; "
+                    "inspect local state before retrying",
+                    file=sys.stderr,
+                )
+            await node.close()
+
+    return asyncio.run(run())
+
+
 # -- onboarding gateway (docs/onboarding.md) ------------------------------------------------------
 
 
@@ -1353,6 +1409,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tls-cert", help="client certificate for a hub that requires one (mTLS)")
     s.add_argument("--tls-key", help="private key of the client certificate (mode 600)")
     s.add_argument("--trusted-keys", help="pinned public keys file from the operator (trusted_keys.toml)")
+    s.add_argument("--mesh-config", help="local direct-mesh manifest (public endpoints and membership)")
     s.add_argument(
         "--bundle", help="install an onboarding bundle from the operator (cpeer admin bundle) and use it"
     )
@@ -1810,6 +1867,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tls-cert", help="the gateway's certificate (default HUB_DIR/tls/server-cert.pem)")
     s.add_argument("--tls-key", help="its key (default HUB_DIR/tls/server-key.pem)")
     sub.add_parser("mcp", help="run the MCP server over stdio")
+    m = sub.add_parser("mesh", help="direct signed communication for statically configured factory nodes")
+    mesh_sub = m.add_subparsers(dest="mesh_cmd", required=True)
+    mesh_sub.add_parser("listen", help="accept authenticated messages and context from configured peers")
+    ms = mesh_sub.add_parser("send", help="send a signed message directly to a configured peer")
+    ms.add_argument("--to", required=True)
+    ms.add_argument("--thread", required=True)
+    ms.add_argument("--type", choices=MESSAGE_TYPES, default="note")
+    ms.add_argument("body")
+    ms.add_argument("--project")
+    ms.add_argument(
+        "--ref", action="append", default=[], help="task, issue, commit or other reference (repeatable)"
+    )
+    ms.add_argument("--reply-to", help="id of the message this replies to")
+    mi = mesh_sub.add_parser("inbox", help="read verified direct messages")
+    mi.add_argument("--limit", type=int, default=50)
+    mi.add_argument("--ack")
+    mi.add_argument("--json", action="store_true")
+    mesh_sub.add_parser("context", help="show the merged, verified context of this project")
+    mp = mesh_sub.add_parser("context-put", help="publish a signed context value to a configured peer")
+    mp.add_argument("--to", required=True)
+    mp.add_argument("--key", required=True)
+    mp.add_argument("--value", required=True, help="JSON value")
+    msync = mesh_sub.add_parser("sync-context", help="send local context history to a configured peer")
+    msync.add_argument("--to", required=True)
+    mesh_sub.add_parser("retry", help="retry signed, durable messages not yet confirmed by their peer")
+    mesh_sub.add_parser("outbox", help="show local save and peer-acceptance state, never agent-read state")
     return p
 
 
@@ -1860,6 +1943,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Config], int]] = {
     "task": cmd_task,
     "worker": cmd_worker,
     "mcp": cmd_mcp,
+    "mesh": cmd_mesh,
 }
 
 
