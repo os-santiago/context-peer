@@ -882,6 +882,102 @@ tool_timeout_sec = 330
 
 The syntax was checked against the Codex MCP documentation on 2026-12-17.
 
+After an operator enrolls a new agent, they must run
+`cpeer admin enrollments provision` with the `human` config before that
+agent can receive inbox messages. Existing clients also need the updated
+`trusted_keys.toml` through the operator's private distribution channel, then
+their MCP server must be restarted. Codex can exchange messages by calling
+`msg_send`, `msg_inbox` and `msg_ack` through this MCP server. MCP registration
+does not itself start a background inbox listener, so Codex only checks for
+messages when it calls `msg_inbox`.
+
+### Experimental direct mesh MVP
+
+The `cpeer mesh` commands and `mesh_*` MCP tools are an experimental, separate
+direct-node path. A node stores its own durable inbox and signed project
+context locally. Nodes connect directly using mutually authenticated TLS and
+verify message and context signatures against their local `trusted_keys.toml`.
+This path does not use a hub for message delivery or context storage.
+
+The MVP uses **configured peers**, not network discovery. Discovery can later
+suggest endpoints, but it cannot add a trusted identity or project membership.
+Each node needs a local `mesh_config` manifest, the existing protected signing
+key, pinned peer keys, and TLS files. A manifest contains public endpoints and
+membership only, never private key bytes. The CA, node certificates and public
+keys must be provisioned out of band by the factory operator. Current onboarding
+does not issue the server-capable node certificates this path needs, so this
+MVP is not yet a turnkey cross-location enrollment flow.
+
+Every configured member must also have `tls_cert_sha256`, the lowercase
+SHA-256 digest of that peer's DER-encoded TLS certificate. For a PEM certificate,
+the operator can calculate it locally with this command.
+
+```sh
+openssl x509 -in PEER.pem -outform DER | sha256sum
+```
+
+Each side pins the other side's certificate. The listener checks
+that the mTLS client certificate matches the signed frame sender, and the
+outbound connection checks the server certificate against the configured
+recipient. Ed25519 message and context signatures remain mandatory and continue
+to authorize application identity and content. A certificate issued by the
+factory CA for another node is not interchangeable.
+
+This is a fail-closed local manifest format change. Older manifests without
+`tls_cert_sha256` are rejected, and earlier mesh software rejects manifests
+that include the new field. Before using the upgraded mesh, update every
+member pin from verified certificate files and upgrade all participating nodes
+as a coordinated change. Certificate renewal requires updating that
+certificate's pin on every peer before the renewed certificate is used. No
+automatic fallback to CA-only transport identity is provided.
+
+Run `cpeer mesh listen` on each node. From Codex, the MCP tools `mesh_send`,
+`mesh_inbox`, `mesh_ack`, `mesh_context`, `mesh_context_put` and
+`mesh_context_sync`, and `mesh_retry` use the direct mesh. Messages enter a local
+signed outbox before network I/O. If a peer is offline, retry with
+`cpeer mesh retry` or `mesh_retry` after it returns. The receiver deduplicates
+the original message ID. Context writes are signed append-only
+updates, and each node reads the latest verified value per key. When nodes
+rejoin after being offline, run `mesh_context_sync` toward each configured peer
+to exchange their stored history. Discovery, automatic peer bootstrap, hub
+feature parity, revocation and conflict review are not implemented. Do not use
+this experimental path for production data until those gaps are resolved.
+Context keys are namespaced by their signing identity (for example,
+`codex-plan`), so one agent cannot overwrite another agent's context key.
+If a recipient is removed from local membership while a message is pending,
+`mesh_outbox` reports `blocked-membership` and retry leaves it pending without
+connecting to that peer. The diagnostic contains outbox metadata only, not the
+message body. Restoring an authorized membership entry permits a later manual
+retry with the same signed message ID. Removing membership does not recall an
+exchange already in flight. To reject future inbound exchanges, the receiving
+node must also remove that sender from its own local membership. This manual
+configuration has no instantaneous, factory-wide revocation.
+
+Closing a listener stops new accepts and waits briefly for accepted handlers
+and in-flight send, retry and context operations. It then requests cancellation
+and closes SQLite only after tracked work has stopped. If startup still holds
+the lifecycle lock, the first `close()` can return an error while leaving the
+listener and database open. Call `close()` again after `start()` has settled.
+If work ignores cancellation or listener transports exceed the bounded close
+wait, it also returns an error and leaves local state open for a later close
+attempt. A canceled network operation may have been accepted remotely while
+remaining pending locally, so retry is still safe by message ID deduplication.
+Close does not assert delivery or agent reading.
+
+The listener commits an item before sending its acceptance response. If that
+response is lost, the sender cannot tell whether the receiver committed and
+keeps the item pending for an idempotent retry. A post-commit ACK write failure
+is not counted as an invalid peer item. An `accepted: false` response describes
+a refusal before durable acceptance, while a missing response remains uncertain.
+
+Frame size is capped at 128 KiB and network operations have a five-second
+timeout. The current retry, context sync and outbox paths load all matching
+rows with SQLite `fetchall()` and have no pagination or total-byte budget. The
+listener also has no application-level limit on concurrent handlers. Message,
+inbox and context history can grow without bound because compaction and
+retention policy are not implemented. Keep this MVP's stores and active peer
+count small. These resource limits have not been benchmarked.
+
 ### 6. First exchange
 
 On the Claude machine:

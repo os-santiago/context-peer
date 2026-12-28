@@ -25,6 +25,14 @@ EXPECTED_TOOLS = {
     "presence_list",
     "cpeer_onboard",
     "cpeer_next_task",
+    "mesh_send",
+    "mesh_inbox",
+    "mesh_ack",
+    "mesh_context",
+    "mesh_context_put",
+    "mesh_context_sync",
+    "mesh_retry",
+    "mesh_outbox",
 }
 
 
@@ -57,7 +65,16 @@ async def test_mcp_lists_all_tools(tmp_path):
         result = await client.list_tools()
     tools = {t.name: t for t in result.tools}
     assert set(tools) == EXPECTED_TOOLS
-    for name in ("msg_inbox", "msg_thread", "ctx_get", "handoff_get", "handoff_latest", "presence_list"):
+    for name in (
+        "msg_inbox",
+        "msg_thread",
+        "ctx_get",
+        "handoff_get",
+        "handoff_latest",
+        "presence_list",
+        "mesh_inbox",
+        "mesh_context",
+    ):
         assert "UNTRUSTED" in tools[name].description
     assert tools["msg_inbox"].input_schema["properties"]["wait_seconds"]
     verdict = json.dumps(tools["msg_send"].input_schema["properties"]["verdict"])
