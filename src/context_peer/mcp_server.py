@@ -9,9 +9,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
-from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer
+from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer, ctx_missing_message
 from .config import Config
-from .errors import CpeerError
+from .errors import CpeerError, NotFoundError
 from .textsafe import neutralize_obj
 
 MessageType = Literal[
@@ -161,22 +161,61 @@ def build_server(cfg: Config) -> MCPServer:
     )
     async def ctx_get(key: CtxKey, project: str | None = None) -> dict[str, Any]:
         proj = project_or_default(project)
-        value, rev = await run(lambda p: p.ctx_get(proj, key))
-        return read_result({"key": f"{proj}.{key}", "revision": rev, "value": value})
+
+        async def read(p: Peer) -> dict[str, Any]:
+            view = await p.ctx_view(proj, key)
+            if view.winner is None:
+                raise NotFoundError(ctx_missing_message(f"{proj}.{key}", view))
+            out: dict[str, Any] = {
+                "key": f"{proj}.{key}",
+                "revision": view.revision,
+                "value": view.winner.value,
+            }
+            if view.conflict:
+                out["conflict"] = len(view.heads)  # concurrent versions: see ctx_conflicts
+            return out
+
+        return read_result(await run(read))
+
+    @server.tool(
+        description=(
+            "List context keys with concurrent versions written on different nodes (multi-writer "
+            "context), or rolled back on this node: every version this node holds, which one is "
+            "shown, anomalies, and the revision naming exactly these versions. Merge them, then "
+            "resolve with ctx_put, that revision and resolve=true." + UNTRUSTED
+        )
+    )
+    async def ctx_conflicts(key: CtxKey | None = None, project: str | None = None) -> dict[str, Any]:
+        proj = project_or_default(project)
+        found = await run(lambda p: p.ctx_conflicts(proj, key))
+        return read_result({"project": proj, "conflicts": found})
 
     @server.tool(
         description=(
             "Write shared project context. Overwriting an existing key requires expected_revision from "
-            "ctx_get (0 or omitted means it must not exist yet). Only the human identity may write "
+            "ctx_get (0 or omitted means it must not exist yet). If ctx_get reports a conflict, "
+            "read ctx_conflicts, merge, and pass resolve=true. Only the human identity may write "
             "'context'; agents may write 'environment'. Never include secrets."
         )
     )
     async def ctx_put(
-        key: CtxKey, value: str, expected_revision: int | None = None, project: str | None = None
+        key: CtxKey,
+        value: str,
+        expected_revision: int | None = None,
+        project: str | None = None,
+        resolve: bool = False,
     ) -> dict[str, Any]:
         proj = project_or_default(project)
-        rev = await run(lambda p: p.ctx_put(proj, key, value, expected_revision))
-        return {"key": f"{proj}.{key}", "revision": rev}
+
+        async def write(p: Peer) -> dict[str, Any]:
+            seen = len(p.warnings)
+            rev = await p.ctx_put(proj, key, value, expected_revision, resolve=resolve)
+            out: dict[str, Any] = {"key": f"{proj}.{key}", "revision": rev}
+            if p.warnings[seen:]:
+                out["warnings"] = p.warnings[seen:]
+            return out
+
+        return await run(write)
 
     @server.tool(
         description=(

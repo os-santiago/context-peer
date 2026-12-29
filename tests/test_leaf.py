@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 from nats.js import api
+from nats.js import errors as js_errors
 
-from context_peer import cli, client, leaf, signing
+from context_peer import cli, client, leaf, mwctx, signing
 from context_peer.client import Peer
 from context_peer.config import Config, load
 from context_peer.errors import ConfigError, CpeerError
@@ -47,6 +48,7 @@ def test_the_plan_covers_the_streams_and_only_the_context_is_hub_written():
         "KV_CPEER_LOG",
         "KV_CPEER_PRESENCE",
         "KV_CPEER_CTX",
+        "KV_CPEER_CTXV",
     ]
     assert {"CPEER_CTX"} == leaf.HUB_WRITTEN_BUCKETS
     for r in leaf.REPLICAS:
@@ -308,7 +310,13 @@ async def test_status_flags_stale_and_failing_links():
     domain, report = await leaf.status(FakeNC(), samples=1)
     assert domain == "leaf-a"
     ok = {item.stream: item.ok for item in report}
-    assert ok == {"CPEER_MSG": True, "KV_CPEER_LOG": False, "KV_CPEER_PRESENCE": False, "KV_CPEER_CTX": True}
+    assert ok == {
+        "CPEER_MSG": True,
+        "KV_CPEER_LOG": False,
+        "KV_CPEER_PRESENCE": False,
+        "KV_CPEER_CTX": True,
+        "KV_CPEER_CTXV": True,
+    }
     assert report[0].links == [("source $JS.hub.API", "ok: lag 0, active 0.0s ago")]
 
 
@@ -701,7 +709,7 @@ async def test_attach_refuses_a_legacy_format_hub_and_unupgraded_log_readers(tmp
         js, nc = JS(), type("N", (), {"max_payload": 256 * 1024})()
         fmt = "2-transition"
 
-        async def provision(self, agents, first_seq=None):
+        async def provision(self, agents, first_seq=None, multi_writer_ctx=False):
             return {}
 
         async def subject_format(self):
@@ -909,7 +917,10 @@ class _Peer:
     def __init__(self, js, max_payload=256 * 1024):
         self.js, self.nc = js, type("N", (), {"max_payload": max_payload})()
 
-    async def provision(self, agents, first_seq=None, claims_bucket=True):
+    async def provision(
+        self, agents, first_seq=None, claims_bucket=True, multi_writer_ctx=False, multi_writer_ctx_ready=True
+    ):
+        self.provisioned = {"multi_writer_ctx": multi_writer_ctx, "ready": multi_writer_ctx_ready}
         return {}
 
     async def subject_format(self):
@@ -974,6 +985,89 @@ async def test_provision_reads_the_stream_again_before_calling_it_restored():
 
     result = await leaf.provision(_Peer(JS("leaf-a")), MANIFEST)
     assert result["CPEER_MSG"].startswith("sourced from the hub")
+
+
+async def test_provision_activates_the_multi_writer_context_only_after_the_feed():
+    """Audit P2-C: the bucket is created without the readiness marker, and the marker is the last
+    change provision makes, after every feeding consumer exists (clients keep the legacy path until
+    then, so no write lands above the feed's start)."""
+    ops: list[tuple[str, str]] = []
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name == "KV_CPEER_CTX":
+                src = leaf._source(name, "hub", leaf.down_consumer("leaf-a"), "d")
+                return _Info(name, config=api.StreamConfig(name=name, mirror=src))
+            return _Info(name, last_seq=10)
+
+        async def consumer_info(self, stream, name):
+            raise js_errors.NotFoundError
+
+        async def update_stream(self, config):
+            ready = (config.metadata or {}).get(mwctx.READY_KEY) == "1"
+            ops.append(("ready" if ready else "update", config.name))
+            return config
+
+        async def add_consumer(self, stream, config):
+            ops.append(("consumer", stream))
+            return config
+
+    peer = _Peer(JS("leaf-a"))
+    manifest = {**MANIFEST, "writers": ["codex"]}
+
+    async def no_backfill(nc, streams, domain):
+        ops.append(("backfill", ",".join(streams)))
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(leaf, "_backfill", no_backfill):
+        result = await leaf.provision(peer, manifest)
+    assert peer.provisioned == {"multi_writer_ctx": True, "ready": False}
+    assert ops[-1] == ("ready", "KV_CPEER_CTXV")
+    assert [o for o in ops if o[0] == "ready"] == [("ready", "KV_CPEER_CTXV")]
+    assert ("consumer", "KV_CPEER_CTXV") in ops[:-1]
+    assert result["KV_CPEER_CTXV"].endswith("multi-writer context active")
+
+
+async def test_a_first_writer_on_a_leaf_that_had_the_bucket_clears_the_marker_until_the_feed():
+    """A leaf provisioned earlier with observers only already has the marker. Adding its first
+    writer creates the context feed: the marker is cleared before the backfill and set again last."""
+    ops: list[tuple[str, str]] = []
+    marked = {"ready": True}
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name == "KV_CPEER_CTX":
+                src = leaf._source(name, "hub", leaf.down_consumer("leaf-a"), "d")
+                return _Info(name, config=api.StreamConfig(name=name, mirror=src))
+            md = {mwctx.READY_KEY: "1"} if name == "KV_CPEER_CTXV" and marked["ready"] else None
+            return _Info(name, last_seq=10, config=api.StreamConfig(name=name, metadata=md))
+
+        async def consumer_info(self, stream, name):
+            raise js_errors.NotFoundError
+
+        async def update_stream(self, config):
+            if config.name == "KV_CPEER_CTXV":
+                ready = (config.metadata or {}).get(mwctx.READY_KEY) == "1"
+                if ready != marked["ready"]:
+                    ops.append(("ready" if ready else "cleared", config.name))
+                marked["ready"] = ready
+            return config
+
+        async def add_consumer(self, stream, config):
+            ops.append(("consumer", stream))
+            return config
+
+    async def no_backfill(nc, streams, domain):
+        ops.append(("backfill", "KV_CPEER_CTXV" if "KV_CPEER_CTXV" in streams else "other"))
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(leaf, "_backfill", no_backfill):
+        await leaf.provision(_Peer(JS("leaf-a")), MANIFEST)
+    assert ("cleared", "KV_CPEER_CTXV") in ops, ops
+    assert ops.index(("cleared", "KV_CPEER_CTXV")) < ops.index(("backfill", "KV_CPEER_CTXV"))
+    assert ops[-1] == ("ready", "KV_CPEER_CTXV") and marked["ready"]
 
 
 async def test_status_waits_longer_than_a_heartbeat_between_readings(monkeypatch):
@@ -1066,3 +1160,41 @@ async def test_status_reports_a_feed_that_stopped_answering():
     nc.consumer_calls = 1  # fails in the first reading only: asked again, and ok
     _, report = await leaf.status(nc, samples=2, interval=0)
     assert report[0].ok, report[0].links
+
+
+def test_the_multi_writer_context_replicates_by_writer_like_the_log():
+    """docs/adr/0001-multi-writer-context.md: written on every node, one subject per writer, so the
+    homes and ingress filters carry each writer's entries one way only, and a new leaf gets its
+    homed writers' entries back (backfill)."""
+    (ctxv,) = [r for r in leaf.REPLICAS if r.stream == "KV_CPEER_CTXV"]
+    assert ctxv.mode == leaf.SOURCE and ctxv.backfill and not ctxv.keyed_once
+    assert leaf.origin_filters(ctxv, ["codex"]) == ["$KV.CPEER_CTXV.*.*.codex"]
+    assert leaf.down_filters(ctxv, ["human", "claude", "codex"], ["codex"]) == [
+        "$KV.CPEER_CTXV.*.*.claude",
+        "$KV.CPEER_CTXV.*.*.human",
+    ]
+    assert "CPEER_CTXV" not in leaf.HUB_WRITTEN_BUCKETS  # written locally, never through the hub
+    assert leaf.hub_write_subject("$KV.CPEER_CTXV.p.environment.codex") is None
+    publish, subscribe = leaf.leaf_user_permissions("leaf-a", [block("codex", AGENT_PUBLISH)])
+    assert "$JS.hub.API.CONSUMER.RESET.KV_CPEER_CTXV.repl-leaf-a-down" in publish
+    assert "$JS.hub.API.CONSUMER.INFO.KV_CPEER_CTXV.repl-leaf-a-hist" in publish
+    assert "$JS.leaf-a.API.CONSUMER.RESET.KV_CPEER_CTXV.repl-leaf-a-up" in subscribe
+    assert not any(p.startswith("$KV.CPEER_CTXV") for p in publish + subscribe)  # no bucket subject crosses
+
+
+def test_a_kv_bucket_with_history_is_replicable_as_a_source():
+    """The multi-writer bucket keeps 64 entries per subject and discards the oldest: nothing refuses
+    a sourced copy, so replication can never stall on it."""
+    (ctxv,) = [r for r in leaf.REPLICAS if r.stream == "KV_CPEER_CTXV"]
+    config = api.StreamConfig(
+        name="KV_CPEER_CTXV",
+        subjects=["$KV.CPEER_CTXV.>"],
+        max_msgs_per_subject=64,
+        max_msg_size=200_000,
+        discard=api.DiscardPolicy.NEW,
+        discard_new_per_subject=False,
+    )
+    out, changes = leaf.replicable_config(ctxv, config)
+    assert out.max_msg_size == leaf.repl_max_msg_size()
+    assert out.max_msgs_per_subject == 64 and not out.discard_new_per_subject
+    assert changes == ["accepts sourced copies with their replication header"]

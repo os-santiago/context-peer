@@ -28,11 +28,12 @@ from .client import (
     UNTRUSTED_NOTICE,
     Peer,
     check_presence_note,
+    ctx_missing_message,
     to_json,
 )
 from .config import Config, default_config_path, load, write
 from .envelope import MESSAGE_TYPES, VERDICTS, check_agent
-from .errors import ConfigError, CpeerError, StateError
+from .errors import ConfigError, CpeerError, NotFoundError, StateError
 from .state import LocalState
 from .tasks import ROLES
 from .textsafe import neutralize, neutralize_obj
@@ -233,7 +234,10 @@ def cmd_admin(args: argparse.Namespace, cfg: Config) -> int:
             ack_wait = args.queue_ack_wait
             if ack_wait is not None and not 1 <= ack_wait <= 3600:
                 raise CpeerError("--queue-ack-wait must be between 1 and 3600 seconds")
-            for name, state in (await peer.provision(args.agents, args.queue, ack_wait)).items():
+            provisioned = await peer.provision(
+                args.agents, args.queue, ack_wait, multi_writer_ctx=args.multi_writer_ctx
+            )
+            for name, state in provisioned.items():
                 print(f"ok {name}: {state}")
         elif args.admin_cmd == "migrate":
             for name, state in (await peer.migrate(finish=args.finish)).items():
@@ -823,13 +827,63 @@ def cmd_thread(args: argparse.Namespace, cfg: Config) -> int:
 
 def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
     async def run(peer: Peer) -> int:
-        if args.ctx_cmd == "get":
-            value, rev = await peer.ctx_get(args.project, args.key)
-            print(f"# revision: {rev}", file=sys.stderr)
+        if args.ctx_cmd == "get" and args.legacy:
+            value, rev = await peer.ctx_get(args.project, args.key, legacy=True)
+            print(f"# revision: {rev} (legacy bucket)", file=sys.stderr)
             _print_doc(value)
+        elif args.ctx_cmd == "get":
+            view = await peer.ctx_view(args.project, args.key)
+            if view.winner is None:
+                raise NotFoundError(ctx_missing_message(f"{args.project}.{args.key}", view))
+            print(f"# revision: {view.revision}", file=sys.stderr)
+            if view.conflict:
+                print(
+                    f"# conflict: {len(view.heads)} concurrent versions; see 'cpeer ctx conflicts "
+                    f"{args.project} {args.key}'",
+                    file=sys.stderr,
+                )
+            _print_doc(view.winner.value)
+        elif args.ctx_cmd == "conflicts":
+            found = await peer.ctx_conflicts(args.project, args.key)
+            if args.json:
+                print(json.dumps(neutralize_obj(found), indent=2, ensure_ascii=False))
+                return 0
+            if not found:
+                print("no conflicts")
+            for item in found:
+                rolled = (
+                    "  ROLLED BACK on this node (older than already seen)" if item.get("rolled_back") else ""
+                )
+                print(f"{item['key']}  revision {item['revision']}  {len(item['heads'])} head(s){rolled}")
+                for h in item["heads"]:
+                    mark = "winner" if h["winner"] else "      "
+                    print(
+                        f"  {mark}  {neutralize(h['writer'])}@{neutralize(h['home'])}  "
+                        f"#{h['counter']}  {h['ts']}  {h['digest'][:12]}"
+                    )
+                    lines = neutralize(h["value"]).splitlines()
+                    for line in lines[:3]:
+                        print(f"            | {line}")
+                    if len(lines) > 3:
+                        print(
+                            f"            | ... {len(lines) - 3} more line(s); read every value "
+                            "with --json before --resolve"
+                        )
+                for a in item["anomalies"]:
+                    print(f"  anomaly: {a['kind']} by {a['writer']}: {a['detail']}")
         else:
             value = _read_text(args.file, args.value, "value")
-            rev = await peer.ctx_put(args.project, args.key, value, args.expected_revision)
+            seen = len(peer.warnings)
+            rev = await peer.ctx_put(
+                args.project,
+                args.key,
+                value,
+                args.expected_revision,
+                resolve=args.resolve,
+                legacy=args.legacy,
+            )
+            for w in peer.warnings[seen:]:
+                print(f"warning: {w}", file=sys.stderr)
             print(f"stored {args.project}.{args.key} revision {rev}")
         return 0
 
@@ -1437,6 +1491,11 @@ def build_parser() -> argparse.ArgumentParser:
     g = csub.add_parser("get")
     g.add_argument("project")
     g.add_argument("key", choices=["context", "environment"])
+    g.add_argument(
+        "--legacy",
+        action="store_true",
+        help="read the single-writer bucket, with the revision 'ctx put --legacy' needs (rollback)",
+    )
     g = csub.add_parser("put")
     g.add_argument("project")
     g.add_argument("key", choices=["context", "environment"])
@@ -1445,8 +1504,25 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--expected-revision",
         type=int,
-        help="revision read with 'ctx get'; required to overwrite an existing context (0 = must not exist)",
+        help=(
+            "revision read with 'ctx get' (with --legacy: from 'ctx get --legacy'); required to "
+            "overwrite an existing context (0 = must not exist)"
+        ),
     )
+    g.add_argument(
+        "--resolve",
+        action="store_true",
+        help="the key has concurrent versions ('ctx conflicts'): this value supersedes all of them",
+    )
+    g.add_argument(
+        "--legacy",
+        action="store_true",
+        help="write the single-writer bucket even where the multi-writer one exists (rollback)",
+    )
+    g = csub.add_parser("conflicts", help="list concurrent versions of context keys (multi-writer)")
+    g.add_argument("project")
+    g.add_argument("key", nargs="?", choices=["context", "environment"])
+    g.add_argument("--json", action="store_true")
 
     s = sub.add_parser("handoff", help="write or read handoffs")
     hsub = s.add_subparsers(dest="handoff_cmd", required=True)
@@ -1489,6 +1565,12 @@ def build_parser() -> argparse.ArgumentParser:
     asub = s.add_subparsers(dest="admin_cmd", required=True)
     g = asub.add_parser("provision", help="create the stream, buckets and inbox consumers (idempotent)")
     g.add_argument("agents", nargs="*", metavar="AGENT", help="agents that need an inbox")
+    g.add_argument(
+        "--multi-writer-ctx",
+        action="store_true",
+        help="also create the multi-writer context bucket (upgrade every client first; "
+        "docs/adr/0001-multi-writer-context.md)",
+    )
     g.add_argument(
         "--queue",
         action="append",
@@ -1820,7 +1902,7 @@ OBSERVER_ALLOWED: dict[str, set[str] | None] = {
     "config": None,
     "thread": None,
     "mcp": None,  # the server leaves out its write tools for an observer
-    "ctx": {"get"},
+    "ctx": {"get", "conflicts"},
     "handoff": {"latest", "get", "template"},
     "decision": {"list"},
     "presence": {"list"},

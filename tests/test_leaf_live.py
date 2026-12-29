@@ -29,7 +29,7 @@ import pytest
 from nats.js import api
 from nats.js.errors import NotFoundError
 
-from context_peer import cli, envelope, leaf
+from context_peer import cli, envelope, leaf, mwctx
 from context_peer import handoff as handoff_module
 from context_peer.client import STREAM, Peer
 from context_peer.config import Config, write
@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
 IMAGE = re.search(r"image: (docker\.io/library/nats:\S+)", (DEPLOY / "compose.yaml").read_text()).group(1)
 RUNTIME = os.environ.get("CPEER_TEST_CONTAINER_RUNTIME") or shutil.which("podman") or shutil.which("docker")
+PREFIX = os.environ.get("CPEER_TEST_CONTAINER_PREFIX", "cpeer-lt")  # names of containers and networks
 
 pytestmark = [
     pytest.mark.integration,
@@ -90,11 +91,11 @@ class Topology:
         self.base = base
         self.run = run
         self.hub_dir = base / "hub"
-        self.hub = f"cpeer-lt-{run}-hub"
+        self.hub = f"{PREFIX}-{run}-hub"
         # Docker takes a container's default gateway from the network whose name sorts first. The
         # hub network must sort after the leaves' own networks ("net-", "rogue-"): otherwise a
         # partition removes the route back to the published port and drops the local clients.
-        self.hubnet = f"cpeer-lt-{run}-wan"
+        self.hubnet = f"{PREFIX}-{run}-wan"
         self.containers: list[str] = []
         self.networks: list[str] = []
         self.urls: dict[str, str] = {}
@@ -102,7 +103,7 @@ class Topology:
         self.leaf_dirs: dict[str, Path] = {}
 
     def leaf_container(self, name: str) -> str:
-        return f"cpeer-lt-{self.run}-leaf-{name}"
+        return f"{PREFIX}-{self.run}-leaf-{name}"
 
     def network(self, name: str) -> str:
         rt("network", "create", name)
@@ -120,6 +121,12 @@ class Topology:
     def partition(self, name: str) -> None:
         rt("network", "disconnect", self.hubnet, self.leaf_container(name))
         self.refresh_ports(name)
+
+    def connected(self, name: str) -> bool:
+        """Whether leaf NAME is on the hub network. Read from the container: podman 4 does not list
+        a network's containers in 'network inspect'."""
+        networks = rt("inspect", "--format", "{{json .NetworkSettings.Networks}}", self.leaf_container(name))
+        return self.hubnet in json.loads(networks or "{}")
 
     def heal(self, name: str) -> None:
         rt("network", "connect", self.hubnet, self.leaf_container(name))
@@ -217,7 +224,7 @@ def topo(tmp_path_factory):
             files = [(d / f, f"/etc/nats/{f}") for f in ("nats-leaf.conf", "leaf.conf")]
             t.start(
                 c,
-                t.network(f"cpeer-lt-{t.run}-net-{name}"),
+                t.network(f"{PREFIX}-{t.run}-net-{name}"),
                 [*files, (d / "tls", "/etc/nats/tls")],
                 "/etc/nats/nats-leaf.conf",
             )
@@ -382,31 +389,136 @@ async def test_messages_reach_every_node(topo, project):
         await close(ps)
 
 
-async def test_context_is_written_on_the_hub_and_read_everywhere(topo, project):
+async def _ctx_is(peer: Peer, project: str, key: str, value: str, revision: int | None = None) -> bool:
+    try:
+        got = await peer.ctx_get(project, key)
+    except CpeerError:
+        return False
+    return got[0] == value and (revision is None or got[1] == revision)
+
+
+async def test_context_is_written_on_every_node_and_read_everywhere(topo, project):
+    """docs/adr/0001-multi-writer-context.md: the multi-writer bucket is written on the node each
+    client uses (hub or leaf) and replicates like the log."""
     ps = await peers(topo, project, "human", "claude", "codex", "gemini", "tiamos")
     try:
+        for u in ("codex", "gemini", "claude"):  # provision/attach set the readiness marker last
+            assert await ps[u]._ctxv() is True, u
         first = await ps["human"].ctx_put(project, "context", "decided on the hub")
-        assert first >= leaf.TIME_SEQ_FLOOR  # the hub's streams start at a time-based sequence
+        assert 1 <= first <= mwctx.COUNTER_MAX  # a token of the visible version, not a stream sequence
         rev = await ps["codex"].ctx_put(project, "environment", "written from leaf a")
         for reader in ("codex", "gemini", "tiamos", "claude"):
-            deadline = time.time() + 10
-            while True:
-                try:
-                    assert await ps[reader].ctx_get(project, "context") == ("decided on the hub", first)
-                    assert await ps[reader].ctx_get(project, "environment") == ("written from leaf a", rev)
-                    break
-                except Exception:
-                    if time.time() > deadline:
-                        raise
-                    await asyncio.sleep(0.3)
-        # Compare-and-set is the hub's: a stale revision from a leaf is refused.
+            await _until(
+                lambda r=reader: _ctx_is(ps[r], project, "context", "decided on the hub", first),
+                f"the context on {reader}'s node",
+            )
+            await _until(
+                lambda r=reader: _ctx_is(ps[r], project, "environment", "written from leaf a", rev),
+                f"the environment on {reader}'s node",
+            )
         new = await ps["gemini"].ctx_put(project, "environment", "from leaf b", expected_revision=rev)
-        await asyncio.sleep(1)
+        assert new not in (0, rev)
+        await _until(
+            lambda: _ctx_is(ps["codex"], project, "environment", "from leaf b", new), "leaf b's write on a"
+        )
+        # The revision check is local, and leaf a now has leaf b's entry: a stale revision is refused.
         with pytest.raises(CpeerError, match="revision|changed"):
             await ps["codex"].ctx_put(project, "environment", "stale", expected_revision=rev)
-        assert (await ps["claude"].ctx_get(project, "environment")) == ("from leaf b", new)
+        await _until(lambda: _ctx_is(ps["claude"], project, "environment", "from leaf b", new), "on the hub")
+        # A leaf agent still cannot write the operator's context.
+        with pytest.raises(CpeerError):
+            await ps["codex"].ctx_put(project, "context", "not mine", expected_revision=first)
+        # On the hub too, each identity writes only its own subject, and no rollup header purges.
+        hub_js = ps["claude"].nc.jetstream(timeout=2)
+        for subject in (
+            f"$KV.CPEER_CTXV.{project}.environment.codex",
+            f"$KV.CPEER_CTXV.{project}.context.human",
+            f"$KV.CPEER_CTXV.{project}.context.claude",
+        ):
+            with pytest.raises(DENIED):
+                await hub_js.publish(subject, b"x", stream="KV_CPEER_CTXV")
+        with pytest.raises(nats.js.errors.APIError):
+            await hub_js.publish(
+                f"$KV.CPEER_CTXV.{project}.environment.claude",
+                b"x",
+                stream="KV_CPEER_CTXV",
+                headers={"Nats-Rollup": "sub"},
+            )
     finally:
         await close(ps)
+
+
+async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_conflict(topo, project):
+    """The partition and heal case of ADR 0001: both sides write the same key with their local
+    revision, both writes succeed, and after the heal every node shows the same winner, the same
+    revision and both versions; a resolution on any node clears the conflict everywhere."""
+    ps = await peers(topo, project, "claude", "codex", "gemini")
+    key = "environment"
+    try:
+        base = await ps["claude"].ctx_put(project, key, "before the partition")
+        for u in ("codex", "gemini"):
+            await _until(lambda u=u: _ctx_is(ps[u], project, key, "before the partition"), f"base on {u}")
+        topo.partition("a")
+        await asyncio.sleep(1)
+        await rejoin(topo, project, ps)
+        on_a = await ps["codex"].ctx_put(project, key, "written on leaf a", expected_revision=base)
+        on_hub = await ps["claude"].ctx_put(project, key, "written on the hub", expected_revision=base)
+        assert len({base, on_a, on_hub}) == 3  # each side's local check passed, on its own version
+        # Leaf b is still connected to the hub: it sees the hub's write only.
+        await _until(
+            lambda: _ctx_is(ps["gemini"], project, key, "written on the hub", on_hub), "hub write on b"
+        )
+        assert await _ctx_is(ps["codex"], project, key, "written on leaf a", on_a)
+        await asyncio.sleep(2)
+        assert not (await ps["gemini"].ctx_view(project, key)).conflict  # leaf a's write is not there yet
+
+        topo.heal("a")
+        await wait_healthy(topo, timeout=CONVERGE_SECONDS)
+        await rejoin(topo, project, ps)
+
+        async def converged(u: str) -> bool:
+            view = await ps[u].ctx_view(project, key)
+            return view.conflict and len(view.heads) == 2
+
+        for u in ("claude", "codex", "gemini"):
+            await _until(lambda u=u: converged(u), f"the conflict on {u}'s node")
+        views = {u: await ps[u].ctx_view(project, key) for u in ("claude", "codex", "gemini")}
+        heads = {u: {e.digest for e in v.heads} for u, v in views.items()}
+        assert heads["claude"] == heads["codex"] == heads["gemini"]
+        assert len(heads["claude"]) == 2
+        winners = {(v.winner.digest, v.revision) for v in views.values()}
+        assert len(winners) == 1  # the same visible value everywhere, with no coordination
+        ref = views["claude"]
+        both = ref.revision
+        assert both == mwctx.token([e.digest for e in ref.heads]) and both not in (base, on_a, on_hub)
+        assert ref.winner is max(ref.heads, key=lambda e: (e.ts, e.writer, e.digest))
+        for u in ("claude", "codex", "gemini"):
+            (item,) = await ps[u].ctx_conflicts(project, key)
+            assert {h["value"] for h in item["heads"]} == {"written on leaf a", "written on the hub"}, u
+            assert {h["home"] for h in item["heads"]} == {leaf.domain_of("a"), leaf.HUB_DOMAIN}, u
+        # Resolve on leaf b: the merged write supersedes both versions on every node.
+        with pytest.raises(CpeerError, match="concurrent versions"):
+            await ps["gemini"].ctx_put(project, key, "merged", expected_revision=both)
+        resolved = await ps["gemini"].ctx_put(project, key, "merged", expected_revision=both, resolve=True)
+        for u in ("claude", "codex", "gemini"):
+            await _until(
+                lambda u=u: _ctx_is(ps[u], project, key, "merged", resolved), f"the resolution on {u}"
+            )
+            assert await ps[u].ctx_conflicts(project, key) == []
+        # Every node holds each of the four entries exactly once, and nothing keeps growing.
+        filt = f"$KV.CPEER_CTXV.{project}.>"
+        counts = {
+            u: len(await stream_ids(ps[u], "KV_CPEER_CTXV", filt)) for u in ("claude", "codex", "gemini")
+        }
+        assert counts == {"claude": 4, "codex": 4, "gemini": 4}
+        before = {u: (await ps[u].js.stream_info("KV_CPEER_CTXV")).state.last_seq for u in ps}
+        await asyncio.sleep(3)
+        after = {u: (await ps[u].js.stream_info("KV_CPEER_CTXV")).state.last_seq for u in ps}
+        assert before == after
+    finally:
+        await close(ps)
+        if not topo.connected("a"):
+            topo.heal("a")
 
 
 async def test_partition_keeps_local_work_and_converges_after_heal(topo, project):
@@ -427,9 +539,10 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         ]
         handoff = await ps["codex"].handoff_write(project, handoff_module.TEMPLATE)
         await ps["codex"].presence_set("working", "partitioned", project)
-        assert (await ps["aider"].ctx_get(project, "context"))[0] == "before the partition"  # mirror
-        with pytest.raises(CpeerError, match="hub is unreachable"):
-            await ps["codex"].ctx_put(project, "environment", "needs the hub")
+        assert (await ps["aider"].ctx_get(project, "context"))[0] == "before the partition"
+        # The multi-writer context is written on the leaf, without the hub (ADR 0001).
+        env = await ps["codex"].ctx_put(project, "environment", "written during the partition")
+        assert await ps["aider"].ctx_get(project, "environment") == ("written during the partition", env)
         # Meanwhile, the rest of the world writes to leaf a's agents, and a later handoff on the hub.
         from_hub = await ps["claude"].send(to="codex", thread="t", type="note", body="from the hub")
         newest = await ps["claude"].handoff_write(project, handoff_module.TEMPLATE)
@@ -457,6 +570,11 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
                         raise
                     await asyncio.sleep(0.5)
             assert (await ps[reader].handoff_latest(project))[0] == newest, reader
+        for reader in ("claude", "gemini"):
+            await _until(
+                lambda r=reader: _ctx_is(ps[r], project, "environment", "written during the partition", env),
+                f"leaf a's partition write on {reader}'s node",
+            )
         # Every node holds the same messages of this project, each exactly once.
         filt = f"{envelope.SUBJECT_PREFIX}.{project}.>"
         expected = {*bulk, from_hub["id"], from_b["id"]}
@@ -480,7 +598,7 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         }
         assert after == before
     finally:
-        if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("a"):
             topo.heal("a")
         await close(ps)
 
@@ -528,7 +646,7 @@ async def test_a_colliding_log_key_never_stalls_the_feed_to_the_hub(topo, projec
         assert await ps["claude"].handoff_get(k1) == handoff_module.TEMPLATE  # junk first, genuine second
         assert await _log_status_ok(ps["claude"])
     finally:
-        if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("a"):
             topo.heal("a")
         await close(ps)
 
@@ -556,7 +674,7 @@ async def test_a_colliding_log_key_never_stalls_the_feed_to_a_leaf(topo, project
         assert await ps["gemini"].handoff_get(k1) == handoff_module.TEMPLATE
         assert await _log_status_ok(ps["gemini"])
     finally:
-        if topo.leaf_container("b") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("b"):
             topo.heal("b")
         await close(ps)
 
@@ -589,7 +707,7 @@ async def test_a_leaf_that_lost_its_data_loses_nothing_and_gets_its_history_back
     files = [(d / f, f"/etc/nats/{f}") for f in ("nats-leaf.conf", "leaf.conf")]
     topo.containers.remove(c)
     topo.start(
-        c, f"cpeer-lt-{topo.run}-net-b", [*files, (d / "tls", "/etc/nats/tls")], "/etc/nats/nats-leaf.conf"
+        c, f"{PREFIX}-{topo.run}-net-b", [*files, (d / "tls", "/etc/nats/tls")], "/etc/nats/nats-leaf.conf"
     )
     rt("network", "connect", topo.hubnet, c)
     topo.refresh_ports("b")
@@ -680,6 +798,10 @@ async def test_a_leaf_user_cannot_act_as_another_or_widen_its_rights(topo, proje
             "$JS.hub.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-claude",  # an inbox on the hub
             f"$JS.hub.API.$KV.CPEER_CTX.{project}.context",  # the operator's key, via the hub
             "$JS.hub.API.STREAM.INFO.CPEER_MSG",
+            f"$KV.CPEER_CTXV.{project}.environment.aider",  # another writer's subject (ADR 0001)
+            f"$KV.CPEER_CTXV.{project}.context.human",
+            f"$KV.CPEER_CTXV.{project}.context.codex",
+            f"$JS.hub.API.$KV.CPEER_CTXV.{project}.environment.codex",  # through the hub domain
         ):
             with pytest.raises(DENIED):
                 await nc.request(subject, b"{}", timeout=1)
@@ -696,6 +818,7 @@ async def test_a_leaf_user_cannot_act_as_another_or_widen_its_rights(topo, proje
         for subject in (
             f"$KV.CPEER_CTX.{project}.environment",
             f"$JS.hub.API.$KV.CPEER_CTX.{project}.environment",
+            f"$KV.CPEER_CTXV.{project}.environment.tiamos",
             "$KV.CPEER_PRESENCE.tiamos",
             "$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-codex",
         ):
@@ -731,7 +854,7 @@ def rogue(topo):
         "key_file: /etc/nats/tls/leaf-key.pem, ca_file: /etc/nats/tls/ca.pem } } ] }\n"
     )
     conf.chmod(0o600)
-    name = f"cpeer-lt-{topo.run}-rogue-{d.name[-6:]}"
+    name = f"{PREFIX}-{topo.run}-rogue-{d.name[-6:]}"
     net = topo.network(f"{name}-net")
     topo.start(
         name,
@@ -952,7 +1075,7 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
         "key_file: /etc/nats/tls/leaf-key.pem, ca_file: /etc/nats/tls/ca.pem } } ] }\n"
     )
     conf.chmod(0o600)
-    name = f"cpeer-lt-{topo.run}-roguejs"
+    name = f"{PREFIX}-{topo.run}-roguejs"
     net = topo.network(f"{name}-net")
     topo.start(
         name,
@@ -968,7 +1091,11 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
     try:
         await ps["claude"].presence_set("working", "", project)
         before = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")
-        for stream, subj in (("CPEER_MSG", "cpeer.msg.>"), ("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.>")):
+        for stream, subj in (
+            ("CPEER_MSG", "cpeer.msg.>"),
+            ("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.>"),
+            ("KV_CPEER_CTXV", "$KV.CPEER_CTXV.>"),
+        ):
             cfg = {
                 "name": stream,
                 "subjects": [subj],
@@ -993,6 +1120,12 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
         await js.publish("$KV.CPEER_PRESENCE.claude", b"", headers={"KV-Operation": "DEL"})
         own = envelope.subject(project, "t", "codex", "claude")  # leaf a's own writer: let through
         await js.publish(own, b'{"junk": true}', headers={"Nats-Msg-Id": uuid.uuid4().hex})
+        # The multi-writer context: an entry under claude's subject (refused at the hub), one under
+        # leaf a's own writer (let through, and never verifies).
+        ctx_forged = f"$KV.CPEER_CTXV.{project}.environment.claude"
+        ctx_own = f"$KV.CPEER_CTXV.{project}.environment.codex"
+        await js.publish(ctx_forged, b'{"forged": true}')
+        await js.publish(ctx_own, b'{"junk": true}')
         ingress = leaf.ingress_stream("leaf-a", STREAM)
 
         async def delivered() -> bool:  # the attack really reached the hub
@@ -1006,7 +1139,27 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
 
         await _until(presence_delivered, "the rogue's presence record in its ingress stream")
         await _until(lambda: _has(ps["claude"], own), "leaf a's own writer subject on the hub")
+        ctx_ingress = leaf.ingress_stream("leaf-a", "KV_CPEER_CTXV")
+
+        async def ctx_delivered() -> bool:
+            return bool(await stream_ids(ps["claude"], ctx_ingress, ctx_forged))
+
+        await _until(ctx_delivered, "the rogue's context entry in its ingress stream")
+
+        async def ctx_own_on_hub() -> bool:
+            return bool(await stream_ids(ps["claude"], "KV_CPEER_CTXV", ctx_own))
+
+        await _until(ctx_own_on_hub, "leaf a's own context subject on the hub")
+
+        async def ctx_own_on_b() -> bool:
+            return bool(await stream_ids(ps["gemini"], "KV_CPEER_CTXV", ctx_own))
+
+        await _until(ctx_own_on_b, "leaf a's own context subject on leaf b")
         await asyncio.sleep(2)
+        for u in ("claude", "gemini"):
+            assert await stream_ids(ps[u], "KV_CPEER_CTXV", ctx_forged) == [], u
+        with pytest.raises(CpeerError):  # the junk under codex never verifies: no value at all
+            await ps["gemini"].ctx_get(project, "environment")
         assert await stream_ids(ps["claude"], STREAM, forged) == []
         assert await stream_ids(ps["gemini"], STREAM, forged) == []
         after = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")
@@ -1024,7 +1177,7 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
         files = [(d / f, f"/etc/nats/{f}") for f in ("nats-leaf.conf", "leaf.conf")]
         topo.start(
             c,
-            f"cpeer-lt-{topo.run}-net-a",
+            f"{PREFIX}-{topo.run}-net-a",
             [*files, (d / "tls", "/etc/nats/tls")],
             "/etc/nats/nats-leaf.conf",
         )
