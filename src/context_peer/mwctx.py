@@ -8,7 +8,9 @@ turns a set of entries into the view every node computes the same way:
 * A supersedes B when ``A.vv >= B.vv`` component-wise and the vectors differ;
 * the heads are the entries nothing supersedes;
 * the visible value is the head with the greatest ``(ts, writer, digest)``;
-* the revision is the sum of the counters of the union of the heads' vectors.
+* the revision is an opaque token: a 53-bit hash of the sorted head digests (0 without heads). It
+  changes whenever the head set changes and never repeats a value for another head set (short of a
+  hash collision), so a stale compare-and-set cannot pass after the heads went A -> B -> A'.
 
 The view depends only on the set of entries, never on the order they arrived in, so every node that
 holds the same entries shows the same value and revision without any coordination.
@@ -126,6 +128,20 @@ def merge(vectors: list[dict[str, int]]) -> dict[str, int]:
     return out
 
 
+def token(digests: list[str]) -> int:
+    """The revision of a head set: 53 bits of a hash over the sorted digests; 0 for no heads."""
+    if not digests:
+        return 0
+    h = hashlib.sha256("\n".join(sorted(set(digests))).encode()).digest()
+    return (int.from_bytes(h[:7], "big") >> 3) or 1  # 53 bits, exact in JSON; never 0
+
+
+def restrict(vv: dict[str, int], allowed: set[str] | frozenset[str]) -> dict[str, int]:
+    """Only the vector keys a reader can account for: trusted identities and the legacy writer.
+    Keys of unknown writers (stuffing, or a revoked identity) never weigh in dominance."""
+    return {who: n for who, n in vv.items() if who == LEGACY_WRITER or who in allowed}
+
+
 def resolve(entries: list[Entry]) -> View:
     """The deterministic view of one key from all of its verified entries, in any order."""
     unique = {e.digest: e for e in entries}  # the same entry stored twice counts once
@@ -133,7 +149,7 @@ def resolve(entries: list[Entry]) -> View:
     heads = [e for e in items if not any(supersedes(o, e) for o in items if o is not e)]
     heads.sort(key=Entry.rank)
     merged = merge([e.vv for e in heads])
-    return View(tuple(heads), sum(merged.values()), merged, tuple(anomalies(items)))
+    return View(tuple(heads), token([e.digest for e in heads]), merged, tuple(anomalies(items)))
 
 
 def anomalies(items: list[Entry]) -> list[Anomaly]:
@@ -161,14 +177,31 @@ def anomalies(items: list[Entry]) -> list[Anomaly]:
     return out
 
 
-def next_vector(view: View, writer: str, own_counters: list[int]) -> dict[str, int]:
+def next_vector(
+    view: View,
+    writer: str,
+    own_counters: list[int],
+    witnessed: dict[str, int],
+    floor: dict[str, int] | None = None,
+) -> dict[str, int]:
     """The vector of WRITER's next entry: the union of every head (so it supersedes all of them),
-    with WRITER's own counter above any counter of its own this node holds (heads or not)."""
-    vv = dict(view.merged)
-    vv[writer] = max([vv.get(writer, 0), *own_counters]) + 1
-    if vv[writer] > COUNTER_MAX:
-        raise EntryError("version vector counter out of range")
-    return vv
+    with WRITER's own counter above any counter of its own this node holds (heads or not).
+
+    WITNESSED is, per writer, the highest counter of that writer verified on this node (the legacy
+    revision for LEGACY_WRITER). Every other writer's claim is capped there, so an honest vector
+    never inherits an unwitnessed (possibly forged) claim. FLOOR (a rolled-back key) adds the
+    counters this client verified before: the new entry then supersedes the evicted entries too.
+    The result is checked like any stored vector (EntryError if it would not be accepted)."""
+    vv: dict[str, int] = {}
+    for who, n in view.merged.items():
+        capped = min(n, witnessed.get(who, 0))
+        if who != writer and capped > 0:
+            vv[who] = capped
+    for who, n in (floor or {}).items():
+        if who != writer and n > vv.get(who, 0):
+            vv[who] = n
+    vv[writer] = max([0, *own_counters, (floor or {}).get(writer, 0)]) + 1
+    return check_vv(vv, writer)
 
 
 def content(value: str, vv: dict[str, int], home: str) -> dict[str, Any]:

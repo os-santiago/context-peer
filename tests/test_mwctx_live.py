@@ -19,7 +19,8 @@ import pytest
 from context_peer import mwctx, signing
 from context_peer.client import Peer
 from context_peer.config import Config
-from context_peer.errors import ConflictError, NotFoundError, ValidationError
+from context_peer.errors import ConflictError, CpeerError, NotFoundError, ValidationError
+from context_peer.signing import write_trusted_keys
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = re.search(
@@ -112,15 +113,14 @@ async def test_write_read_compare_and_set_and_blind_overwrite(mk):
     p = claude.cfg.project
     try:
         r1 = await claude.ctx_put(p, "environment", "e1")
-        assert r1 == 1
-        assert await codex.ctx_get(p, "environment") == ("e1", 1)
+        assert await codex.ctx_get(p, "environment") == ("e1", r1)
         with pytest.raises(ConflictError, match="already exists"):
             await codex.ctx_put(p, "environment", "blind")
         r2 = await codex.ctx_put(p, "environment", "e2", expected_revision=r1)
-        assert r2 == 2
+        assert r2 not in (0, r1)
         with pytest.raises(ConflictError, match="revision check failed"):
             await claude.ctx_put(p, "environment", "stale", expected_revision=r1)
-        assert await claude.ctx_get(p, "environment") == ("e2", 2)
+        assert await claude.ctx_get(p, "environment") == ("e2", r2)
         view = await claude.ctx_view(p, "environment")
         assert not view.conflict
         assert view.winner.vv == {claude.cfg.agent: 1, codex.cfg.agent: 1}
@@ -141,20 +141,22 @@ async def test_concurrent_versions_are_flagged_listed_and_resolved(mk):
         assert view.conflict and len(view.heads) == 2
         expected_winner = max(view.heads, key=lambda e: (e.ts, e.writer, e.digest))
         assert view.winner is expected_winner
-        assert view.revision == 2
+        rev = view.revision
+        assert rev == mwctx.token([h.digest for h in view.heads])
         # Every reader shows the same winner and revision.
-        assert await claude.ctx_get(p, "environment") == (expected_winner.value, 2)
+        assert await claude.ctx_get(p, "environment") == (expected_winner.value, rev)
         (item,) = await claude.ctx_conflicts(p)
         assert item["key"] == f"{p}.environment"
         assert {h["value"] for h in item["heads"]} == {"codex on leaf a", "claude on the hub"}
         assert [h["winner"] for h in item["heads"]].count(True) == 1
         assert {h["home"] for h in item["heads"]} == {"leaf-a", "hub"}
         with pytest.raises(ConflictError, match="concurrent versions"):
-            await claude.ctx_put(p, "environment", "merged", expected_revision=2)
-        r = await claude.ctx_put(p, "environment", "merged", expected_revision=2, resolve=True)
-        assert r == 3  # claude 2 + codex 1
+            await claude.ctx_put(p, "environment", "merged", expected_revision=rev)
+        r = await claude.ctx_put(p, "environment", "merged", expected_revision=rev, resolve=True)
         view = await codex.ctx_view(p, "environment")
         assert not view.conflict and view.winner.value == "merged"
+        assert r == view.revision != rev
+        assert view.winner.vv == {claude.cfg.agent: 2, codex.cfg.agent: 1}
         assert await codex.ctx_conflicts(p) == []
     finally:
         await close(claude, codex)
@@ -191,10 +193,13 @@ async def test_the_legacy_value_takes_part_as_v1_and_a_later_legacy_write_confli
         assert [(e.writer, e.author, e.value) for e in view.heads] == [
             (mwctx.LEGACY_WRITER, claude.cfg.agent, "from an older client")
         ]
-        assert view.revision == legacy_rev
-        r = await codex.ctx_put(p, "environment", "v2 on top", expected_revision=legacy_rev)
-        assert r == legacy_rev + 1
+        assert view.revision == mwctx.token([view.heads[0].digest])
+        # The legacy bucket's own revision names a different thing here: refused, never confused.
+        with pytest.raises(ConflictError, match="revision check failed"):
+            await codex.ctx_put(p, "environment", "v2 on top", expected_revision=legacy_rev)
+        r = await codex.ctx_put(p, "environment", "v2 on top", expected_revision=view.revision)
         view = await claude.ctx_view(p, "environment")
+        assert r == view.revision
         assert view.winner.vv == {mwctx.LEGACY_WRITER: legacy_rev, codex.cfg.agent: 1}
         assert not view.conflict
         # An older client keeps writing the legacy bucket: concurrent, so visible, not hidden.
@@ -273,7 +278,8 @@ async def test_poison_entries_are_counted_and_never_change_the_value(mk):
         assert rejected["wrong author"] == 1
         assert rejected["document too large"] == 1
         # Still writable on top of the junk, with the revision the reader saw.
-        assert await claude.ctx_put(p, "environment", "next", expected_revision=view.revision) == 2
+        rev = await claude.ctx_put(p, "environment", "next", expected_revision=view.revision)
+        assert rev == (await codex.ctx_view(p, "environment")).revision != view.revision
     finally:
         await close(claude, codex)
 
@@ -378,8 +384,219 @@ async def test_revoking_a_writer_is_not_taken_for_a_rollback(mk, keyring, tmp_pa
         try:
             assert await after.ctx_get(p, "environment") == ("e1", r1)
             assert after.rejected["rolled back"] == 0
-            assert await after.ctx_put(p, "environment", "e3", expected_revision=r1) == r1 + 1
+            r3 = await after.ctx_put(p, "environment", "e3", expected_revision=r1)
+            assert r3 not in (r1, r2)
+            assert await after.ctx_get(p, "environment") == ("e3", r3)
         finally:
             await after.close()
     finally:
         await close(claude, codex)
+
+
+# Regression tests from the independent audit of PR #50 (round 1).
+
+
+async def _reconnect(peer: Peer, **over) -> Peer:
+    return await Peer(Config(**{**peer.cfg.__dict__, **over})).connect()
+
+
+async def accepted(write) -> int:
+    """A write that must succeed: a refusal fails the test as an assertion, with its reason."""
+    try:
+        return await write
+    except CpeerError as exc:
+        raise AssertionError(f"write refused: {exc}") from None
+
+
+async def test_a_key_rotation_keeps_the_key_readable_and_writable(mk, keyring):
+    """README 'To rotate a key': same identity, new key. The old entries no longer verify; the
+    rollback mark is per pinned key, so this is not taken for a rollback."""
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    r1 = await claude.ctx_put(p, "environment", "e1")
+    r2 = await codex.ctx_put(p, "environment", "e2", expected_revision=r1)
+    assert await claude.ctx_get(p, "environment") == ("e2", r2)
+    await close(claude, codex)
+    new_creds = keyring.credentials(codex.cfg.agent)  # rotation: a new key pinned for codex
+    claude2 = await _reconnect(claude)
+    codex2 = await _reconnect(codex, credentials=new_creds)
+    try:
+        view = await claude2.ctx_view(p, "environment")
+        assert not view.rolled_back and claude2.rejected["rolled back"] == 0
+        assert (view.winner.value, view.revision) == ("e1", r1)
+        r3 = await accepted(codex2.ctx_put(p, "environment", "e3", expected_revision=r1))
+        assert codex2.rejected["rolled back"] == 0
+        assert await claude2.ctx_get(p, "environment") == ("e3", r3)
+        # A stale revision is refused; the current one works (the audit probe reused r1 here,
+        # which any correct compare-and-set must refuse after codex's write).
+        with pytest.raises(ConflictError, match="revision check failed"):
+            await claude2.ctx_put(p, "environment", "e4", expected_revision=r1)
+        r4 = await claude2.ctx_put(p, "environment", "e4", expected_revision=r3)
+        assert await codex2.ctx_get(p, "environment") == ("e4", r4)
+        assert (await codex2.ctx_view(p, "environment")).anomalies == ()
+    finally:
+        await close(claude2, codex2)
+
+
+async def test_a_rogue_inflated_claim_is_not_inherited_and_is_gone_after_revocation(mk, keyring, tmp_path):
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    rogue = await mk("gemini", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        await claude.ctx_put(p, "environment", "e1")
+        await raw_entry(
+            rogue, p, "environment", "rogue", {claude.cfg.agent: mwctx.COUNTER_MAX, rogue.cfg.agent: 1}
+        )
+        view = await codex.ctx_view(p, "environment")
+        assert view.winner.value == "rogue" and not view.conflict
+        assert {(a.kind, a.writer) for a in view.anomalies} == {("unwitnessed claim", rogue.cfg.agent)}
+        r = await codex.ctx_put(p, "environment", "honest on top", expected_revision=view.revision)
+        now = await codex.ctx_view(p, "environment")
+        assert now.conflict and r == now.revision  # the rogue's head stays, visibly, and is in the token
+        mine = [h for h in now.heads if h.writer == codex.cfg.agent]
+        # Capped at what this node verified: the honest entry does not carry the forged claim.
+        assert mine and mine[0].vv == {claude.cfg.agent: 1, rogue.cfg.agent: 1, codex.cfg.agent: 1}
+        revoked = tmp_path / "revoked.toml"
+        write_trusted_keys(revoked, {k: v for k, v in keyring.pinned.items() if k != rogue.cfg.agent})
+        after = await _reconnect(claude, trusted_keys=str(revoked))
+        try:
+            v = await after.ctx_view(p, "environment")
+            assert v.winner.value == "honest on top" and not v.conflict
+            assert v.anomalies == ()  # nothing attributed to the honest writer
+            assert 1 <= v.revision <= mwctx.COUNTER_MAX
+            r = await after.ctx_put(p, "environment", "claude again", expected_revision=v.revision)
+            assert await after.ctx_get(p, "environment") == ("claude again", r)
+        finally:
+            await after.close()
+    finally:
+        await close(claude, codex, rogue)
+
+
+async def test_a_revision_seen_before_a_revocation_never_matches_a_later_state(mk, keyring, tmp_path):
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    gemini = await mk("gemini", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        r1 = await claude.ctx_put(p, "environment", "e1")
+        r2 = await codex.ctx_put(p, "environment", "e2", expected_revision=r1)
+        assert await gemini.ctx_get(p, "environment") == ("e2", r2)
+        revoked = tmp_path / "revoked.toml"
+        write_trusted_keys(revoked, {k: v for k, v in keyring.pinned.items() if k != codex.cfg.agent})
+        c2 = await _reconnect(claude, trusted_keys=str(revoked))
+        g2 = await _reconnect(gemini, trusted_keys=str(revoked))
+        try:
+            await c2.ctx_put(p, "environment", "e3 (never seen by gemini)", expected_revision=r1)
+            with pytest.raises(ConflictError, match="revision check failed"):
+                await g2.ctx_put(p, "environment", "gemini", expected_revision=r2)
+        finally:
+            await close(c2, g2)
+    finally:
+        await close(claude, codex, gemini)
+
+
+async def test_a_full_eviction_without_a_replay_is_a_rollback(mk):
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{claude.cfg.agent}"
+    try:
+        r1 = await claude.ctx_put(p, "environment", "v1")
+        await claude.ctx_put(p, "environment", "v2", expected_revision=r1)
+        await codex.ctx_get(p, "environment")
+        for i in range(mwctx.HISTORY):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=f"KV_{mwctx.BUCKET}")
+        with pytest.raises(NotFoundError, match="rolled back"):
+            await codex.ctx_get(p, "environment")
+        assert codex.rejected["rolled back"] == 1
+    finally:
+        await close(claude, codex)
+
+
+async def test_the_writer_own_write_raises_its_mark(mk):
+    """A writer that never read its key back still detects a rollback of its own last write."""
+    claude = await mk("claude")
+    p = claude.cfg.project
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{claude.cfg.agent}"
+    stream = f"KV_{mwctx.BUCKET}"
+    try:
+        r1 = await claude.ctx_put(p, "environment", "v1")
+        first = (await claude.js.get_msg(stream, subject=subject)).data
+        await claude.ctx_put(p, "environment", "v2", expected_revision=r1)
+        for i in range(mwctx.HISTORY):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=stream)
+        await claude.js.publish(subject, first, stream=stream)
+        with pytest.raises(NotFoundError, match="rolled back"):
+            await claude.ctx_get(p, "environment")
+    finally:
+        await close(claude)
+
+
+async def test_a_rolled_back_key_is_superseded_with_resolve_and_a_warning(mk):
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{claude.cfg.agent}"
+    stream = f"KV_{mwctx.BUCKET}"
+    try:
+        r1 = await claude.ctx_put(p, "environment", "v1")
+        first = (await claude.js.get_msg(stream, subject=subject)).data
+        await claude.ctx_put(p, "environment", "v2", expected_revision=r1)
+        await codex.ctx_get(p, "environment")
+        for i in range(mwctx.HISTORY):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=stream)
+        await claude.js.publish(subject, first, stream=stream)
+        view = await codex.ctx_view(p, "environment")
+        assert view.rolled_back and view.winner is None and view.revision == r1
+        with pytest.raises(ConflictError, match="rolled back"):
+            await codex.ctx_put(p, "environment", "v3", expected_revision=r1)
+        before = len(codex.warnings)
+        r3 = await accepted(codex.ctx_put(p, "environment", "v3", expected_revision=r1, resolve=True))
+        assert any("rolled back" in w for w in codex.warnings[before:])
+        view = await codex.ctx_view(p, "environment")
+        assert not view.rolled_back and view.winner.value == "v3" and r3 == view.revision
+        # The new entry covers the counters seen before the rollback, not just the replayed one.
+        assert view.winner.vv == {claude.cfg.agent: 2, codex.cfg.agent: 1}
+    finally:
+        await close(claude, codex)
+
+
+async def test_vector_keys_of_untrusted_writers_are_ignored(mk):
+    """Vector-width stuffing: a writer fills its vector with unknown names. Readers drop them, so the
+    next honest write still fits and supersedes it."""
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        vv = {f"x{i:03d}": 1 for i in range(mwctx.VV_MAX_ENTRIES - 1)}
+        vv[claude.cfg.agent] = 1
+        await raw_entry(claude, p, "environment", "wide", vv)
+        view = await codex.ctx_view(p, "environment")
+        assert view.winner.value == "wide" and view.winner.vv == {claude.cfg.agent: 1}
+        rev = await codex.ctx_put(p, "environment", "next", expected_revision=view.revision)
+        after = await claude.ctx_view(p, "environment")
+        assert after.winner.value == "next" and after.revision == rev and not after.conflict
+    finally:
+        await close(claude, codex)
+
+
+async def test_a_write_vector_the_readers_would_refuse_is_a_clear_error(mk, monkeypatch):
+    claude = await mk("claude")
+    p = claude.cfg.project
+    try:
+
+        def too_wide(*args, **kwargs):
+            raise mwctx.EntryError("too many writers")
+
+        monkeypatch.setattr(mwctx, "next_vector", too_wide)
+        try:
+            await claude.ctx_put(p, "environment", "x")
+        except Exception as exc:  # noqa: BLE001 - the type is what is checked
+            assert isinstance(exc, ValidationError), repr(exc)
+            assert "at most" in str(exc)
+        else:
+            raise AssertionError("the write was not refused")
+    finally:
+        await close(claude)

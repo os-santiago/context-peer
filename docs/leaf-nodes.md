@@ -132,7 +132,13 @@ writes made on different sides of a partition are both kept: after the heal, eve
 same winner and the same revision, `ctx get` warns about the conflict, `ctx conflicts` lists both
 versions, and a `ctx put --resolve` on any node supersedes them everywhere. `--expected-revision`
 is checked atomically on the node the client uses: it prevents lost updates between writers on one
-node, and turns concurrent writes across a partition into a visible conflict. The design, its
+node, and turns concurrent writes across a partition into a visible conflict. The revision is an
+opaque token of the visible version (equal only for the same state), not a counter.
+
+If a node shows an older state of a key than the client has already seen (history evicted, or a
+leaf that lost entries), `ctx get` reports the key as rolled back and a plain write is refused.
+Check replication first (`cpeer admin leaf status`); `ctx put --expected-revision REV --resolve`
+with the revision from the refusal supersedes the older state, with a warning. The design, its
 security analysis and the migration are in
 [ADR 0001](adr/0001-multi-writer-context.md).
 

@@ -28,6 +28,7 @@ from .client import (
     UNTRUSTED_NOTICE,
     Peer,
     check_presence_note,
+    ctx_missing_message,
     to_json,
 )
 from .config import Config, default_config_path, load, write
@@ -829,7 +830,7 @@ def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
         if args.ctx_cmd == "get":
             view = await peer.ctx_view(args.project, args.key)
             if view.winner is None:
-                raise NotFoundError(f"{args.project}.{args.key} has no verified value")
+                raise NotFoundError(ctx_missing_message(f"{args.project}.{args.key}", view))
             print(f"# revision: {view.revision}", file=sys.stderr)
             if view.conflict:
                 print(
@@ -859,6 +860,7 @@ def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
                     print(f"  anomaly: {a['kind']} by {a['writer']}: {a['detail']}")
         else:
             value = _read_text(args.file, args.value, "value")
+            seen = len(peer.warnings)
             rev = await peer.ctx_put(
                 args.project,
                 args.key,
@@ -867,6 +869,8 @@ def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
                 resolve=args.resolve,
                 legacy=args.legacy,
             )
+            for w in peer.warnings[seen:]:
+                print(f"warning: {w}", file=sys.stderr)
             print(f"stored {args.project}.{args.key} revision {rev}")
         return 0
 

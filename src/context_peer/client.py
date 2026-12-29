@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import json
 import math
@@ -38,7 +39,7 @@ import ssl
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -116,6 +117,28 @@ UNTRUSTED_NOTICE = (
 
 class _KeyTaken(ConflictError):
     """A write-once log key already exists."""
+
+
+@dataclass(frozen=True)
+class _CtxState:
+    """What a context read on this node found (see Peer._ctx_merged)."""
+
+    view: mwctx.View  # what readers see (empty when rolled back)
+    real: mwctx.View  # what this node holds
+    last: int  # last sequence of any entry of the key on this node (local compare-and-set)
+    own: list[int]  # this writer's verified counters
+    witnessed: dict[str, int]  # per writer, the highest counter verified on this node
+    floor: dict[str, int]  # rolled back: per writer, the higher counter this client verified before
+
+
+def ctx_missing_message(where: str, view: mwctx.View) -> str:
+    if view.rolled_back:
+        return (
+            f"{where} is rolled back on this node: it shows an older state than this client has already "
+            "seen (history evicted, or the node lost entries). Check 'cpeer admin leaf status'; to "
+            f"supersede it, write with revision {view.revision or 0} and --resolve"
+        )
+    return f"{where} has no verified value"
 
 
 def inbox_consumer_name(agent: str) -> str:
@@ -1270,7 +1293,7 @@ class Peer:
     async def ctx_get(self, project: str, key: str) -> tuple[str, int]:
         view = await self.ctx_view(project, key)
         if view.winner is None:
-            raise NotFoundError(f"{project}.{key} has no verified value")
+            raise NotFoundError(ctx_missing_message(f"{project}.{key}", view))
         return view.winner.value, view.revision
 
     async def _ctxv(self) -> Any | None:
@@ -1287,14 +1310,22 @@ class Peer:
 
     async def ctx_view(self, project: str, key: str) -> mwctx.View:
         """The merged view of a context key: the legacy value (as writer '@v1') and every verified
-        multi-writer entry. Every node holding the same entries computes the same view."""
-        view, _, _ = await self._ctx_merged(project, key)
-        return view
+        multi-writer entry. Every node holding the same entries computes the same view. A rolled
+        back key shows no heads (``rolled_back`` set)."""
+        return (await self._ctx_merged(project, key)).view
 
-    async def _ctx_merged(self, project: str, key: str) -> tuple[mwctx.View, int, list[int]]:
-        """(view, last sequence of any entry of the key on this node, this writer's own counters)."""
+    def _hwm_key(self, full: str, writer: str) -> str | None:
+        """Local high-water mark of WRITER's counter for FULL, scoped to WRITER's pinned key: after a
+        key rotation the old entries no longer verify, and a fresh mark starts (no false rollback)."""
+        line = self.trust.public_key_line(writer)
+        if line is None:
+            return None
+        return f"{mwctx.BUCKET}.{full}.{writer}.{hashlib.sha256(line.encode()).hexdigest()[:16]}"
+
+    async def _ctx_merged(self, project: str, key: str) -> _CtxState:
         full = self._ctx_key(project, key)
         entries: list[mwctx.Entry] = []
+        witnessed: dict[str, int] = {}
         doc, legacy_rev, _ = await self._ctx_state(project, key)
         if doc is not None:
             payload = signing.doc_payload(CTX_BUCKET, full, doc["author"], doc["ts"], doc["content"])
@@ -1310,44 +1341,62 @@ class Peer:
                     digest=mwctx.digest(payload),
                 )
             )
-        last = 0
-        own: list[int] = []
-        counters: dict[str, int] = {}  # each trusted writer's newest verified counter on this node
-        if await self._ctxv() is not None:
-            stream = f"KV_{mwctx.BUCKET}"
-            try:
-                last = int((await self.js.get_msg(stream, subject=f"$KV.{mwctx.BUCKET}.{full}.*")).seq)
-            except js_errors.NotFoundError:
-                last = 0
-            writers = [HUMAN] if key == "context" else sorted(self.trust.identities())
-            for writer in writers:
-                values, _ = await self._history(mwctx.BUCKET, f"{full}.{writer}")
-                counters[writer] = 0
-                for _, data in values:
-                    entry = self._guard(self._ctxv_entry, full, writer, data)
-                    if entry is not None:
-                        entries.append(entry)
-                        counters[writer] = max(counters[writer], entry.counter)
-            me = self.cfg.agent
-            own = [e.counter for e in entries if e.writer == me]
+            witnessed[mwctx.LEGACY_WRITER] = legacy_rev
+        if await self._ctxv() is None:
+            # Not enabled on this node: exactly the legacy behaviour (the revision is the hub's).
+            view = mwctx.resolve(entries)
+            return _CtxState(
+                replace(view, revision=legacy_rev if doc is not None else 0), view, 0, [], witnessed, {}
+            )
+        stream = f"KV_{mwctx.BUCKET}"
+        try:
+            last = int((await self.js.get_msg(stream, subject=f"$KV.{mwctx.BUCKET}.{full}.*")).seq)
+        except js_errors.NotFoundError:
+            last = 0
+        trusted = frozenset(self.trust.identities())
+        writers = [HUMAN] if key == "context" else sorted(trusted)
+        for writer in writers:
+            values, _ = await self._history(mwctx.BUCKET, f"{full}.{writer}")
+            witnessed[writer] = 0
+            for _, data in values:
+                entry = self._guard(self._ctxv_entry, full, writer, data, trusted)
+                if entry is not None:
+                    entries.append(entry)
+                    witnessed[writer] = max(witnessed[writer], entry.counter)
+        me = self.cfg.agent
+        own = [e.counter for e in entries if e.writer == me]
         view = mwctx.resolve(entries)
-        if counters:
-            # Per writer, the newest counter this client has seen never goes back: a lower one means
-            # junk evicted that writer's newer entries from the history. Show nothing rather than an
-            # older state, as for the legacy value. Per writer, so revoking an identity (its entries
-            # are no longer read) is not taken for a rollback.
-            assert self.state is not None
-            for writer, highest in counters.items():
-                if highest < self.state.ctx_hwm(f"{mwctx.BUCKET}.{full}.{writer}"):
-                    self._reject("rolled back")
-                    return mwctx.View((), 0, {}, rolled_back=True), last, own
-            for writer, highest in counters.items():
-                self.state.raise_ctx_hwm(f"{mwctx.BUCKET}.{full}.{writer}", float(highest))
-        return view, last, own
+        # Per writer and pinned key, the newest counter this client has verified never goes back: a
+        # lower one means junk evicted that writer's newer entries (or a node lost unreplicated
+        # ones). Show no value rather than an older state; a --resolve write supersedes it.
+        assert self.state is not None
+        # A verified entry that covers a counter (a write over a rolled-back key, or one that saw
+        # an entry evicted since) means the state shown is not older than it: no rollback there.
+        covered = dict(witnessed)
+        for e in entries:
+            for who, n in e.vv.items():
+                covered[who] = max(covered.get(who, 0), n)
+        floor: dict[str, int] = {}
+        for writer in writers:
+            mark = self._hwm_key(full, writer)
+            if mark is not None:
+                seen = int(self.state.ctx_hwm(mark))
+                if seen > covered.get(writer, 0):
+                    floor[writer] = seen
+        if floor:
+            self._reject("rolled back")
+            rolled = mwctx.View((), view.revision, {}, view.anomalies, rolled_back=True)
+            return _CtxState(rolled, view, last, own, witnessed, floor)
+        for writer in writers:
+            mark = self._hwm_key(full, writer)
+            if mark is not None and witnessed.get(writer):
+                self.state.raise_ctx_hwm(mark, float(witnessed[writer]))
+        return _CtxState(view, view, last, own, witnessed, {})
 
-    def _ctxv_entry(self, full: str, writer: str, data: bytes) -> mwctx.Entry | None:
+    def _ctxv_entry(self, full: str, writer: str, data: bytes, trusted: frozenset[str]) -> mwctx.Entry | None:
         """One stored multi-writer entry, verified: signed by WRITER over this key, bucket and
-        content; a well-formed version vector; not dated beyond the clock-skew allowance."""
+        content; a well-formed version vector; not dated beyond the clock-skew allowance. Vector
+        keys of writers this client does not trust are dropped (they never weigh in dominance)."""
         key = f"{full}.{writer}"
         doc = self._open_doc(mwctx.BUCKET, key, data, writer)
         if doc is None:
@@ -1367,7 +1416,7 @@ class Peer:
             ts=_parse_ts(doc["ts"]).timestamp(),
             ts_text=doc["ts"],
             value=value,
-            vv=vv,
+            vv=mwctx.restrict(vv, trusted),
             home=home,
             digest=mwctx.digest(payload),
         )
@@ -1399,8 +1448,9 @@ class Peer:
         writes and readers only accept 'human'-signed context.
 
         Where the multi-writer bucket exists on this node, the write is a new versioned entry and the
-        revision check is atomic on this node (docs/adr/0001-multi-writer-context.md); a key with
-        concurrent versions also needs ``resolve``. ``legacy`` forces the single-writer bucket.
+        revision check is atomic on this node (docs/adr/0001-multi-writer-context.md). A key with
+        concurrent versions, or one rolled back on this node, also needs ``resolve``. ``legacy``
+        forces the single-writer bucket.
         """
         self._require_writer("write context")
         full = self._ctx_key(project, key)
@@ -1410,11 +1460,13 @@ class Peer:
         if legacy or await self._ctxv() is None:
             return await self._ctx_put_legacy(full, project, key, content, expected_revision)
         me = self._require_signer().identity
-        view, last, own = await self._ctx_merged(project, key)
-        if view.rolled_back:
+        st = await self._ctx_merged(project, key)
+        view = st.real  # what this node holds, also when it is behind what this client saw
+        if st.view.rolled_back and not resolve:
             raise ConflictError(
-                f"{full}: this node shows an older state than this client has already seen; refusing "
-                "to write. Check the node's replication ('cpeer admin leaf status')"
+                f"{full}: this node shows an older state than this client has already seen (rolled "
+                f"back; current revision here {view.revision or 'none'}). Check the node's replication "
+                "('cpeer admin leaf status'); to supersede it, write with that revision and --resolve"
             )
         if not expected_revision and view.winner is not None:
             raise ConflictError(
@@ -1431,13 +1483,24 @@ class Peer:
                 f"{full} has {len(view.heads)} concurrent versions; inspect them with 'ctx conflicts', "
                 "then write the merged value with --resolve"
             )
-        vv = mwctx.next_vector(view, me, own)
+        try:
+            vv = mwctx.next_vector(view, me, st.own, st.witnessed, st.floor)
+        except mwctx.EntryError as exc:
+            raise ValidationError(
+                f"{full}: cannot build a valid version vector for this write ({exc}); at most "
+                f"{mwctx.VV_MAX_ENTRIES} writers per key. Ask the operator"
+            ) from None
+        if st.view.rolled_back:
+            self.warnings.append(
+                f"{full} was rolled back on this node; this write supersedes the older state it shows "
+                "and the newer counters this client had seen (their values are not restored)"
+            )
         data = self._sign_doc(mwctx.BUCKET, f"{full}.{me}", mwctx.content(content, vv, await self._home()))
         wildcard = f"$KV.{mwctx.BUCKET}.{full}.*"
         headers = {
             # Atomic on this node: any entry of this key stored after the read (another local writer,
             # or replication) fails the write. A sourced copy never carries these headers.
-            "Nats-Expected-Last-Subject-Sequence": str(last),
+            "Nats-Expected-Last-Subject-Sequence": str(st.last),
             "Nats-Expected-Last-Subject-Sequence-Subject": wildcard,
         }
         try:
@@ -1451,8 +1514,18 @@ class Peer:
         except (nats.errors.TimeoutError, nats.errors.NoRespondersError):
             raise CpeerError(f"write to {full} was not acknowledged (denied by the server?)") from None
         assert self.state is not None
-        self.state.raise_ctx_hwm(f"{mwctx.BUCKET}.{full}.{me}", float(vv[me]))
-        return sum(vv.values())
+        mark = self._hwm_key(full, me)
+        if mark is not None:
+            self.state.raise_ctx_hwm(mark, float(vv[me]))
+        stored = json.loads(data)
+        payload = signing.doc_payload(mwctx.BUCKET, f"{full}.{me}", me, stored["ts"], stored["content"])
+        # The new entry supersedes every head it read, unless one of them carries a claim this node
+        # never witnessed (it then stays a concurrent head, visible as a conflict).
+        new = mwctx.digest(payload)
+        kept = [
+            h.digest for h in view.heads if not all(vv.get(w, 0) >= n for w, n in h.vv.items()) or h.vv == vv
+        ]
+        return mwctx.token([new, *kept])
 
     async def ctx_conflicts(self, project: str, key: str | None = None) -> list[dict[str, Any]]:
         """Every context key of PROJECT (or KEY) with concurrent versions or anomalies: all heads,

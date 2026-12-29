@@ -29,7 +29,7 @@ import pytest
 from nats.js import api
 from nats.js.errors import NotFoundError
 
-from context_peer import cli, envelope, leaf
+from context_peer import cli, envelope, leaf, mwctx
 from context_peer import handoff as handoff_module
 from context_peer.client import STREAM, Peer
 from context_peer.config import Config, write
@@ -403,9 +403,8 @@ async def test_context_is_written_on_every_node_and_read_everywhere(topo, projec
     ps = await peers(topo, project, "human", "claude", "codex", "gemini", "tiamos")
     try:
         first = await ps["human"].ctx_put(project, "context", "decided on the hub")
-        assert first == 1  # a version counter, no longer a stream sequence
+        assert 1 <= first <= mwctx.COUNTER_MAX  # a token of the visible version, not a stream sequence
         rev = await ps["codex"].ctx_put(project, "environment", "written from leaf a")
-        assert rev == 1
         for reader in ("codex", "gemini", "tiamos", "claude"):
             await _until(
                 lambda r=reader: _ctx_is(ps[r], project, "context", "decided on the hub", first),
@@ -416,7 +415,7 @@ async def test_context_is_written_on_every_node_and_read_everywhere(topo, projec
                 f"the environment on {reader}'s node",
             )
         new = await ps["gemini"].ctx_put(project, "environment", "from leaf b", expected_revision=rev)
-        assert new == 2
+        assert new not in (0, rev)
         await _until(
             lambda: _ctx_is(ps["codex"], project, "environment", "from leaf b", new), "leaf b's write on a"
         )
@@ -462,12 +461,12 @@ async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_confl
         await rejoin(topo, project, ps)
         on_a = await ps["codex"].ctx_put(project, key, "written on leaf a", expected_revision=base)
         on_hub = await ps["claude"].ctx_put(project, key, "written on the hub", expected_revision=base)
-        assert on_a == on_hub == base + 1  # each side's local check passed
+        assert len({base, on_a, on_hub}) == 3  # each side's local check passed, on its own version
         # Leaf b is still connected to the hub: it sees the hub's write only.
         await _until(
-            lambda: _ctx_is(ps["gemini"], project, key, "written on the hub", base + 1), "hub write on b"
+            lambda: _ctx_is(ps["gemini"], project, key, "written on the hub", on_hub), "hub write on b"
         )
-        assert await _ctx_is(ps["codex"], project, key, "written on leaf a", base + 1)
+        assert await _ctx_is(ps["codex"], project, key, "written on leaf a", on_a)
         await asyncio.sleep(2)
         assert not (await ps["gemini"].ctx_view(project, key)).conflict  # leaf a's write is not there yet
 
@@ -477,7 +476,7 @@ async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_confl
 
         async def converged(u: str) -> bool:
             view = await ps[u].ctx_view(project, key)
-            return view.conflict and view.revision == base + 2
+            return view.conflict and len(view.heads) == 2
 
         for u in ("claude", "codex", "gemini"):
             await _until(lambda u=u: converged(u), f"the conflict on {u}'s node")
@@ -488,6 +487,8 @@ async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_confl
         winners = {(v.winner.digest, v.revision) for v in views.values()}
         assert len(winners) == 1  # the same visible value everywhere, with no coordination
         ref = views["claude"]
+        both = ref.revision
+        assert both == mwctx.token([e.digest for e in ref.heads]) and both not in (base, on_a, on_hub)
         assert ref.winner is max(ref.heads, key=lambda e: (e.ts, e.writer, e.digest))
         for u in ("claude", "codex", "gemini"):
             (item,) = await ps[u].ctx_conflicts(project, key)
@@ -495,10 +496,8 @@ async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_confl
             assert {h["home"] for h in item["heads"]} == {leaf.domain_of("a"), leaf.HUB_DOMAIN}, u
         # Resolve on leaf b: the merged write supersedes both versions on every node.
         with pytest.raises(CpeerError, match="concurrent versions"):
-            await ps["gemini"].ctx_put(project, key, "merged", expected_revision=base + 2)
-        resolved = await ps["gemini"].ctx_put(
-            project, key, "merged", expected_revision=base + 2, resolve=True
-        )
+            await ps["gemini"].ctx_put(project, key, "merged", expected_revision=both)
+        resolved = await ps["gemini"].ctx_put(project, key, "merged", expected_revision=both, resolve=True)
         for u in ("claude", "codex", "gemini"):
             await _until(
                 lambda u=u: _ctx_is(ps[u], project, key, "merged", resolved), f"the resolution on {u}"
@@ -1088,7 +1087,11 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
     try:
         await ps["claude"].presence_set("working", "", project)
         before = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")
-        for stream, subj in (("CPEER_MSG", "cpeer.msg.>"), ("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.>")):
+        for stream, subj in (
+            ("CPEER_MSG", "cpeer.msg.>"),
+            ("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.>"),
+            ("KV_CPEER_CTXV", "$KV.CPEER_CTXV.>"),
+        ):
             cfg = {
                 "name": stream,
                 "subjects": [subj],
@@ -1113,6 +1116,12 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
         await js.publish("$KV.CPEER_PRESENCE.claude", b"", headers={"KV-Operation": "DEL"})
         own = envelope.subject(project, "t", "codex", "claude")  # leaf a's own writer: let through
         await js.publish(own, b'{"junk": true}', headers={"Nats-Msg-Id": uuid.uuid4().hex})
+        # The multi-writer context: an entry under claude's subject (refused at the hub), one under
+        # leaf a's own writer (let through, and never verifies).
+        ctx_forged = f"$KV.CPEER_CTXV.{project}.environment.claude"
+        ctx_own = f"$KV.CPEER_CTXV.{project}.environment.codex"
+        await js.publish(ctx_forged, b'{"forged": true}')
+        await js.publish(ctx_own, b'{"junk": true}')
         ingress = leaf.ingress_stream("leaf-a", STREAM)
 
         async def delivered() -> bool:  # the attack really reached the hub
@@ -1126,7 +1135,22 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
 
         await _until(presence_delivered, "the rogue's presence record in its ingress stream")
         await _until(lambda: _has(ps["claude"], own), "leaf a's own writer subject on the hub")
+        ctx_ingress = leaf.ingress_stream("leaf-a", "KV_CPEER_CTXV")
+
+        async def ctx_delivered() -> bool:
+            return bool(await stream_ids(ps["claude"], ctx_ingress, ctx_forged))
+
+        await _until(ctx_delivered, "the rogue's context entry in its ingress stream")
+
+        async def ctx_own_on_hub() -> bool:
+            return bool(await stream_ids(ps["claude"], "KV_CPEER_CTXV", ctx_own))
+
+        await _until(ctx_own_on_hub, "leaf a's own context subject on the hub")
         await asyncio.sleep(2)
+        for u in ("claude", "gemini"):
+            assert await stream_ids(ps[u], "KV_CPEER_CTXV", ctx_forged) == [], u
+        with pytest.raises(CpeerError):  # the junk under codex never verifies: no value at all
+            await ps["gemini"].ctx_get(project, "environment")
         assert await stream_ids(ps["claude"], STREAM, forged) == []
         assert await stream_ids(ps["gemini"], STREAM, forged) == []
         after = await ps["claude"].js.get_last_msg("KV_CPEER_PRESENCE", "$KV.CPEER_PRESENCE.claude")

@@ -2245,3 +2245,18 @@ def test_only_an_authorization_refusal_confirms_a_rollback(monkeypatch):
     monkeypatch.setattr(gateway, "_try_login", lambda cfg, user, password: None)
     with pytest.raises(CpeerError, match="still accepts"):
         gateway.login_refused(Config(agent="gw"), "u", "p", deadline=0)
+
+
+def test_a_gateway_enrolled_observer_reads_what_a_gen_auth_observer_reads():
+    """Same read-only set from both paths, including the multi-writer context (KV_CPEER_CTXV)."""
+    from .test_gen_auth import observer_publish
+
+    publish, subscribe = enrollment.observer_permissions("tiamos", ["human", "claude"])
+    assert sorted(publish) == observer_publish("claude")
+    assert {
+        "$JS.API.STREAM.INFO.KV_CPEER_CTXV",
+        "$JS.API.DIRECT.GET.KV_CPEER_CTXV",
+        "$JS.API.DIRECT.GET.KV_CPEER_CTXV.>",
+        "$JS.API.STREAM.MSG.GET.KV_CPEER_CTXV",
+    } <= set(publish)
+    assert subscribe == ["_INBOX_tiamos.>"]

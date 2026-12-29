@@ -9,7 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
-from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer
+from .client import MAX_WAIT_SECONDS, UNTRUSTED_NOTICE, Peer, ctx_missing_message
 from .config import Config
 from .errors import CpeerError, NotFoundError
 from .textsafe import neutralize_obj
@@ -165,7 +165,7 @@ def build_server(cfg: Config) -> MCPServer:
         async def read(p: Peer) -> dict[str, Any]:
             view = await p.ctx_view(proj, key)
             if view.winner is None:
-                raise NotFoundError(f"{proj}.{key} has no verified value")
+                raise NotFoundError(ctx_missing_message(f"{proj}.{key}", view))
             out: dict[str, Any] = {
                 "key": f"{proj}.{key}",
                 "revision": view.revision,
@@ -205,8 +205,16 @@ def build_server(cfg: Config) -> MCPServer:
         resolve: bool = False,
     ) -> dict[str, Any]:
         proj = project_or_default(project)
-        rev = await run(lambda p: p.ctx_put(proj, key, value, expected_revision, resolve=resolve))
-        return {"key": f"{proj}.{key}", "revision": rev}
+
+        async def write(p: Peer) -> dict[str, Any]:
+            seen = len(p.warnings)
+            rev = await p.ctx_put(proj, key, value, expected_revision, resolve=resolve)
+            out: dict[str, Any] = {"key": f"{proj}.{key}", "revision": rev}
+            if p.warnings[seen:]:
+                out["warnings"] = p.warnings[seen:]
+            return out
+
+        return await run(write)
 
     @server.tool(
         description=(

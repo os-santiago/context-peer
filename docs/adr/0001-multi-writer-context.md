@@ -69,7 +69,10 @@ key `<project>.<key>.<writer>`, author `<writer>`, and this content:
   counter seen. `vv[<writer>]` is the writer's own counter for this key; it is required and grows by
   one with each of the writer's writes. Keys are identity ids, plus one pseudo-writer, `@v1`, for
   the legacy bucket (see [Migration](#backward-compatibility-and-migration)). At most 256 entries;
-  each counter is an integer from 1 to 2^53 - 1.
+  each counter is an integer from 1 to 2^53 - 1. A reader drops the keys of identities it does not
+  trust (after checking the whole vector), so a vector filled with unknown names neither weighs in
+  dominance nor makes the next honest vector too wide. A key therefore supports at most 255 trusted
+  writers besides `@v1`; a write that would need more is refused with a clear error.
 - `home`: the JetStream domain of the node that accepted the write (`hub`, `leaf-wsl`). It is
   for audit only: the writer can claim any home, so nothing depends on it.
 - `ts` (in the signed document): the writer's clock, used only to break ties between concurrent
@@ -133,8 +136,12 @@ Given the set of verified entries of one `<project>.<key>` on a node:
    The visible value is the head with the greatest `(ts, writer, digest)`, compared in that order.
    This *winner rule* uses only signed data, so every node that holds the same entries shows the same
    value, with no coordination.
-4. **Revision.** The revision of a key is the sum of the counters of the union of the heads'
-   vectors. It grows with every write a node learns of, and it is the same on every node that holds
+4. **Revision.** The revision of a key is an opaque token of its set of heads: the first 53 bits
+   of the SHA-256 of the sorted head digests (never 0, at most 2^53 - 1, so it survives JSON).
+   Two states have the same revision only when they show the same heads, so a stale
+   `--expected-revision` can never match a different state. It does not grow: after a revocation
+   removes entries, the key can go back to an earlier set of heads, and then to that set's
+   revision, which describes exactly that state (no ABA). It is the same on every node that holds
    the same entries. `ctx get` returns it, and `ctx put --expected-revision` checks it.
 5. **Conflict flag.** With several heads, `ctx get` prints the winner and a warning on stderr (`#
    conflict: N concurrent versions; see 'cpeer ctx conflicts'`). The MCP `ctx_get` result carries
@@ -157,6 +164,13 @@ Anomalies are reported, never used to change the visible value (that would depen
   counter of that writer this node has verified. An honest writer can only claim what it read, so
   this points to a forged vector, or to an entry that has not arrived yet.
 
+The write vector inherits no unwitnessed claim: every other writer's counter is capped at the
+highest counter of that writer verified on this node (the legacy revision for `@v1`), and
+dropped if none is. An inflated or forged claim therefore stops at its author: honest entries never
+carry it, so revoking the author removes it from every view. The cost: a write made while an
+entry of another writer is still on its way can be concurrent with an entry that already claims
+it (a visible conflict, resolved once the entry has arrived).
+
 ### Compare-and-set
 
 Decision: **local CAS plus a conflict flag on sync**. Refusing writes during a partition would keep
@@ -165,7 +179,7 @@ exactly the limitation this ADR removes.
 - `ctx put` without `--expected-revision` (or with `0`) succeeds only if the key has no verified
   value on this node; otherwise it needs the revision.
 - `ctx put --expected-revision REV` succeeds only if `REV` equals the key's current revision on
-  this node.
+  this node (the token of its current heads).
 - The check is atomic on this node. The client publishes with
   `Nats-Expected-Last-Subject-Sequence` set to the last sequence of any entry under
   `$KV.CPEER_CTXV.<project>.<key>.*`, and `Nats-Expected-Last-Subject-Sequence-Subject` set to that
@@ -240,6 +254,10 @@ Mixed versions during the upgrade:
 
 So the one rule is the existing one: upgrade every client before the operator enables the bucket.
 
+Revisions change meaning when the bucket appears on a node: a revision read before (a legacy stream
+sequence) is refused as stale afterwards, so an agent that held one reads the key again. Nothing is
+overwritten by mistake; the cost is one extra read per agent and key during the window.
+
 `gen-auth.sh` and the gateway keep the legacy write permissions for now, so older clients keep
 working. Removing them (`--no-legacy-ctx`) is a later step, once no older client is left.
 
@@ -269,10 +287,15 @@ until it is deleted.
   entry is superseded by the newer entries that saw it, so replaying it changes nothing.
 - **Rollback by eviction.** Reflected junk on a writer's subject can push that writer's genuine
   entries out of the 64-entry window, the same residual risk the legacy bucket has. Each client
-  remembers, per key and writer, the highest counter it has verified (local state). If a trusted
-  writer's newest counter on the node is lower, the key is shown as having no value ("rolled
-  back") and writes to it are refused. The check is per writer, not on the revision, so revoking an
-  identity (its entries are no longer read, and the revision drops) is not taken for a rollback.
+  remembers, per key, writer and pinned key of that writer, the highest counter it has verified or
+  written (local state). If no verified entry on the node reaches that counter (the writer's own
+  entries, or a claim by another verified entry), the key is shown as "rolled back" (`ctx get`
+  says so) and a plain write is refused. A write with `--resolve` and the node's current revision
+  supersedes the older state: its vector also covers the counters remembered, and the client warns
+  that the evicted values are not restored. The check is per writer, not on the revision, so
+  revoking an identity is not taken for a rollback; and it is per pinned key, so a key rotation
+  (the old entries no longer verify) starts a fresh mark instead of locking the key. A rollback the
+  client never saw (a fresh state directory, another machine) is not detected.
 - **Revocation.** Entries of an identity removed from `trusted_keys.toml` no longer verify, so they
   leave every view; the next older verified state of the key becomes visible again.
 - **A rogue or compromised leaf.** It holds no signing key. It can deliver junk on its homed
@@ -281,10 +304,13 @@ until it is deleted.
   ingress filter still copies only its homed identities' subjects, so it cannot inject entries
   under another writer's subject.
 - **A rogue trusted identity.** It can already overwrite `environment` today. Under this design it
-  can also write a version vector that claims to have seen other writers' future entries, which
-  would supersede their concurrent writes without a conflict flag. Those entries stay stored, and the
-  claim is reported as an *unwitnessed claim* in `ctx conflicts`. Treat it as a compromised key:
-  revoke it.
+  can also write a version vector that claims to have seen other writers' future entries (up to
+  2^53 - 1), which supersedes their concurrent writes without a conflict flag, and, while it is
+  trusted, masks a rollback of the writers it claims. Those entries stay stored, and the claim is
+  reported as an *unwitnessed claim* by the rogue in `ctx conflicts`. Honest writes do not inherit
+  the claim (capped as above), so they stay concurrent with the rogue's entry, visibly, until it is
+  revoked; after revocation the claim is gone from every view, the revision stays a valid token, and
+  no anomaly is attributed to the honest writers. Treat it as a compromised key: revoke it.
 - **Clock skew.** Causality never uses clocks. Clocks only break ties between concurrent heads, so
   a clock that runs ahead (within the 600-second allowance) wins ties until real time passes it. An
   entry dated further ahead is ignored until the reader's clock reaches the allowance, as for the
@@ -293,6 +319,17 @@ until it is deleted.
 - **Size.** Entries are bounded like legacy documents (224 KiB encoded); readers reject larger
   ones. A reader examines at most 64 entries per trusted writer and key, so junk under other
   subjects costs nothing.
+- **Read cost.** A read fetches up to 64 entries per trusted writer of the key, so its worst case
+  is 64 x writers requests and verifications (with 10 identities, 640). Reading only each writer's
+  newest entry would be cheaper but would miss the older heads that the conflict and rollback
+  rules need, so this is kept, and bounded by the history setting.
+- **Project names.** Project tokens are not limited by the server (any valid subject token), like
+  every other bucket: an identity can create keys in any project, readers only read the projects
+  they ask for.
+- **Head pinning (option, not adopted).** `--resolve` could also require the digests of the heads
+  the writer looked at. The revision token already names the exact set of heads, so a resolution
+  with the current revision is a resolution of exactly the heads listed by `ctx conflicts` on that
+  node; this is not added.
 
 ### Test plan
 
@@ -300,7 +337,10 @@ Unit, without a server (`tests/test_mwctx.py`):
 
 - dominance, heads and winner rule on hand-built entries; order independence (every permutation
   of the same entries gives the same view); duplicates count once;
-- revision: sum of the union, identical across permutations, grows with each new head;
+- revision: a token of the head set, identical across permutations, different for every
+  different head set, also after a revocation (no ABA);
+- the write vector caps claims at what the node witnessed, covers a rolled-back floor, and is
+  checked like a stored one; readers drop vector keys of untrusted writers;
 - equivocation and unwitnessed claims are reported and do not change the visible value;
 - malformed vectors (missing own counter, zero, negative, float, bool, too large, too many entries,
   bad identity id) are rejected;
@@ -319,8 +359,12 @@ server, because the bucket switches every client of a server to the multi-writer
 - legacy value read as `@v1`; a later legacy write by an older client shows as a conflict;
 - poison: junk, a cross-key replay, a cross-bucket replay and a forged author are counted as
   rejections and never crash the reader;
-- a future-dated entry is ignored; a rollback by history eviction is refused; revoking a writer is
-  not taken for a rollback; without the bucket the client keeps the legacy behaviour.
+- a future-dated entry is ignored; a rollback by history eviction is refused, also a full
+  eviction without a replay and a rollback of the writer's own last write; a `--resolve` write
+  supersedes a rolled-back state with a warning; revoking a writer or rotating its key is not taken
+  for a rollback; a rogue's inflated claim is not inherited and disappears with its revocation; a
+  revision seen before a revocation never matches a later state; vector-width stuffing is ignored;
+  without the bucket the client keeps the legacy behaviour.
 
 Two JetStream domains in containers (`tests/test_leaf_live.py`, `CPEER_TEST_LEAF=1`; unique names,
 127.0.0.1 ports chosen by the runtime, removed afterwards):
@@ -332,7 +376,8 @@ Two JetStream domains in containers (`tests/test_leaf_live.py`, `CPEER_TEST_LEAF
   `ctx_conflicts` on every node lists both heads. A `--resolve` write on one node clears the
   conflict on all nodes. Every stream is quiescent afterwards (no loop);
 - the permissions: a leaf agent cannot write another writer's subject or `context`, through the
-  leaf or the hub.
+  leaf or the hub; a compromised leaf delivering a multi-writer entry under another writer's subject
+  gets it into its ingress stream only, never into the hub's or another leaf's bucket.
 
 Permissions (`tests/test_gen_auth.py`, `tests/test_leaf.py`, `tests/test_gateway.py`): generated
 blocks contain exactly the new subjects; the gateway's blocks stay equal to `gen-auth.sh`.
@@ -348,10 +393,12 @@ check removed, the `REPLICAS` origin filter widened to every writer.
   operator's, written on the hub.
 - `--expected-revision` means "the state this node has". Concurrent writes on different nodes
   become visible conflicts with a deterministic winner, instead of refusals.
-- Revisions of the multi-writer context are small numbers (a sum of counters), no longer stream
-  sequences. They are only comparable for the same key.
+- Revisions of the multi-writer context are opaque tokens of the visible state (up to 2^53 - 1), no
+  longer stream sequences. They are only meaningful for equality on the same key; a legacy
+  revision passed to a node with the bucket is refused as stale, never confused with a state.
 - Every node stores every entry, which is small: one entry per write, 64 per writer and key.
-- Reading a key costs one request per trusted writer that wrote it, plus one per entry.
+- Reading a key costs one request per trusted writer, plus one per stored entry (at most 64 per
+  writer; see Read cost).
 
 ## Alternatives considered
 
