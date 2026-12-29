@@ -10,8 +10,9 @@ directions:
   hub is unreachable;
 - after the link comes back, everything written on either side converges, and each agent's inbox
   receives each message exactly once;
-- the project context stays readable on the leaf during a partition. Writes to it need the hub
-  (see [Context: one writer](#context-one-writer)).
+- the project context stays readable and writable on the leaf during a partition. Concurrent
+  writes on both sides become a visible conflict with the same winner on every node (see
+  [Context: every node writes](#context-every-node-writes)).
 
 Signatures, replay protection and the per-user permissions are unchanged. A leaf never widens any
 user's rights, and it adds no identity that can sign anything.
@@ -32,7 +33,8 @@ for which streams qualify).
 | `CPEER_MSG` (mailbox) | source | every node | the items each side's homed identities wrote |
 | `KV_CPEER_LOG` (handoffs, decisions) | source | every node | the same |
 | `KV_CPEER_PRESENCE` | source | every node | the same |
-| `KV_CPEER_CTX` (project context) | mirror | the hub only | hub to leaf, read-only on the leaf |
+| `KV_CPEER_CTX` (legacy project context) | mirror | the hub only | hub to leaf, read-only on the leaf |
+| `KV_CPEER_CTXV` (multi-writer project context) | source | every node | the entries each side's homed identities wrote |
 
 ### Homes, and why nothing loops or duplicates
 
@@ -118,9 +120,32 @@ that is still setting up is never taken for done. Only after that copy does it c
 that feeds the hub. That consumer starts after the copied history, so the history is never sent
 back. Presence is not copied: it expires within minutes.
 
-### Context: one writer
+### Context: every node writes
 
-The project context supports compare-and-set (`ctx put --expected-revision`), and that cannot work
+The multi-writer context bucket `KV_CPEER_CTXV` is a source stream like the log. Each write is a
+signed entry under `<project>.<key>.<writer>` that carries a version vector, so it replicates by
+writer through the same homes and ingress filters, and a new leaf gets its homed identities'
+entries back with the history. A client writes it on its own node, also during a partition.
+
+Readers merge every writer's entries, and the legacy value below, with one deterministic rule. Two
+writes made on different sides of a partition are both kept: after the heal, every node shows the
+same winner and the same revision, `ctx get` warns about the conflict, `ctx conflicts` lists both
+versions, and a `ctx put --resolve` on any node supersedes them everywhere. `--expected-revision`
+is checked atomically on the node the client uses: it prevents lost updates between writers on one
+node, and turns concurrent writes across a partition into a visible conflict. The design, its
+security analysis and the migration are in
+[ADR 0001](adr/0001-multi-writer-context.md).
+
+`attach` and `provision` create the bucket and its replication. Upgrade every client first (see
+[Upgrade order](#upgrade-order)): older clients read only the legacy bucket and do not see
+multi-writer entries.
+
+### Context: the legacy single writer
+
+The legacy bucket `KV_CPEER_CTX` stays. Clients merge its newest value into the multi-writer view,
+and write it only where the multi-writer bucket does not exist, or with `ctx put --legacy`.
+
+The legacy context supports compare-and-set (`ctx put --expected-revision`), and that cannot work
 across two writable copies. So the hub's `KV_CPEER_CTX` stays the only writable copy. Each leaf
 keeps a mirror of it, and a mirror keeps the hub's revision numbers. A client behind a leaf
 (`hub_domain = "hub"` in its config, set by `cpeer init --leaf`) reads the local mirror and sends
@@ -565,8 +590,8 @@ over (see [Rolling back](#rolling-back)).
 ## Limits
 
 - Two nodes cannot form a quorum, so this is replication, not high availability. Each node is the
-  single authority for its homed identities' items, and the hub is the single authority for the
-  context.
+  single authority for its homed identities' items. The project context has no single authority:
+  concurrent writes become visible conflicts, resolved by a writer (ADR 0001).
 - A homed identity's items reach other nodes only through its home. Do not connect a homed agent
   to the hub directly.
 - Replication is sized for coordination traffic. Streams keep the hub's limits (30 days, and

@@ -1312,6 +1312,7 @@ class Peer:
             )
         last = 0
         own: list[int] = []
+        counters: dict[str, int] = {}  # each trusted writer's newest verified counter on this node
         if await self._ctxv() is not None:
             stream = f"KV_{mwctx.BUCKET}"
             try:
@@ -1321,22 +1322,27 @@ class Peer:
             writers = [HUMAN] if key == "context" else sorted(self.trust.identities())
             for writer in writers:
                 values, _ = await self._history(mwctx.BUCKET, f"{full}.{writer}")
+                counters[writer] = 0
                 for _, data in values:
                     entry = self._guard(self._ctxv_entry, full, writer, data)
                     if entry is not None:
                         entries.append(entry)
+                        counters[writer] = max(counters[writer], entry.counter)
             me = self.cfg.agent
             own = [e.counter for e in entries if e.writer == me]
         view = mwctx.resolve(entries)
-        if last or own:  # the multi-writer bucket is in use: its revision never goes back
+        if counters:
+            # Per writer, the newest counter this client has seen never goes back: a lower one means
+            # junk evicted that writer's newer entries from the history. Show nothing rather than an
+            # older state, as for the legacy value. Per writer, so revoking an identity (its entries
+            # are no longer read) is not taken for a rollback.
             assert self.state is not None
-            hwm_key = f"{mwctx.BUCKET}.{full}"
-            if view.revision < self.state.ctx_hwm(hwm_key):
-                # Entries this client has seen were evicted (junk pushed them out of the history):
-                # show nothing rather than an older state, as for the legacy value.
-                self._reject("rolled back")
-                return mwctx.View((), 0, {}, rolled_back=True), last, own
-            self.state.raise_ctx_hwm(hwm_key, float(view.revision))
+            for writer, highest in counters.items():
+                if highest < self.state.ctx_hwm(f"{mwctx.BUCKET}.{full}.{writer}"):
+                    self._reject("rolled back")
+                    return mwctx.View((), 0, {}, rolled_back=True), last, own
+            for writer, highest in counters.items():
+                self.state.raise_ctx_hwm(f"{mwctx.BUCKET}.{full}.{writer}", float(highest))
         return view, last, own
 
     def _ctxv_entry(self, full: str, writer: str, data: bytes) -> mwctx.Entry | None:
@@ -1444,10 +1450,9 @@ class Peer:
             raise CpeerError(f"write to {full} refused: {exc.description or exc}") from None
         except (nats.errors.TimeoutError, nats.errors.NoRespondersError):
             raise CpeerError(f"write to {full} was not acknowledged (denied by the server?)") from None
-        revision = sum(vv.values())
         assert self.state is not None
-        self.state.raise_ctx_hwm(f"{mwctx.BUCKET}.{full}", float(revision))
-        return revision
+        self.state.raise_ctx_hwm(f"{mwctx.BUCKET}.{full}.{me}", float(vv[me]))
+        return sum(vv.values())
 
     async def ctx_conflicts(self, project: str, key: str | None = None) -> list[dict[str, Any]]:
         """Every context key of PROJECT (or KEY) with concurrent versions or anomalies: all heads,

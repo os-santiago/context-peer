@@ -55,9 +55,15 @@ def test_concurrent_writes_are_all_heads_and_the_winner_is_the_greatest_ts_write
 
 
 def test_ties_on_ts_go_to_the_greater_writer_then_the_greater_digest():
-    a = entry("aider", {"aider": 1}, ts=5.0)
+    # The writer decides before the digest: pick an "aider" entry whose digest is the greater one.
     z = entry("zed", {"zed": 1}, ts=5.0)
+    a = next(
+        e
+        for e in (entry("aider", {"aider": 1}, ts=5.0, tag=str(i)) for i in range(64))
+        if e.digest > z.digest
+    )
     assert mwctx.resolve([z, a]).winner is z
+    assert mwctx.resolve([a, z]).winner is z
     x = entry("w", {"w": 1}, ts=5.0, tag="1")
     y = entry("w", {"w": 1}, ts=5.0, tag="2")
     assert mwctx.resolve([x, y]).winner is max((x, y), key=lambda e: e.digest)

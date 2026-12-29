@@ -14,7 +14,7 @@ Leaf nodes already do that for the mailbox, the log (handoffs and decisions) and
 node writes them, and they converge after a partition.
 
 The project context is the exception. `KV_CPEER_CTX` is written on the hub only, and each leaf keeps
-a read-only mirror of it ([Context: one writer](../leaf-nodes.md#context-one-writer)). The reason is
+a read-only mirror of it ([Context: the legacy single writer](../leaf-nodes.md#context-the-legacy-single-writer)). The reason is
 `ctx put --expected-revision`: compare-and-set (CAS) needs a single copy that decides. During a
 partition, an agent behind a leaf can read the last mirrored value, but cannot write.
 
@@ -248,8 +248,12 @@ until it is deleted.
   entry is superseded by the newer entries that saw it, so replaying it changes nothing.
 - **Rollback by eviction.** Reflected junk on a writer's subject can push that writer's genuine
   entries out of the 64-entry window, the same residual risk the legacy bucket has. Each client
-  remembers the highest revision it has seen per key (local state) and refuses a lower one as
-  "rolled back".
+  remembers, per key and writer, the highest counter it has verified (local state). If a trusted
+  writer's newest counter on the node is lower, the key is shown as having no value ("rolled
+  back") and writes to it are refused. The check is per writer, not on the revision, so revoking an
+  identity (its entries are no longer read, and the revision drops) is not taken for a rollback.
+- **Revocation.** Entries of an identity removed from `trusted_keys.toml` no longer verify, so they
+  leave every view; the next older verified state of the key becomes visible again.
 - **A rogue or compromised leaf.** It holds no signing key. It can deliver junk on its homed
   identities' subjects (readers reject it), withhold its identities' entries (they reach other
   nodes later or never; nothing else is affected), or replay old entries (no effect). The hub's

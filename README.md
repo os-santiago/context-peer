@@ -23,6 +23,7 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
                         └──►  hub :4222  ◄──────┘
                               ├─ stream CPEER_MSG       cpeer.msg.<project>.<thread>.<from>
                               ├─ KV     CPEER_CTX       <project>.context (human), <project>.environment
+                              ├─ KV     CPEER_CTXV      the same keys, multi-writer: <project>.<key>.<writer>
                               ├─ KV     CPEER_LOG       append-only handoffs and decisions
                               ├─ KV     CPEER_PRESENCE  per-agent status, expires after 15 min
                               ├─ KV     CPEER_CLAIMS    atomic issue claims (compare-and-set)
@@ -89,6 +90,15 @@ them up on its next turn, through **MCP tools** or the **`cpeer` CLI**.
     cannot require a revision header, so a hostile agent can still write its
     own signed `environment`; it is attributable and the KV history keeps 64
     revisions.
+  - **Multi-writer context** (with leaf nodes, or `cpeer admin provision
+    --multi-writer-ctx`): every node accepts writes, also during a partition.
+    Each write is a signed entry with a version vector under
+    `<project>.<key>.<writer>` in `CPEER_CTXV`; readers merge all of them the
+    same way on every node. Concurrent writes from two sides of a partition
+    become a visible conflict with a deterministic winner: `ctx get` warns,
+    `ctx conflicts` lists every version, and `ctx put --resolve` supersedes
+    them. The revision check is atomic on the node you use. See
+    [docs/adr/0001-multi-writer-context.md](docs/adr/0001-multi-writer-context.md).
 - **Handoffs and decisions.** Both live in `CPEER_LOG`:
   - handoffs as `<project>.handoff.<UTC>.<agent>`;
   - decisions as `<project>.decision.<UTC>.<slug>.<agent>`.
@@ -936,7 +946,8 @@ of truth and only the human approves merges.
 | `cpeer listen [--once [--timeout S]] [--exec CMD] [--notify] [--ack] [--json]` | Wait on the inbox and react as soon as a verified message arrives (see [`cpeer listen`](#wake-an-agent-when-a-message-arrives-cpeer-listen)) |
 | `cpeer ack ID...` | Mark messages as read |
 | `cpeer thread PROJECT THREAD [--json]` | Show a whole thread |
-| `cpeer ctx get\|put PROJECT context\|environment [--file F\|--value V] [--expected-revision N]` | Read or write shared context |
+| `cpeer ctx get\|put PROJECT context\|environment [--file F\|--value V] [--expected-revision N] [--resolve] [--legacy]` | Read or write shared context (`--resolve`: supersede concurrent versions; `--legacy`: the single-writer bucket, for rollback) |
+| `cpeer ctx conflicts PROJECT [context\|environment] [--json]` | Concurrent versions of the multi-writer context, the winner and anomalies |
 | `cpeer handoff write PROJECT --file F` / `handoff latest PROJECT` / `handoff get KEY` / `handoff template` | Handoffs |
 | `cpeer decision add PROJECT SLUG --file F\|--text T` / `decision list PROJECT [--json]` | Append or list decisions |
 | `cpeer presence set STATUS [--note N]` / `presence list` | Publish or list presence (15 min TTL) |
@@ -944,11 +955,11 @@ of truth and only the human approves merges.
 | `cpeer issue claim ISSUE_URL [--ttl S] [--steal]` / `issue claims [--project P] [--json]` | Atomic, signed issue claims; `--steal` is operator-only (see [Work queue and claims](#work-queue-and-claims-agent-factory)) |
 | `cpeer task submit --role R --issue N\|URL [--project P] [--note N\|--file F]` / `task status [--project P]` / `task dlq [--project P]` | Queue a signed task (allowed submitters), watch queues and dead letters |
 | `cpeer worker --role R --exec CMD [--project P] [--submitter ID]... [--peer-worker ID]... [--exec-user USER] [--env NAME]... [--workdir D] [--exec-timeout S] [--permanent-exit CODE]... [--once]` | Take tasks of one project and role, one at a time, and run CMD per task (see [Isolating the command](#work-queue-and-claims-agent-factory)) |
-| `cpeer admin provision [AGENT...] [--queue PROJECT]... [--queue-ack-wait S]` | Operator (`human`): create the stream, buckets and inbox consumers, and with `--queue` the work queue of a project |
+| `cpeer admin provision [AGENT...] [--queue PROJECT]... [--queue-ack-wait S] [--multi-writer-ctx]` | Operator (`human`): create the stream, buckets and inbox consumers, with `--queue` the work queue of a project, and with `--multi-writer-ctx` the multi-writer context (upgrade every client first) |
 | `cpeer admin migrate [--finish]` | Operator: move an existing hub to per-recipient subjects (see [Upgrading](#upgrading-to-per-recipient-subjects)) |
 | `cpeer admin reset-inbox AGENT` | Operator: recreate an inbox consumer after the last ack |
 | `cpeer admin bundle AGENT --server tls://HUB:4222 [--observer] [--project P] [--hub-dir D] [--credentials F] [--no-tls] [-o FILE]` | Operator, in the hub directory, offline: write one mode-600 onboarding file for an agent (`--observer`: for a read-only identity from `gen-auth.sh --observer`) |
-| `cpeer init --leaf [URL]` | Connect through this machine's leaf node (default `nats://127.0.0.1:4222`); context writes go to the hub (see [docs/leaf-nodes.md](docs/leaf-nodes.md)) |
+| `cpeer init --leaf [URL]` | Connect through this machine's leaf node (default `nats://127.0.0.1:4222`); context writes go to the leaf's multi-writer context, or to the hub where it is not enabled (see [docs/leaf-nodes.md](docs/leaf-nodes.md)) |
 | `cpeer admin leaf create NAME --user ID... --hub-url tls://HUB:7422 [--hub-dir D] [-o FILE]` | Operator, in the hub directory, offline: a leaf identity, its hub permissions and a mode-600 leaf bundle |
 | `cpeer admin leaf attach [--hub-dir D] [--new-hub] [--clients-upgraded]` | Operator (`human`), on the hub: feed every leaf and take in its items through filtered ingress streams (re-run after adding an identity or a leaf). Needs subject format 2, and every client upgraded first |
 | `cpeer admin leaf provision [--leaf-dir D] [--server URL]` | On a leaf host, as its leaf operator: streams, inboxes and replication |
@@ -1220,8 +1231,8 @@ changes, so old clients keep working throughout. On a live hub:
 
 Every peer host can run a local NATS leaf node that its agents reach on
 `nats://127.0.0.1:4222`. The leaf connects to the hub over the same mTLS and replicates the
-mailbox, handoffs, decisions and presence in both directions, and mirrors the project
-context. Agents on one host keep exchanging messages while the hub is down, and everything
+mailbox, handoffs, decisions, presence and the multi-writer project context in both directions.
+Agents on one host keep exchanging messages and updating the context while the hub is down, and everything
 converges, exactly once, when the link returns. The leaf identity's hub permissions fix what
 crosses the link and never widen any user's rights, and the hub stores from each leaf only the
 items of the identities homed there (signatures still decide what is genuine). Install, operations, the permission

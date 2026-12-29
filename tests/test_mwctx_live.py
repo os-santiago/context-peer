@@ -187,7 +187,11 @@ async def test_the_legacy_value_takes_part_as_v1_and_a_later_legacy_write_confli
     p = claude.cfg.project
     try:
         legacy_rev = await claude.ctx_put(p, "environment", "from an older client", legacy=True)
-        assert await codex.ctx_get(p, "environment") == ("from an older client", legacy_rev)
+        view = await codex.ctx_view(p, "environment")
+        assert [(e.writer, e.author, e.value) for e in view.heads] == [
+            (mwctx.LEGACY_WRITER, claude.cfg.agent, "from an older client")
+        ]
+        assert view.revision == legacy_rev
         r = await codex.ctx_put(p, "environment", "v2 on top", expected_revision=legacy_rev)
         assert r == legacy_rev + 1
         view = await claude.ctx_view(p, "environment")
@@ -354,3 +358,28 @@ async def test_without_the_bucket_the_client_keeps_the_legacy_behaviour(server_u
             await peer.close()
     finally:
         subprocess.run([RUNTIME, "rm", "-f", name], capture_output=True, timeout=60, env=RUNTIME_ENV)
+
+
+async def test_revoking_a_writer_is_not_taken_for_a_rollback(mk, keyring, tmp_path):
+    """The rollback check is per writer: once an identity is revoked its entries are no longer read
+    and the revision drops, but the key stays readable and writable."""
+    from context_peer.signing import write_trusted_keys
+
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        r1 = await claude.ctx_put(p, "environment", "e1")
+        r2 = await codex.ctx_put(p, "environment", "e2", expected_revision=r1)
+        assert await claude.ctx_get(p, "environment") == ("e2", r2)
+        revoked = tmp_path / "trusted-after-revocation.toml"
+        write_trusted_keys(revoked, {k: v for k, v in keyring.pinned.items() if k != codex.cfg.agent})
+        after = await Peer(Config(**{**claude.cfg.__dict__, "trusted_keys": str(revoked)})).connect()
+        try:
+            assert await after.ctx_get(p, "environment") == ("e1", r1)
+            assert after.rejected["rolled back"] == 0
+            assert await after.ctx_put(p, "environment", "e3", expected_revision=r1) == r1 + 1
+        finally:
+            await after.close()
+    finally:
+        await close(claude, codex)
