@@ -60,6 +60,7 @@ from nats import errors as nats_errors
 from nats.js import api
 from nats.js import errors as js_errors
 
+from . import mwctx
 from .errors import ConfigError, CpeerError
 
 SOURCE, MIRROR = "source", "mirror"
@@ -931,7 +932,13 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
         )
     check_max_payload(peer.nc)
     result = await peer.provision(
-        list(manifest["inboxes"]), first_seq=fresh_first_seq(), claims_bucket=False, multi_writer_ctx=True
+        list(manifest["inboxes"]),
+        first_seq=fresh_first_seq(),
+        claims_bucket=False,
+        multi_writer_ctx=True,
+        # Clients switch to the bucket only once the feed to the hub exists (marked at the end):
+        # a write before that would be stored above the feed's start and never replicated.
+        multi_writer_ctx_ready=False,
     )
     writers = list(manifest["writers"])
     hub = manifest["hub_domain"]
@@ -1007,7 +1014,22 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
     for r in REPLICAS:
         if r.mode == SOURCE and writers and r not in pending:
             result[r.stream] += f"; feeding the hub with {', '.join(writers)}"
+    if await mark_ctxv_ready(js):
+        result["KV_CPEER_CTXV"] = result.get("KV_CPEER_CTXV", "exists") + "; multi-writer context active"
     return result
+
+
+async def mark_ctxv_ready(js: Any) -> bool:
+    """Set the readiness marker of the multi-writer context bucket (stream metadata), after which
+    clients on this node write it instead of the legacy bucket. Last step of provision, once the
+    feed to the hub exists. True if it was set now, False if it was already set."""
+    info = await _admin(js.stream_info("KV_CPEER_CTXV"), "KV_CPEER_CTXV")
+    config = info.config
+    if (config.metadata or {}).get(mwctx.READY_KEY) == "1":
+        return False
+    config.metadata = {**(config.metadata or {}), mwctx.READY_KEY: "1"}
+    await _admin(js.update_stream(config), "KV_CPEER_CTXV")
+    return True
 
 
 def trusted_identities(hub_dir: Path) -> list[str]:

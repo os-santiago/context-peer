@@ -180,8 +180,9 @@ def build_server(cfg: Config) -> MCPServer:
     @server.tool(
         description=(
             "List context keys with concurrent versions written on different nodes (multi-writer "
-            "context): every version, which one is shown, and anomalies. Resolve with ctx_put and "
-            "resolve=true." + UNTRUSTED
+            "context), or rolled back on this node: every version this node holds, which one is "
+            "shown, anomalies, and the revision naming exactly these versions. Merge them, then "
+            "resolve with ctx_put, that revision and resolve=true." + UNTRUSTED
         )
     )
     async def ctx_conflicts(key: CtxKey | None = None, project: str | None = None) -> dict[str, Any]:

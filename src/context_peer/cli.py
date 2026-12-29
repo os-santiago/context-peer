@@ -851,7 +851,10 @@ def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
             if not found:
                 print("no conflicts")
             for item in found:
-                print(f"{item['key']}  revision {item['revision']}  {len(item['heads'])} head(s)")
+                rolled = (
+                    "  ROLLED BACK on this node (older than already seen)" if item.get("rolled_back") else ""
+                )
+                print(f"{item['key']}  revision {item['revision']}  {len(item['heads'])} head(s){rolled}")
                 for h in item["heads"]:
                     mark = "winner" if h["winner"] else "      "
                     print(

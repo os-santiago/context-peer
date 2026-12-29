@@ -28,6 +28,10 @@ HISTORY = 64  # entries kept per writer and key (the most a KV bucket allows)
 LEGACY_WRITER = "@v1"  # the legacy CPEER_CTX value, as one more writer (not a valid identity id)
 VV_MAX_ENTRIES = 256
 COUNTER_MAX = 2**53 - 1  # exact in every JSON implementation
+# A writer's own counter never jumps to an unwitnessed claim about it at or above this: such a
+# claim is refused instead, so a forged claim cannot push the writer near COUNTER_MAX for good.
+JUMP_CEILING = 2**52
+READY_KEY = "cpeer_ctxv_ready"  # stream metadata: set once the node replicates the bucket
 HOME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _IDENTITY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # envelope.AGENT_RE
 
@@ -195,7 +199,9 @@ def next_vector(
     from another node that has not arrived yet, or from before a key rotation), so the new entry is
     never hidden under an entry that already claims it. A forged claim near the maximum makes this
     impossible: the result is checked like any stored vector (EntryError if it would not be
-    accepted), and the write is refused until the claiming writer is revoked."""
+    accepted), and the write is refused until the claiming writer is revoked. The jump to an
+    unwitnessed claim is bounded by JUMP_CEILING (refused above it), so a forged claim just below
+    the maximum cannot leave the writer's own counter there after the forger is revoked."""
     vv: dict[str, int] = {}
     for who, n in view.merged.items():
         capped = min(n, witnessed.get(who, 0))
@@ -204,7 +210,14 @@ def next_vector(
     for who, n in (floor or {}).items():
         if who != writer and n > vv.get(who, 0):
             vv[who] = n
-    vv[writer] = max([0, *own_counters, (floor or {}).get(writer, 0), view.merged.get(writer, 0)]) + 1
+    own = max([0, *own_counters, (floor or {}).get(writer, 0)])
+    claimed = view.merged.get(writer, 0)
+    if claimed > own and claimed >= JUMP_CEILING:
+        raise EntryError(
+            f"an entry claims counter {claimed} of {writer!r}, which this node never verified and "
+            f"which is beyond the jump ceiling {JUMP_CEILING}"
+        )
+    vv[writer] = max(own, claimed) + 1
     return check_vv(vv, writer)
 
 

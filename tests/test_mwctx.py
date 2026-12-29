@@ -169,6 +169,24 @@ def test_the_own_counter_goes_above_any_claim_about_the_writer():
     assert vv == {"a": 6, "b": 1}
     mine = entry("a", vv)
     assert mwctx.resolve([other, mine]).heads == (mine,)
+    # The jump to an unwitnessed claim is bounded: just below the ceiling it is taken, at or above
+    # it the write is refused (so a forged claim near the maximum cannot strand the writer there
+    # after the forger is revoked).
+    below = mwctx.resolve([entry("r", {"a": mwctx.JUMP_CEILING - 1, "r": 1})])
+    assert mwctx.next_vector(below, "a", [1], {"a": 1, "r": 1})["a"] == mwctx.JUMP_CEILING
+    at = mwctx.resolve([entry("r", {"a": mwctx.JUMP_CEILING, "r": 1})])
+    with pytest.raises(EntryError, match="jump ceiling"):
+        mwctx.next_vector(at, "a", [1], {"a": 1, "r": 1})
+    just_below_max = mwctx.resolve([entry("r", {"a": mwctx.COUNTER_MAX - 1, "r": 1})])
+    with pytest.raises(EntryError, match="jump ceiling"):
+        mwctx.next_vector(just_below_max, "a", [1], {"a": 1, "r": 1})
+    # A counter the writer itself reached is not a jump: it keeps counting.
+    own = mwctx.resolve([entry("a", {"a": mwctx.JUMP_CEILING + 5})])
+    try:
+        vv = mwctx.next_vector(own, "a", [mwctx.JUMP_CEILING + 5], {"a": mwctx.JUMP_CEILING + 5})
+    except EntryError as exc:
+        raise AssertionError(f"a counter the writer reached itself was refused: {exc}") from None
+    assert vv["a"] == mwctx.JUMP_CEILING + 6
     # A forged claim at the maximum makes a valid next counter impossible: refused, not hidden.
     forged = mwctx.resolve([entry("r", {"a": mwctx.COUNTER_MAX, "r": 1})])
     with pytest.raises(EntryError):

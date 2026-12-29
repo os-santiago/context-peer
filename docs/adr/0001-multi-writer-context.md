@@ -168,7 +168,11 @@ The write vector inherits no unwitnessed claim: every other writer's counter is 
 highest counter of that writer verified on this node (the legacy revision for `@v1`), and
 dropped if none is. The writer's own counter goes above its own verified entries and above any
 claim about it in the heads (an own entry from another node not yet here, or one signed with a key
-since rotated), so a new entry is never hidden under an entry that already claims it. An inflated
+since rotated), so a new entry is never hidden under an entry that already claims it. That jump to
+an unwitnessed claim is bounded: a claim at or above 2^52 that the writer never reached itself is
+refused (the write fails with an error naming the unwitnessed claim) instead of followed, so a
+forged claim just below the maximum cannot leave the writer's own counter stranded there after the
+forger is revoked. An inflated
 or forged claim therefore stops at its author: honest entries never
 carry it, so revoking the author removes it from every view. The cost: a write made while an
 entry of another writer is still on its way can be concurrent with an entry that already claims
@@ -246,11 +250,13 @@ Enabling it:
   Clients on a not-yet-provisioned leaf stay on the legacy path by themselves, because they write
   the multi-writer bucket only where it exists on their own node. A leaf client never reads the
   hub's bucket through the hub domain: the leaf identity's hub permissions allow no reads.
-  **Stop a leaf's context writers while its `provision` runs.** On an existing leaf, `provision`
-  creates the bucket first, then copies the history, and only then starts the feed to the hub, after
-  the copied history (so the history is never sent back). A context write on that leaf in between
-  is kept on the leaf but never reaches the hub or the other leaves. Resume the writers once
-  `provision` has finished.
+  **Readiness marker.** On a leaf, `provision` creates the bucket first, then copies the history,
+  and only then starts the feed to the hub, after the copied history (so the history is never sent
+  back). A multi-writer write in between would be stored below nothing the feed sends: kept on the
+  leaf, never replicated. So the bucket is created without the marker (stream metadata
+  `cpeer_ctxv_ready`), clients treat a bucket without it as absent and stay on the legacy path, and
+  `provision` sets the marker as its last step, once the feed exists. On the hub (`attach`, or
+  `admin provision --multi-writer-ctx`) the bucket is created with the marker.
 
 Mixed versions during the upgrade:
 
@@ -302,9 +308,11 @@ until it is deleted.
   remembers, per key, writer and pinned key of that writer, the highest counter it has verified or
   written (local state). If no verified entry on the node reaches that counter (the writer's own
   entries, or a claim by another verified entry), the key is shown as "rolled back" (`ctx get`
-  says so) and a plain write is refused. A write with `--resolve` and the node's current revision
-  supersedes the older state: its vector also covers the counters remembered, and the client warns
-  that the evicted values are not restored. The check is per writer, not on the revision, so
+  says so, with no value and no revision) and a plain write is refused. The revision of a rolled
+  back key is handed out only by `ctx conflicts`, together with every head the node holds, so a
+  writer cannot supersede another writer's newer version it was never shown. A write with
+  `--resolve` and that revision supersedes the older state: its vector also covers the counters
+  remembered, and the client warns that the evicted values are not restored. The check is per writer, not on the revision, so
   revoking an identity is not taken for a rollback; and it is per pinned key, so a key rotation
   (the old entries no longer verify) starts a fresh mark instead of locking the key. A rollback the
   client never saw (a fresh state directory, another machine) is not detected.

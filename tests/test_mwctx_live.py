@@ -554,9 +554,15 @@ async def test_a_rolled_back_key_is_superseded_with_resolve_and_a_warning(mk):
             await claude.js.publish(subject, f"junk {i}".encode(), stream=stream)
         await claude.js.publish(subject, first, stream=stream)
         view = await codex.ctx_view(p, "environment")
-        assert view.rolled_back and view.winner is None and view.revision == r1
+        assert view.rolled_back and view.winner is None and view.revision == 0
         with pytest.raises(ConflictError, match="rolled back"):
             await codex.ctx_put(p, "environment", "v3", expected_revision=r1)
+        # The revision for a --resolve write comes only with the heads it names.
+        items = await codex.ctx_conflicts(p, "environment")
+        assert len(items) == 1, "a rolled-back key must be listed by ctx conflicts"
+        (item,) = items
+        assert item["rolled_back"] and item["revision"] == r1
+        assert [h["value"] for h in item["heads"]] == ["v1"]
         before = len(codex.warnings)
         r3 = await accepted(codex.ctx_put(p, "environment", "v3", expected_revision=r1, resolve=True))
         assert any("rolled back" in w for w in codex.warnings[before:])
@@ -663,3 +669,200 @@ async def test_a_legacy_read_gives_the_revision_a_legacy_write_needs(mk):
         assert await claude.ctx_get(p, "environment", legacy=True) == ("rolled back to legacy", rev)
     finally:
         await close(claude)
+
+
+# Regression tests from the delta re-audit of PR #50 at 0cd167f (probes r1-r5).
+
+
+async def test_a_claim_just_below_the_maximum_does_not_outlive_its_revocation(mk, keyring, tmp_path):
+    """r1. A rogue claims the victim's counter at MAX-1. The victim's own counter does not jump there
+    (beyond the jump ceiling: refused), so after the rogue's revocation the victim writes again."""
+    claude = await mk("claude")
+    rogue = await mk("gemini", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        await claude.ctx_put(p, "environment", "e1")
+        await raw_entry(
+            rogue, p, "environment", "rogue", {claude.cfg.agent: mwctx.COUNTER_MAX - 1, rogue.cfg.agent: 1}
+        )
+        v = await claude.ctx_view(p, "environment")
+        with pytest.raises(ValidationError, match="unwitnessed"):
+            await claude.ctx_put(p, "environment", "claude jumps", expected_revision=v.revision, resolve=True)
+        assert all(
+            h.counter < mwctx.JUMP_CEILING
+            for h in (await claude.ctx_view(p, "environment")).heads
+            if h.writer == claude.cfg.agent
+        )
+        revoked = tmp_path / "revoked.toml"
+        write_trusted_keys(revoked, {k: v for k, v in keyring.pinned.items() if k != rogue.cfg.agent})
+        after = await _reconnect(claude, trusted_keys=str(revoked))
+        try:
+            v2 = await after.ctx_view(p, "environment")
+            r = await accepted(
+                after.ctx_put(p, "environment", "after revocation", expected_revision=v2.revision)
+            )
+            r = await accepted(after.ctx_put(p, "environment", "and again", expected_revision=r))
+            assert await after.ctx_get(p, "environment") == ("and again", r)
+        finally:
+            await after.close()
+    finally:
+        await close(claude, rogue)
+
+
+async def test_a_rollback_of_one_writer_never_invites_a_blind_overwrite_of_another(mk):
+    """r2. claude c1; codex x1 saw c1; claude c2 concurrent; gemini reads (marks claude:2); codex x2
+    without c2; claude's subject is evicted. gemini sees "rolled back" with no revision to reuse, and
+    the only way to the revision is 'ctx conflicts', which shows x2."""
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    gemini = await mk("gemini", claude.cfg.project)
+    p = claude.cfg.project
+    cl, cx = claude.cfg.agent, codex.cfg.agent
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{cl}"
+    try:
+        await raw_entry(claude, p, "environment", "c1", {cl: 1})
+        await raw_entry(codex, p, "environment", "x1", {cl: 1, cx: 1})
+        await raw_entry(claude, p, "environment", "c2", {cl: 2})
+        assert (await gemini.ctx_view(p, "environment")).conflict
+        await raw_entry(codex, p, "environment", "x2 never seen by gemini", {cl: 1, cx: 2})
+        for i in range(mwctx.HISTORY):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=f"KV_{mwctx.BUCKET}")
+        with pytest.raises(NotFoundError, match="ctx conflicts") as refused:
+            await gemini.ctx_get(p, "environment")
+        real = (await codex.ctx_view(p, "environment")).revision
+        assert str(real) not in str(refused.value) and "write with revision" not in str(refused.value)
+        assert (await gemini.ctx_view(p, "environment")).revision == 0
+        with pytest.raises(ConflictError) as put_refused:
+            await gemini.ctx_put(p, "environment", "guess", expected_revision=1, resolve=True)
+        assert str(real) not in str(put_refused.value)
+        items = await gemini.ctx_conflicts(p, "environment")
+        assert len(items) == 1, "a rolled-back key must be listed by ctx conflicts"
+        (item,) = items
+        assert item["rolled_back"] and item["revision"] == real
+        assert [h["value"] for h in item["heads"]] == ["x2 never seen by gemini"]  # shown before any write
+        await accepted(gemini.ctx_put(p, "environment", "merged with x2", item["revision"], resolve=True))
+        assert (await codex.ctx_get(p, "environment"))[0] == "merged with x2"
+    finally:
+        await close(claude, codex, gemini)
+
+
+async def test_a_trusted_rogue_claim_masks_a_rollback_and_is_reported(mk):
+    """r3, the documented residual risk: while trusted, a rogue's claim covering claude's evicted
+    counter masks the rollback; the claim is reported as an unwitnessed claim by the rogue."""
+    claude = await mk("claude")
+    rogue = await mk("gemini", claude.cfg.project)
+    reader = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    cl = claude.cfg.agent
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{cl}"
+    stream = f"KV_{mwctx.BUCKET}"
+    try:
+        r1 = await claude.ctx_put(p, "environment", "v1")
+        first = (await claude.js.get_msg(stream, subject=subject)).data
+        await claude.ctx_put(p, "environment", "v2 newest", expected_revision=r1)
+        assert (await reader.ctx_get(p, "environment"))[0] == "v2 newest"
+        await raw_entry(rogue, p, "environment", "rogue", {cl: 1000, rogue.cfg.agent: 1})
+        for i in range(mwctx.HISTORY):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=stream)
+        await claude.js.publish(subject, first, stream=stream)
+        v = await reader.ctx_view(p, "environment")
+        assert not v.rolled_back and v.winner.value == "rogue"
+        assert ("unwitnessed claim", rogue.cfg.agent) in {(a.kind, a.writer) for a in v.anomalies}
+        (item,) = await reader.ctx_conflicts(p, "environment")
+        assert item["anomalies"] and not item["rolled_back"]
+    finally:
+        await close(claude, rogue, reader)
+
+
+async def test_an_honest_write_over_a_claim_of_an_entry_not_yet_accepted_is_a_visible_conflict(mk):
+    """r4, the documented cost of capping: b's entry is dated beyond the allowance for this reader
+    (not accepted yet), a's entry claims it; an honest write here caps b and stays concurrent with
+    a's entry: a visible conflict, with the claim reported."""
+    from datetime import UTC, datetime, timedelta
+
+    a = await mk("claude")
+    b = await mk("codex", a.cfg.project)
+    w = await mk("gemini", a.cfg.project)
+    p = a.cfg.project
+    try:
+        ahead = (datetime.now(UTC) + timedelta(seconds=900)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        key = f"{p}.environment.{b.cfg.agent}"
+        content = mwctx.content("b1 (clock ahead)", {b.cfg.agent: 1}, "hub")
+        sig = b.signer.sign(signing.doc_payload(mwctx.BUCKET, key, b.cfg.agent, ahead, content))
+        doc = signing.canonical({"v": 1, "author": b.cfg.agent, "ts": ahead, "content": content, "sig": sig})
+        await b.js.publish(f"$KV.{mwctx.BUCKET}.{key}", doc, stream=f"KV_{mwctx.BUCKET}")
+        await raw_entry(a, p, "environment", "a1 saw b1", {b.cfg.agent: 1, a.cfg.agent: 1})
+        v = await w.ctx_view(p, "environment")
+        assert ("unwitnessed claim", a.cfg.agent) in {(x.kind, x.writer) for x in v.anomalies}
+        r = await accepted(w.ctx_put(p, "environment", "w on top", expected_revision=v.revision))
+        after = await w.ctx_view(p, "environment")
+        assert after.conflict and after.revision == r
+        assert {h.value for h in after.heads} == {"a1 saw b1", "w on top"}
+        assert w.rejected["future timestamp"] >= 1
+    finally:
+        await close(a, b, w)
+
+
+async def test_a_legacy_only_key_mixes_token_and_legacy_revisions_safely(mk):
+    """r5. A legacy-only key on a node with the bucket: ctx get gives a token, which --legacy refuses;
+    ctx get --legacy gives the legacy revision."""
+    claude = await mk("claude")
+    p = claude.cfg.project
+    try:
+        lrev = await claude.ctx_put(p, "environment", "legacy", legacy=True)
+        tok = (await claude.ctx_view(p, "environment")).revision
+        assert tok != lrev
+        with pytest.raises(ConflictError):
+            await claude.ctx_put(p, "environment", "x", expected_revision=tok, legacy=True)
+        assert (await claude.ctx_get(p, "environment", legacy=True))[1] == lrev
+    finally:
+        await close(claude)
+
+
+async def test_a_bucket_without_the_readiness_marker_keeps_clients_on_the_legacy_path(
+    server_url, run_id, keyring
+):
+    """P2-C. A leaf whose provision has created the bucket but not yet started the feed (no
+    readiness marker): writes go to the legacy bucket, never to the multi-writer one; once the
+    marker is set, clients switch."""
+    from context_peer import leaf
+
+    name = f"{PREFIX}-{uuid.uuid4().hex[:8]}-notready"
+    rt("run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::4222", IMAGE, "-js")
+    try:
+        port = int(rt("port", name, "4222/tcp").splitlines()[0].rsplit(":", 1)[1])
+        cfg = Config(
+            server=f"nats://127.0.0.1:{port}",
+            agent=f"claude-{run_id}",
+            project=f"notready-{run_id}",
+            credentials=keyring.credentials(f"claude-{run_id}"),
+            trusted_keys=str(keyring.trusted),
+        )
+        deadline = time.time() + 30
+        while True:
+            try:
+                peer = await Peer(cfg).connect()
+                break
+            except Exception:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.3)
+        try:
+            await peer.provision([cfg.agent], multi_writer_ctx=True, multi_writer_ctx_ready=False)
+            assert await peer._ctxv() is None
+            rev = await peer.ctx_put(cfg.project, "environment", "during provision")
+            kv = await peer.js.key_value("CPEER_CTX")
+            assert (await kv.get(f"{cfg.project}.environment")).revision == rev
+            info = await peer.js.stream_info(f"KV_{mwctx.BUCKET}")
+            assert info.state.messages == 0  # nothing that the feed would never send
+            assert await leaf.mark_ctxv_ready(peer.js) is True
+            assert await leaf.mark_ctxv_ready(peer.js) is False  # idempotent
+            assert await peer._ctxv() is True
+            view = await peer.ctx_view(cfg.project, "environment")
+            assert view.winner.value == "during provision" and view.winner.writer == mwctx.LEGACY_WRITER
+            await accepted(peer.ctx_put(cfg.project, "environment", "after", expected_revision=view.revision))
+            assert (await peer.js.stream_info(f"KV_{mwctx.BUCKET}")).state.messages == 1
+        finally:
+            await peer.close()
+    finally:
+        subprocess.run([RUNTIME, "rm", "-f", name], capture_output=True, timeout=60, env=RUNTIME_ENV)

@@ -402,6 +402,8 @@ async def test_context_is_written_on_every_node_and_read_everywhere(topo, projec
     client uses (hub or leaf) and replicates like the log."""
     ps = await peers(topo, project, "human", "claude", "codex", "gemini", "tiamos")
     try:
+        for u in ("codex", "gemini", "claude"):  # provision/attach set the readiness marker last
+            assert await ps[u]._ctxv() is True, u
         first = await ps["human"].ctx_put(project, "context", "decided on the hub")
         assert 1 <= first <= mwctx.COUNTER_MAX  # a token of the visible version, not a stream sequence
         rev = await ps["codex"].ctx_put(project, "environment", "written from leaf a")

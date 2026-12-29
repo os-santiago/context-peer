@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 from nats.js import api
+from nats.js import errors as js_errors
 
-from context_peer import cli, client, leaf, signing
+from context_peer import cli, client, leaf, mwctx, signing
 from context_peer.client import Peer
 from context_peer.config import Config, load
 from context_peer.errors import ConfigError, CpeerError
@@ -916,7 +917,10 @@ class _Peer:
     def __init__(self, js, max_payload=256 * 1024):
         self.js, self.nc = js, type("N", (), {"max_payload": max_payload})()
 
-    async def provision(self, agents, first_seq=None, claims_bucket=True, multi_writer_ctx=False):
+    async def provision(
+        self, agents, first_seq=None, claims_bucket=True, multi_writer_ctx=False, multi_writer_ctx_ready=True
+    ):
+        self.provisioned = {"multi_writer_ctx": multi_writer_ctx, "ready": multi_writer_ctx_ready}
         return {}
 
     async def subject_format(self):
@@ -981,6 +985,48 @@ async def test_provision_reads_the_stream_again_before_calling_it_restored():
 
     result = await leaf.provision(_Peer(JS("leaf-a")), MANIFEST)
     assert result["CPEER_MSG"].startswith("sourced from the hub")
+
+
+async def test_provision_activates_the_multi_writer_context_only_after_the_feed():
+    """Audit P2-C: the bucket is created without the readiness marker, and the marker is the last
+    change provision makes, after every feeding consumer exists (clients keep the legacy path until
+    then, so no write lands above the feed's start)."""
+    ops: list[tuple[str, str]] = []
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name == "KV_CPEER_CTX":
+                src = leaf._source(name, "hub", leaf.down_consumer("leaf-a"), "d")
+                return _Info(name, config=api.StreamConfig(name=name, mirror=src))
+            return _Info(name, last_seq=10)
+
+        async def consumer_info(self, stream, name):
+            raise js_errors.NotFoundError
+
+        async def update_stream(self, config):
+            ready = (config.metadata or {}).get(mwctx.READY_KEY) == "1"
+            ops.append(("ready" if ready else "update", config.name))
+            return config
+
+        async def add_consumer(self, stream, config):
+            ops.append(("consumer", stream))
+            return config
+
+    peer = _Peer(JS("leaf-a"))
+    manifest = {**MANIFEST, "writers": ["codex"]}
+
+    async def no_backfill(nc, streams, domain):
+        ops.append(("backfill", ",".join(streams)))
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(leaf, "_backfill", no_backfill):
+        result = await leaf.provision(peer, manifest)
+    assert peer.provisioned == {"multi_writer_ctx": True, "ready": False}
+    assert ops[-1] == ("ready", "KV_CPEER_CTXV")
+    assert [o for o in ops if o[0] == "ready"] == [("ready", "KV_CPEER_CTXV")]
+    assert ("consumer", "KV_CPEER_CTXV") in ops[:-1]
+    assert result["KV_CPEER_CTXV"].endswith("multi-writer context active")
 
 
 async def test_status_waits_longer_than_a_heartbeat_between_readings(monkeypatch):

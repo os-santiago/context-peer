@@ -137,15 +137,16 @@ opaque token of the visible version (equal only for the same state), not a count
 
 If a node shows an older state of a key than the client has already seen (history evicted, or a
 leaf that lost entries), `ctx get` reports the key as rolled back and a plain write is refused.
-Check replication first (`cpeer admin leaf status`); `ctx put --expected-revision REV --resolve`
-with the revision from the refusal supersedes the older state, with a warning. The design, its
+Check replication first (`cpeer admin leaf status`). `ctx conflicts` lists every version the node
+holds and gives the revision; `ctx put --expected-revision REV --resolve` with it supersedes the
+older state, with a warning. The design, its
 security analysis and the migration are in
 [ADR 0001](adr/0001-multi-writer-context.md).
 
 `attach` and `provision` create the bucket and its replication. Upgrade every client first (see
 [Upgrade order](#upgrade-order)): older clients read only the legacy bucket and do not see
-multi-writer entries. Stop the leaf's context writers while its `provision` runs: a context write made
-between the bucket's creation and the start of the feed stays on the leaf.
+multi-writer entries. On a leaf the bucket is created without its readiness marker; clients keep the legacy path
+until `provision` sets the marker as its last step, after the feed to the hub exists.
 
 ### Context: the legacy single writer
 
