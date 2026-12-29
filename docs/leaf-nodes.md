@@ -144,7 +144,8 @@ security analysis and the migration are in
 
 `attach` and `provision` create the bucket and its replication. Upgrade every client first (see
 [Upgrade order](#upgrade-order)): older clients read only the legacy bucket and do not see
-multi-writer entries.
+multi-writer entries. Stop the leaf's context writers while its `provision` runs: a context write made
+between the bucket's creation and the start of the feed stays on the leaf.
 
 ### Context: the legacy single writer
 

@@ -150,13 +150,29 @@ def test_the_next_vector_counts_above_every_own_entry_even_superseded_ones():
 def test_the_next_vector_caps_claims_at_what_this_node_witnessed():
     """A writer that claims another writer's counter far above anything stored (a forged or
     inflated claim) does not pass that claim on to honest writers."""
-    rogue = entry("rogue", {"rogue": 1, "me": mwctx.COUNTER_MAX, "other": 9})
+    rogue = entry("rogue", {"rogue": 1, "victim": mwctx.COUNTER_MAX, "other": 9})
     view = mwctx.resolve([rogue])
-    vv = mwctx.next_vector(view, "me", [1], {"rogue": 1, "me": 1, "other": 2})
-    assert vv == {"rogue": 1, "me": 2, "other": 2}
+    vv = mwctx.next_vector(view, "me", [1], {"rogue": 1, "me": 1, "other": 2, "victim": 3})
+    assert vv == {"rogue": 1, "me": 2, "other": 2, "victim": 3}
     vv = mwctx.next_vector(view, "me", [1], {"rogue": 1, "me": 1})
     assert vv == {"rogue": 1, "me": 2}  # never witnessed: dropped
     assert {(a.kind, a.writer) for a in view.anomalies} == {("unwitnessed claim", "rogue")}
+
+
+def test_the_own_counter_goes_above_any_claim_about_the_writer():
+    """After a key rotation (or with an own entry from another node still on its way), another
+    writer's entry can claim a counter of this writer above its own verified ones. The new entry
+    must not be hidden under it."""
+    other = entry("b", {"a": 5, "b": 1})
+    view = mwctx.resolve([other])
+    vv = mwctx.next_vector(view, "a", [], {"b": 1})
+    assert vv == {"a": 6, "b": 1}
+    mine = entry("a", vv)
+    assert mwctx.resolve([other, mine]).heads == (mine,)
+    # A forged claim at the maximum makes a valid next counter impossible: refused, not hidden.
+    forged = mwctx.resolve([entry("r", {"a": mwctx.COUNTER_MAX, "r": 1})])
+    with pytest.raises(EntryError):
+        mwctx.next_vector(forged, "a", [1], {"a": 1, "r": 1})
 
 
 def test_the_next_vector_covers_the_floor_of_a_rolled_back_key():

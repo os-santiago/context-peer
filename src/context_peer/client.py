@@ -1290,7 +1290,14 @@ class Peer:
             return None
         return _parse_ts(doc["ts"]).timestamp(), doc
 
-    async def ctx_get(self, project: str, key: str) -> tuple[str, int]:
+    async def ctx_get(self, project: str, key: str, *, legacy: bool = False) -> tuple[str, int]:
+        """The visible value and its revision. ``legacy`` reads only the single-writer bucket, with
+        the revision that ``ctx_put(..., legacy=True)`` checks (for a rollback)."""
+        if legacy:
+            doc, rev, _ = await self._ctx_state(project, key)
+            if doc is None:
+                raise NotFoundError(f"{project}.{key} has no verified value in the legacy bucket")
+            return doc["content"], rev
         view = await self.ctx_view(project, key)
         if view.winner is None:
             raise NotFoundError(ctx_missing_message(f"{project}.{key}", view))
@@ -1487,8 +1494,10 @@ class Peer:
             vv = mwctx.next_vector(view, me, st.own, st.witnessed, st.floor)
         except mwctx.EntryError as exc:
             raise ValidationError(
-                f"{full}: cannot build a valid version vector for this write ({exc}); at most "
-                f"{mwctx.VV_MAX_ENTRIES} writers per key. Ask the operator"
+                f"{full}: cannot build a valid version vector for this write ({exc}). Either the key "
+                f"has more than {mwctx.VV_MAX_ENTRIES - 1} writers, or an entry claims a counter of "
+                f"'{me}' near the maximum that this node never verified (see the unwitnessed claims "
+                "in 'ctx conflicts'; the operator revokes the claiming identity)"
             ) from None
         if st.view.rolled_back:
             self.warnings.append(
@@ -1519,13 +1528,19 @@ class Peer:
             self.state.raise_ctx_hwm(mark, float(vv[me]))
         stored = json.loads(data)
         payload = signing.doc_payload(mwctx.BUCKET, f"{full}.{me}", me, stored["ts"], stored["content"])
-        # The new entry supersedes every head it read, unless one of them carries a claim this node
-        # never witnessed (it then stays a concurrent head, visible as a conflict).
-        new = mwctx.digest(payload)
-        kept = [
-            h.digest for h in view.heads if not all(vv.get(w, 0) >= n for w, n in h.vv.items()) or h.vv == vv
-        ]
-        return mwctx.token([new, *kept])
+        new = mwctx.Entry(
+            writer=me,
+            author=me,
+            ts=_parse_ts(stored["ts"]).timestamp(),
+            ts_text=stored["ts"],
+            value=content,
+            vv=vv,
+            home="",
+            digest=mwctx.digest(payload),
+        )
+        # The revision of what this node now holds: the new entry with the heads it read (a head
+        # with a claim this node never witnessed stays a concurrent head).
+        return mwctx.resolve([*view.heads, new]).revision
 
     async def ctx_conflicts(self, project: str, key: str | None = None) -> list[dict[str, Any]]:
         """Every context key of PROJECT (or KEY) with concurrent versions or anomalies: all heads,

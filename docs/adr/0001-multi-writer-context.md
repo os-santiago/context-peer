@@ -166,7 +166,10 @@ Anomalies are reported, never used to change the visible value (that would depen
 
 The write vector inherits no unwitnessed claim: every other writer's counter is capped at the
 highest counter of that writer verified on this node (the legacy revision for `@v1`), and
-dropped if none is. An inflated or forged claim therefore stops at its author: honest entries never
+dropped if none is. The writer's own counter goes above its own verified entries and above any
+claim about it in the heads (an own entry from another node not yet here, or one signed with a key
+since rotated), so a new entry is never hidden under an entry that already claims it. An inflated
+or forged claim therefore stops at its author: honest entries never
 carry it, so revoking the author removes it from every view. The cost: a write made while an
 entry of another writer is still on its way can be concurrent with an entry that already claims
 it (a visible conflict, resolved once the entry has arrived).
@@ -243,6 +246,11 @@ Enabling it:
   Clients on a not-yet-provisioned leaf stay on the legacy path by themselves, because they write
   the multi-writer bucket only where it exists on their own node. A leaf client never reads the
   hub's bucket through the hub domain: the leaf identity's hub permissions allow no reads.
+  **Stop a leaf's context writers while its `provision` runs.** On an existing leaf, `provision`
+  creates the bucket first, then copies the history, and only then starts the feed to the hub, after
+  the copied history (so the history is never sent back). A context write on that leaf in between
+  is kept on the leaf but never reaches the hub or the other leaves. Resume the writers once
+  `provision` has finished.
 
 Mixed versions during the upgrade:
 
@@ -264,10 +272,14 @@ working. Removing them (`--no-legacy-ctx`) is a later step, once no older client
 Rollback, in order:
 
 1. Stop the writers, or accept that later writes are lost to the rollback.
-2. For each project and key, read the visible value with `cpeer ctx get` (a new client) and write it
+2. Reconnect every leaf and wait until `cpeer admin leaf status` shows the context replication
+   healthy and caught up, so the writes a leaf accepted while it was cut off have reached the hub. A
+   leaf that cannot reconnect: accept that its unreplicated writes are lost to the rollback.
+3. For each project and key, read the visible value with `cpeer ctx get` (a new client) and write it
    to the legacy bucket with an older client or with `cpeer ctx put --legacy` (the writer, or
-   `human` for `environment`), on the hub.
-3. Downgrade clients. Optionally delete `KV_CPEER_CTXV` on every node (an operator action; it
+   `human` for `context`), on the hub. `--legacy` checks the legacy bucket's own revision, not
+   the multi-writer token: read it with `cpeer ctx get --legacy`.
+4. Downgrade clients. Optionally delete `KV_CPEER_CTXV` on every node (an operator action; it
    removes the version history). Leaving it in place is harmless for older clients, which never read
    it.
 
@@ -308,9 +320,13 @@ until it is deleted.
   2^53 - 1), which supersedes their concurrent writes without a conflict flag, and, while it is
   trusted, masks a rollback of the writers it claims. Those entries stay stored, and the claim is
   reported as an *unwitnessed claim* by the rogue in `ctx conflicts`. Honest writes do not inherit
-  the claim (capped as above), so they stay concurrent with the rogue's entry, visibly, until it is
-  revoked; after revocation the claim is gone from every view, the revision stays a valid token, and
-  no anomaly is attributed to the honest writers. Treat it as a compromised key: revoke it.
+  the claim (capped as above). A writer whose counter is not claimed writes an entry concurrent
+  with the rogue's, visibly (a conflict). A writer whose counter is claimed writes above the claim
+  (its own counter always goes above any claim about it, so its write is never hidden under the
+  rogue's entry); a claim at the maximum makes that impossible, and the write is refused with an
+  error that points to the unwitnessed claim. After revocation the claim is gone from every view,
+  the revision stays a valid token, no anomaly is attributed to the honest writers, and every writer
+  can write again. Treat it as a compromised key: revoke it.
 - **Clock skew.** Causality never uses clocks. Clocks only break ties between concurrent heads, so
   a clock that runs ahead (within the 600-second allowance) wins ties until real time passes it. An
   entry dated further ahead is ignored until the reader's clock reaches the allowance, as for the

@@ -827,7 +827,11 @@ def cmd_thread(args: argparse.Namespace, cfg: Config) -> int:
 
 def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
     async def run(peer: Peer) -> int:
-        if args.ctx_cmd == "get":
+        if args.ctx_cmd == "get" and args.legacy:
+            value, rev = await peer.ctx_get(args.project, args.key, legacy=True)
+            print(f"# revision: {rev} (legacy bucket)", file=sys.stderr)
+            _print_doc(value)
+        elif args.ctx_cmd == "get":
             view = await peer.ctx_view(args.project, args.key)
             if view.winner is None:
                 raise NotFoundError(ctx_missing_message(f"{args.project}.{args.key}", view))
@@ -1478,6 +1482,11 @@ def build_parser() -> argparse.ArgumentParser:
     g = csub.add_parser("get")
     g.add_argument("project")
     g.add_argument("key", choices=["context", "environment"])
+    g.add_argument(
+        "--legacy",
+        action="store_true",
+        help="read the single-writer bucket, with the revision 'ctx put --legacy' needs (rollback)",
+    )
     g = csub.add_parser("put")
     g.add_argument("project")
     g.add_argument("key", choices=["context", "environment"])
@@ -1486,7 +1495,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--expected-revision",
         type=int,
-        help="revision read with 'ctx get'; required to overwrite an existing context (0 = must not exist)",
+        help=(
+            "revision read with 'ctx get' (with --legacy: from 'ctx get --legacy'); required to "
+            "overwrite an existing context (0 = must not exist)"
+        ),
     )
     g.add_argument(
         "--resolve",

@@ -191,7 +191,11 @@ def next_vector(
     revision for LEGACY_WRITER). Every other writer's claim is capped there, so an honest vector
     never inherits an unwitnessed (possibly forged) claim. FLOOR (a rolled-back key) adds the
     counters this client verified before: the new entry then supersedes the evicted entries too.
-    The result is checked like any stored vector (EntryError if it would not be accepted)."""
+    WRITER's own counter also goes above any claim about WRITER in the heads (an entry of its own
+    from another node that has not arrived yet, or from before a key rotation), so the new entry is
+    never hidden under an entry that already claims it. A forged claim near the maximum makes this
+    impossible: the result is checked like any stored vector (EntryError if it would not be
+    accepted), and the write is refused until the claiming writer is revoked."""
     vv: dict[str, int] = {}
     for who, n in view.merged.items():
         capped = min(n, witnessed.get(who, 0))
@@ -200,7 +204,7 @@ def next_vector(
     for who, n in (floor or {}).items():
         if who != writer and n > vv.get(who, 0):
             vv[who] = n
-    vv[writer] = max([0, *own_counters, (floor or {}).get(writer, 0)]) + 1
+    vv[writer] = max([0, *own_counters, (floor or {}).get(writer, 0), view.merged.get(writer, 0)]) + 1
     return check_vv(vv, writer)
 
 

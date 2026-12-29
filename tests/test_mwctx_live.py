@@ -458,6 +458,11 @@ async def test_a_rogue_inflated_claim_is_not_inherited_and_is_gone_after_revocat
         mine = [h for h in now.heads if h.writer == codex.cfg.agent]
         # Capped at what this node verified: the honest entry does not carry the forged claim.
         assert mine and mine[0].vv == {claude.cfg.agent: 1, rogue.cfg.agent: 1, codex.cfg.agent: 1}
+        # The writer whose counter is claimed cannot go above the claim: refused, never hidden.
+        with pytest.raises(ValidationError, match="unwitnessed"):
+            await claude.ctx_put(
+                p, "environment", "claude, before", expected_revision=now.revision, resolve=True
+            )
         revoked = tmp_path / "revoked.toml"
         write_trusted_keys(revoked, {k: v for k, v in keyring.pinned.items() if k != rogue.cfg.agent})
         after = await _reconnect(claude, trusted_keys=str(revoked))
@@ -595,8 +600,66 @@ async def test_a_write_vector_the_readers_would_refuse_is_a_clear_error(mk, monk
             await claude.ctx_put(p, "environment", "x")
         except Exception as exc:  # noqa: BLE001 - the type is what is checked
             assert isinstance(exc, ValidationError), repr(exc)
-            assert "at most" in str(exc)
+            assert "more than 255 writers" in str(exc)
         else:
             raise AssertionError("the write was not refused")
+    finally:
+        await close(claude)
+
+
+async def test_after_a_rotation_a_write_is_not_hidden_under_a_claim_of_the_old_key(mk, keyring):
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    r1 = await claude.ctx_put(p, "environment", "e1")
+    r2 = await codex.ctx_put(p, "environment", "e2", expected_revision=r1)
+    r3 = await claude.ctx_put(p, "environment", "e3 saw codex 1", expected_revision=r2)
+    await close(claude, codex)
+    codex2 = await _reconnect(codex, credentials=keyring.credentials(codex.cfg.agent))
+    claude2 = await _reconnect(claude)
+    try:
+        assert await codex2.ctx_get(p, "environment") == ("e3 saw codex 1", r3)
+        r4 = await accepted(codex2.ctx_put(p, "environment", "e4 after rotation", expected_revision=r3))
+        view = await claude2.ctx_view(p, "environment")
+        assert not view.conflict and view.winner.value == "e4 after rotation" and view.revision == r4
+        assert view.winner.vv == {claude.cfg.agent: 2, codex.cfg.agent: 2}
+    finally:
+        await close(codex2, claude2)
+
+
+async def test_the_returned_revision_is_the_one_a_reader_sees(mk):
+    """The returned revision is computed from the heads after the write, also when another entry
+    claims a higher counter of the writer than its own (it then counts above that claim)."""
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    try:
+        await claude.ctx_put(p, "environment", "e1")
+        await raw_entry(
+            codex, p, "environment", "claims claude 99", {claude.cfg.agent: 99, codex.cfg.agent: 1}
+        )
+        view = await claude.ctx_view(p, "environment")
+        assert view.winner.value == "claims claude 99" and not view.conflict
+        r = await accepted(claude.ctx_put(p, "environment", "next", expected_revision=view.revision))
+        after = await codex.ctx_view(p, "environment")
+        assert after.winner.value == "next" and not after.conflict and after.revision == r
+        assert after.winner.vv == {claude.cfg.agent: 100, codex.cfg.agent: 1}
+    finally:
+        await close(claude, codex)
+
+
+async def test_a_legacy_read_gives_the_revision_a_legacy_write_needs(mk):
+    claude = await mk("claude")
+    p = claude.cfg.project
+    try:
+        legacy_rev = await claude.ctx_put(p, "environment", "legacy", legacy=True)
+        await claude.ctx_put(
+            p, "environment", "v2", expected_revision=(await claude.ctx_view(p, "environment")).revision
+        )
+        assert await claude.ctx_get(p, "environment", legacy=True) == ("legacy", legacy_rev)
+        rev = await accepted(
+            claude.ctx_put(p, "environment", "rolled back to legacy", legacy_rev, legacy=True)
+        )
+        assert await claude.ctx_get(p, "environment", legacy=True) == ("rolled back to legacy", rev)
     finally:
         await close(claude)

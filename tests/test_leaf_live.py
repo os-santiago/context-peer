@@ -515,6 +515,8 @@ async def test_writes_on_both_sides_of_a_partition_converge_to_one_visible_confl
         assert before == after
     finally:
         await close(ps)
+        if not topo.connected("a"):
+            topo.heal("a")
 
 
 async def test_partition_keeps_local_work_and_converges_after_heal(topo, project):
@@ -1146,6 +1148,11 @@ async def test_a_compromised_leaf_cannot_store_items_under_other_writers(topo, p
             return bool(await stream_ids(ps["claude"], "KV_CPEER_CTXV", ctx_own))
 
         await _until(ctx_own_on_hub, "leaf a's own context subject on the hub")
+
+        async def ctx_own_on_b() -> bool:
+            return bool(await stream_ids(ps["gemini"], "KV_CPEER_CTXV", ctx_own))
+
+        await _until(ctx_own_on_b, "leaf a's own context subject on leaf b")
         await asyncio.sleep(2)
         for u in ("claude", "gemini"):
             assert await stream_ids(ps[u], "KV_CPEER_CTXV", ctx_forged) == [], u
