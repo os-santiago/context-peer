@@ -122,6 +122,12 @@ class Topology:
         rt("network", "disconnect", self.hubnet, self.leaf_container(name))
         self.refresh_ports(name)
 
+    def connected(self, name: str) -> bool:
+        """Whether leaf NAME is on the hub network. Read from the container: podman 4 does not list
+        a network's containers in 'network inspect'."""
+        networks = rt("inspect", "--format", "{{json .NetworkSettings.Networks}}", self.leaf_container(name))
+        return self.hubnet in json.loads(networks or "{}")
+
     def heal(self, name: str) -> None:
         rt("network", "connect", self.hubnet, self.leaf_container(name))
         self.refresh_ports(name)
@@ -421,6 +427,22 @@ async def test_context_is_written_on_every_node_and_read_everywhere(topo, projec
         # A leaf agent still cannot write the operator's context.
         with pytest.raises(CpeerError):
             await ps["codex"].ctx_put(project, "context", "not mine", expected_revision=first)
+        # On the hub too, each identity writes only its own subject, and no rollup header purges.
+        hub_js = ps["claude"].nc.jetstream(timeout=2)
+        for subject in (
+            f"$KV.CPEER_CTXV.{project}.environment.codex",
+            f"$KV.CPEER_CTXV.{project}.context.human",
+            f"$KV.CPEER_CTXV.{project}.context.claude",
+        ):
+            with pytest.raises(DENIED):
+                await hub_js.publish(subject, b"x", stream="KV_CPEER_CTXV")
+        with pytest.raises(nats.js.errors.APIError):
+            await hub_js.publish(
+                f"$KV.CPEER_CTXV.{project}.environment.claude",
+                b"x",
+                stream="KV_CPEER_CTXV",
+                headers={"Nats-Rollup": "sub"},
+            )
     finally:
         await close(ps)
 
@@ -573,7 +595,7 @@ async def test_partition_keeps_local_work_and_converges_after_heal(topo, project
         }
         assert after == before
     finally:
-        if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("a"):
             topo.heal("a")
         await close(ps)
 
@@ -621,7 +643,7 @@ async def test_a_colliding_log_key_never_stalls_the_feed_to_the_hub(topo, projec
         assert await ps["claude"].handoff_get(k1) == handoff_module.TEMPLATE  # junk first, genuine second
         assert await _log_status_ok(ps["claude"])
     finally:
-        if topo.leaf_container("a") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("a"):
             topo.heal("a")
         await close(ps)
 
@@ -649,7 +671,7 @@ async def test_a_colliding_log_key_never_stalls_the_feed_to_a_leaf(topo, project
         assert await ps["gemini"].handoff_get(k1) == handoff_module.TEMPLATE
         assert await _log_status_ok(ps["gemini"])
     finally:
-        if topo.leaf_container("b") not in rt("network", "inspect", topo.hubnet):
+        if not topo.connected("b"):
             topo.heal("b")
         await close(ps)
 

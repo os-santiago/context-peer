@@ -14,8 +14,9 @@ Leaf nodes already do that for the mailbox, the log (handoffs and decisions) and
 node writes them, and they converge after a partition.
 
 The project context is the exception. `KV_CPEER_CTX` is written on the hub only, and each leaf keeps
-a read-only mirror of it ([Context: the legacy single writer](../leaf-nodes.md#context-the-legacy-single-writer)). The reason is
-`ctx put --expected-revision`: compare-and-set (CAS) needs a single copy that decides. During a
+a read-only mirror of it (see
+[Context: the legacy single writer](../leaf-nodes.md#context-the-legacy-single-writer)). The reason
+is `ctx put --expected-revision`: compare-and-set (CAS) needs a single copy that decides. During a
 partition, an agent behind a leaf can read the last mirrored value, but cannot write.
 
 The operator approved making the context writable on every node during a partition, provided that
@@ -287,7 +288,8 @@ Unit, without a server (`tests/test_mwctx.py`):
   future-dated entries are rejected;
 - the write vector supersedes every head read.
 
-Single server (`tests/test_integration.py`, `CPEER_TEST_NATS_URL`):
+Single server (`tests/test_mwctx_live.py`, `CPEER_TEST_MWCTX=1`; it starts its own throwaway
+server, because the bucket switches every client of a server to the multi-writer context):
 
 - write, read, CAS success, stale CAS refused, blind overwrite refused;
 - a forced concurrent pair: a conflict is flagged, the winner follows the rule, `ctx_conflicts`
@@ -296,7 +298,9 @@ Single server (`tests/test_integration.py`, `CPEER_TEST_NATS_URL`):
   write;
 - legacy value read as `@v1`; a later legacy write by an older client shows as a conflict;
 - poison: junk, a cross-key replay, a cross-bucket replay and a forged author are counted as
-  rejections and never crash the reader.
+  rejections and never crash the reader;
+- a future-dated entry is ignored; a rollback by history eviction is refused; revoking a writer is
+  not taken for a rollback; without the bucket the client keeps the legacy behaviour.
 
 Two JetStream domains in containers (`tests/test_leaf_live.py`, `CPEER_TEST_LEAF=1`; unique names,
 127.0.0.1 ports chosen by the runtime, removed afterwards):
