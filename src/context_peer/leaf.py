@@ -137,7 +137,11 @@ REPLICAS: tuple[Replica, ...] = (
         backfill=True,
     ),
     Replica("KV_CPEER_PRESENCE", SOURCE, ("$KV.CPEER_PRESENCE.{u}",)),
+    # The legacy single-writer context: read-only on a leaf, written on the hub.
     Replica("KV_CPEER_CTX", MIRROR),
+    # The multi-writer context (docs/adr/0001-multi-writer-context.md): one subject per writer,
+    # written on every node, merged by readers with version vectors.
+    Replica("KV_CPEER_CTXV", SOURCE, ("$KV.CPEER_CTXV.*.*.{u}",), backfill=True),
 )
 
 # Buckets with a single writer (the hub). A client behind a leaf writes them through the hub domain.
@@ -926,7 +930,9 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
             "the local leaf (never at the hub)"
         )
     check_max_payload(peer.nc)
-    result = await peer.provision(list(manifest["inboxes"]), first_seq=fresh_first_seq(), claims_bucket=False)
+    result = await peer.provision(
+        list(manifest["inboxes"]), first_seq=fresh_first_seq(), claims_bucket=False, multi_writer_ctx=True
+    )
     writers = list(manifest["writers"])
     hub = manifest["hub_domain"]
     pending: list[Replica] = []  # source replicas whose feeding consumer does not exist yet
@@ -1072,7 +1078,7 @@ async def attach(
     leaves = load_hub_leaves(hub_dir)
     identities = trusted_identities(hub_dir)
     blocks = parse_auth((hub_dir / "auth.conf").read_text())
-    result = await peer.provision([], first_seq=fresh_first_seq())
+    result = await peer.provision([], first_seq=fresh_first_seq(), multi_writer_ctx=True)
     fmt = await peer.subject_format()
     if fmt != FORMAT_V2:
         raise CpeerError(

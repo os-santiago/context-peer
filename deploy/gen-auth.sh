@@ -337,7 +337,7 @@ user_block() {
             "\$JS.API.CONSUMER.MSG.NEXT.CPEER_MSG.inbox-$u",
             "\$JS.ACK.CPEER_MSG.inbox-$u.>",
             "\$KV.CPEER_PRESENCE.$u",
-            "\$KV.CPEER_CTX.*.environment",
+            "\$KV.CPEER_CTX.*.environment", "\$KV.CPEER_CTXV.*.environment.$u",
             "\$KV.CPEER_LOG.*.handoff.*.$u", "\$KV.CPEER_LOG.*.decision.*.*.$u",
             "\$KV.CPEER_CLAIMS.*.*", "\$JS.API.CONSUMER.LIST.CPEER_TASKS"$queue_allow$3
           ]
@@ -463,12 +463,15 @@ observer_block() {
           allow: [
             "\$JS.API.STREAM.INFO.CPEER_MSG", "\$JS.API.STREAM.INFO.KV_CPEER_PRESENCE",
             "\$JS.API.STREAM.INFO.KV_CPEER_LOG", "\$JS.API.STREAM.INFO.KV_CPEER_CTX",
+            "\$JS.API.STREAM.INFO.KV_CPEER_CTXV",
             "\$JS.API.DIRECT.GET.CPEER_MSG", "\$JS.API.DIRECT.GET.CPEER_MSG.>",
             "\$JS.API.DIRECT.GET.KV_CPEER_PRESENCE", "\$JS.API.DIRECT.GET.KV_CPEER_PRESENCE.>",
             "\$JS.API.DIRECT.GET.KV_CPEER_LOG", "\$JS.API.DIRECT.GET.KV_CPEER_LOG.>",
             "\$JS.API.DIRECT.GET.KV_CPEER_CTX", "\$JS.API.DIRECT.GET.KV_CPEER_CTX.>",
+            "\$JS.API.DIRECT.GET.KV_CPEER_CTXV", "\$JS.API.DIRECT.GET.KV_CPEER_CTXV.>",
             "\$JS.API.STREAM.MSG.GET.CPEER_MSG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_PRESENCE",
             "\$JS.API.STREAM.MSG.GET.KV_CPEER_LOG", "\$JS.API.STREAM.MSG.GET.KV_CPEER_CTX",
+            "\$JS.API.STREAM.MSG.GET.KV_CPEER_CTXV",
             "\$JS.API.STREAM.INFO.CPEER_TASKS", "\$JS.API.STREAM.INFO.CPEER_TASKS_DLQ",
             "\$JS.API.STREAM.INFO.KV_CPEER_CLAIMS",
             "\$JS.API.DIRECT.GET.CPEER_TASKS", "\$JS.API.DIRECT.GET.CPEER_TASKS.>",
@@ -485,8 +488,9 @@ CONF
 }
 
 HUMAN_EXTRA=',
-            "$KV.CPEER_CTX.*.context",
+            "$KV.CPEER_CTX.*.context", "$KV.CPEER_CTXV.*.context.human",
             "$JS.API.STREAM.CREATE.CPEER_MSG", "$JS.API.STREAM.CREATE.KV_CPEER_CTX",
+            "$JS.API.STREAM.CREATE.KV_CPEER_CTXV",
             "$JS.API.STREAM.CREATE.KV_CPEER_LOG",
             "$JS.API.STREAM.CREATE.KV_CPEER_PRESENCE",
             "$JS.API.CONSUMER.DURABLE.CREATE.CPEER_MSG.*", "$JS.API.CONSUMER.INFO.CPEER_MSG.*",

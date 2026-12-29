@@ -181,6 +181,7 @@ def test_the_gate_is_deny_by_default():
             refused.append((command, sub))
     reads = {
         ("ctx", "get"),
+        ("ctx", "conflicts"),
         ("handoff", "latest"),
         ("handoff", "get"),
         ("handoff", "template"),

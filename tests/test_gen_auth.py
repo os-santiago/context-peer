@@ -91,6 +91,7 @@ OBSERVED_STREAMS = (
     "KV_CPEER_PRESENCE",
     "KV_CPEER_LOG",
     "KV_CPEER_CTX",
+    "KV_CPEER_CTXV",
     "CPEER_TASKS",
     "CPEER_TASKS_DLQ",
     "KV_CPEER_CLAIMS",
@@ -325,6 +326,7 @@ AGENT_BEFORE = [
     "$JS.ACK.CPEER_MSG.inbox-{u}.>",
     "$KV.CPEER_PRESENCE.{u}",
     "$KV.CPEER_CTX.*.environment",
+    "$KV.CPEER_CTXV.*.environment.{u}",  # the multi-writer context: its own subject only
     "$KV.CPEER_LOG.*.handoff.*.{u}",
     "$KV.CPEER_LOG.*.decision.*.*.{u}",
 ]
@@ -413,6 +415,25 @@ def test_without_grants_agents_only_gain_claims_and_the_consumer_list(tmp_path):
     publish, _, _ = user_permissions((hub / "auth.conf").read_text(), "claude")
     assert sorted(publish) == sorted([p.format(u="claude") for p in AGENT_BEFORE] + AGENT_QUEUE)
     assert not (hub / "roles.conf").exists()
+
+
+def test_the_multi_writer_context_grants_each_writer_only_its_own_subject(tmp_path):
+    """docs/adr/0001-multi-writer-context.md: an agent writes environment under its own name only;
+    human also writes context, under its own name only, and creates the bucket. Nothing else."""
+    hub = fresh_hub(tmp_path)
+    assert run(hub, "claude", "codex").returncode == 0
+    conf = (hub / "auth.conf").read_text()
+    for user in ("claude", "codex"):
+        ctxv = [p for p in user_permissions(conf, user)[0] if "CPEER_CTXV" in p]
+        assert ctxv == [f"$KV.CPEER_CTXV.*.environment.{user}"], user
+    human = [p for p in user_permissions(conf, "human")[0] if "CPEER_CTXV" in p]
+    assert sorted(human) == sorted(
+        [
+            "$KV.CPEER_CTXV.*.environment.human",
+            "$KV.CPEER_CTXV.*.context.human",
+            "$JS.API.STREAM.CREATE.KV_CPEER_CTXV",
+        ]
+    )
 
 
 @pytest.mark.parametrize(

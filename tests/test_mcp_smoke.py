@@ -16,6 +16,7 @@ EXPECTED_TOOLS = {
     "msg_thread",
     "ctx_get",
     "ctx_put",
+    "ctx_conflicts",
     "handoff_write",
     "handoff_get",
     "handoff_latest",
