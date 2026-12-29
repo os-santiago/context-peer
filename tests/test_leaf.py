@@ -1029,6 +1029,47 @@ async def test_provision_activates_the_multi_writer_context_only_after_the_feed(
     assert result["KV_CPEER_CTXV"].endswith("multi-writer context active")
 
 
+async def test_a_first_writer_on_a_leaf_that_had_the_bucket_clears_the_marker_until_the_feed():
+    """A leaf provisioned earlier with observers only already has the marker. Adding its first
+    writer creates the context feed: the marker is cleared before the backfill and set again last."""
+    ops: list[tuple[str, str]] = []
+    marked = {"ready": True}
+
+    class JS(_JS):
+        def info(self, name, n):
+            if name == "KV_CPEER_CTX":
+                src = leaf._source(name, "hub", leaf.down_consumer("leaf-a"), "d")
+                return _Info(name, config=api.StreamConfig(name=name, mirror=src))
+            md = {mwctx.READY_KEY: "1"} if name == "KV_CPEER_CTXV" and marked["ready"] else None
+            return _Info(name, last_seq=10, config=api.StreamConfig(name=name, metadata=md))
+
+        async def consumer_info(self, stream, name):
+            raise js_errors.NotFoundError
+
+        async def update_stream(self, config):
+            if config.name == "KV_CPEER_CTXV":
+                ready = (config.metadata or {}).get(mwctx.READY_KEY) == "1"
+                if ready != marked["ready"]:
+                    ops.append(("ready" if ready else "cleared", config.name))
+                marked["ready"] = ready
+            return config
+
+        async def add_consumer(self, stream, config):
+            ops.append(("consumer", stream))
+            return config
+
+    async def no_backfill(nc, streams, domain):
+        ops.append(("backfill", "KV_CPEER_CTXV" if "KV_CPEER_CTXV" in streams else "other"))
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(leaf, "_backfill", no_backfill):
+        await leaf.provision(_Peer(JS("leaf-a")), MANIFEST)
+    assert ("cleared", "KV_CPEER_CTXV") in ops, ops
+    assert ops.index(("cleared", "KV_CPEER_CTXV")) < ops.index(("backfill", "KV_CPEER_CTXV"))
+    assert ops[-1] == ("ready", "KV_CPEER_CTXV") and marked["ready"]
+
+
 async def test_status_waits_longer_than_a_heartbeat_between_readings(monkeypatch):
     """A healthy feed confirms within a heartbeat: shorter readings could call it stalled."""
     slept = []

@@ -255,7 +255,9 @@ Enabling it:
   back). A multi-writer write in between would be stored below nothing the feed sends: kept on the
   leaf, never replicated. So the bucket is created without the marker (stream metadata
   `cpeer_ctxv_ready`), clients treat a bucket without it as absent and stay on the legacy path, and
-  `provision` sets the marker as its last step, once the feed exists. On the hub (`attach`, or
+  `provision` sets the marker as its last step, once the feed exists. When a later `provision`
+  adds the context feed (the first writer on a leaf that had only observers), it clears the marker
+  before the backfill and sets it again at the end. On the hub (`attach`, or
   `admin provision --multi-writer-ctx`) the bucket is created with the marker.
 
 Mixed versions during the upgrade:

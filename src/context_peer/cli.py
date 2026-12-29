@@ -861,8 +861,14 @@ def cmd_ctx(args: argparse.Namespace, cfg: Config) -> int:
                         f"  {mark}  {neutralize(h['writer'])}@{neutralize(h['home'])}  "
                         f"#{h['counter']}  {h['ts']}  {h['digest'][:12]}"
                     )
-                    for line in neutralize(h["value"]).splitlines()[:3]:
+                    lines = neutralize(h["value"]).splitlines()
+                    for line in lines[:3]:
                         print(f"            | {line}")
+                    if len(lines) > 3:
+                        print(
+                            f"            | ... {len(lines) - 3} more line(s); read every value "
+                            "with --json before --resolve"
+                        )
                 for a in item["anomalies"]:
                     print(f"  anomaly: {a['kind']} by {a['writer']}: {a['detail']}")
         else:

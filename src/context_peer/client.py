@@ -129,6 +129,8 @@ class _CtxState:
     own: list[int]  # this writer's verified counters
     witnessed: dict[str, int]  # per writer, the highest counter verified on this node
     floor: dict[str, int]  # rolled back: per writer, the higher counter this client verified before
+    entries: tuple[mwctx.Entry, ...] = ()  # every verified entry of the key on this node
+    evicts: str | None = None  # digest of the own entry the next own write pushes out of the history
 
 
 def ctx_missing_message(where: str, view: mwctx.View) -> str:
@@ -1376,15 +1378,18 @@ class Peer:
             last = 0
         trusted = frozenset(self.trust.identities())
         writers = [HUMAN] if key == "context" else sorted(trusted)
+        me = self.cfg.agent
+        evicts: str | None = None
         for writer in writers:
             values, _ = await self._history(mwctx.BUCKET, f"{full}.{writer}")
             witnessed[writer] = 0
-            for _, data in values:
+            for i, (_, data) in enumerate(values):
                 entry = self._guard(self._ctxv_entry, full, writer, data, trusted)
                 if entry is not None:
                     entries.append(entry)
                     witnessed[writer] = max(witnessed[writer], entry.counter)
-        me = self.cfg.agent
+                    if writer == me and i == 0 and len(values) >= mwctx.HISTORY:
+                        evicts = entry.digest  # the oldest of a full subject goes with the next write
         own = [e.counter for e in entries if e.writer == me]
         view = mwctx.resolve(entries)
         # Per writer and pinned key, the newest counter this client has verified never goes back: a
@@ -1408,12 +1413,12 @@ class Peer:
             self._reject("rolled back")
             # No revision either: it is handed out only with the heads it names (ctx_conflicts).
             rolled = mwctx.View((), 0, {}, view.anomalies, rolled_back=True)
-            return _CtxState(rolled, view, last, own, witnessed, floor)
+            return _CtxState(rolled, view, last, own, witnessed, floor, tuple(entries), evicts)
         for writer in writers:
             mark = self._hwm_key(full, writer)
             if mark is not None and witnessed.get(writer):
                 self.state.raise_ctx_hwm(mark, float(witnessed[writer]))
-        return _CtxState(view, view, last, own, witnessed, {})
+        return _CtxState(view, view, last, own, witnessed, {}, tuple(entries), evicts)
 
     def _ctxv_entry(self, full: str, writer: str, data: bytes, trusted: frozenset[str]) -> mwctx.Entry | None:
         """One stored multi-writer entry, verified: signed by WRITER over this key, bucket and
@@ -1553,9 +1558,11 @@ class Peer:
             home="",
             digest=mwctx.digest(payload),
         )
-        # The revision of what this node now holds: the new entry with the heads it read (a head
-        # with a claim this node never witnessed stays a concurrent head).
-        return mwctx.resolve([*view.heads, new]).revision
+        # The revision of what this node now holds: every entry it read, minus the own entry this
+        # write pushed out of the 64-entry history, plus the new one (a head with a claim this node
+        # never witnessed stays a concurrent head).
+        kept = [e for e in st.entries if e.digest != st.evicts]
+        return mwctx.resolve([*kept, new]).revision
 
     async def ctx_conflicts(self, project: str, key: str | None = None) -> list[dict[str, Any]]:
         """Every context key of PROJECT (or KEY) with concurrent versions, anomalies, or rolled

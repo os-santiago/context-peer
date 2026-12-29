@@ -866,3 +866,25 @@ async def test_a_bucket_without_the_readiness_marker_keeps_clients_on_the_legacy
             await peer.close()
     finally:
         subprocess.run([RUNTIME, "rm", "-f", name], capture_output=True, timeout=60, env=RUNTIME_ENV)
+
+
+async def test_the_returned_revision_accounts_for_the_entry_the_write_evicts(mk):
+    """The writer's subject is full (one valid entry then 63 junk): the write pushes the valid entry
+    out of the history, and the returned revision is the one the next read shows."""
+    claude = await mk("claude")
+    codex = await mk("codex", claude.cfg.project)
+    p = claude.cfg.project
+    subject = f"$KV.{mwctx.BUCKET}.{p}.environment.{claude.cfg.agent}"
+    try:
+        await raw_entry(claude, p, "environment", "claims codex", {claude.cfg.agent: 1, codex.cfg.agent: 1})
+        for i in range(mwctx.HISTORY - 1):
+            await claude.js.publish(subject, f"junk {i}".encode(), stream=f"KV_{mwctx.BUCKET}")
+        view = await claude.ctx_view(p, "environment")
+        assert view.winner.value == "claims codex"
+        r = await accepted(claude.ctx_put(p, "environment", "next", expected_revision=view.revision))
+        after = await codex.ctx_view(p, "environment")
+        assert [h.value for h in after.heads] == ["next"] and after.revision == r
+        r2 = await accepted(claude.ctx_put(p, "environment", "again", expected_revision=r))
+        assert await codex.ctx_get(p, "environment") == ("again", r2)
+    finally:
+        await close(claude, codex)

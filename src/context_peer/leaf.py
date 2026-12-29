@@ -990,6 +990,10 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
         config.sources = sources
         await _admin(js.update_stream(config), r.stream)
         result[r.stream] = "sourced from the hub" + (f"; {', '.join(changes)}" if changes else "")
+    if pending and any(r.stream == "KV_CPEER_CTXV" for r in pending):
+        # A new feed for the multi-writer context (a first writer on a leaf that already had the
+        # bucket): clients go back to the legacy path until the feed exists (marked again below).
+        await clear_ctxv_ready(js)
     if pending:
         backfill = [r.stream for r in pending if r.backfill]
         if backfill:
@@ -1017,6 +1021,18 @@ async def provision(peer: Any, manifest: dict[str, Any]) -> dict[str, str]:
     if await mark_ctxv_ready(js):
         result["KV_CPEER_CTXV"] = result.get("KV_CPEER_CTXV", "exists") + "; multi-writer context active"
     return result
+
+
+async def clear_ctxv_ready(js: Any) -> bool:
+    """Remove the readiness marker (clients on this node fall back to the legacy path). True if it
+    was set."""
+    info = await _admin(js.stream_info("KV_CPEER_CTXV"), "KV_CPEER_CTXV")
+    config = info.config
+    if (config.metadata or {}).get(mwctx.READY_KEY) != "1":
+        return False
+    config.metadata = {k: v for k, v in (config.metadata or {}).items() if k != mwctx.READY_KEY}
+    await _admin(js.update_stream(config), "KV_CPEER_CTXV")
+    return True
 
 
 async def mark_ctxv_ready(js: Any) -> bool:
