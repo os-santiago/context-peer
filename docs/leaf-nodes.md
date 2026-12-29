@@ -456,6 +456,11 @@ The consumers `repl-leaf-NAME-down` and `repl-leaf-NAME-hist`, and the ingress s
 3. Then each leaf: install the new bundle (keep the data volume), recreate the leaf
    (`podman-compose up -d --force-recreate`), and run `provision`.
 
+`attach` creates the multi-writer context bucket on the hub, and `provision` creates it on each
+leaf. Until a leaf is provisioned, its clients cannot read multi-writer entries written on the hub,
+so do not write the context from the hub between `attach` and the last leaf's `provision` (see the
+upgrade window in [ADR 0001](adr/0001-multi-writer-context.md#backward-compatibility-and-migration)).
+
 A leaf on an older plan keeps working for the streams that both sides know. A stream that is new
 on one side shows as stale in `status` until both sides have it.
 

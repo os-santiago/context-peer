@@ -179,8 +179,17 @@ exactly the limitation this ADR removes.
   is lost.
 
 The guarantee changes, and the documentation must say so: **CAS prevents lost updates between
-writers that see the same node. Across a partition, it turns lost updates into visible conflicts.**
-On a hub without leaves, every writer sees the same node, so CAS is as strict as before.
+multi-writer (`CPEER_CTXV`) writers that see the same node. Across a partition, it turns lost
+updates into visible conflicts.** On a hub without leaves, every multi-writer writer sees the same
+node, so CAS is as strict as before.
+
+The check does not cover the legacy bucket. A legacy write (an older client, or `ctx put
+--legacy`) does not change the sequence the multi-writer check reads, so a legacy write and a
+multi-writer write on the same node can both succeed against the same state. That is not a lost
+update: the legacy value joins the merge as `@v1` with a higher legacy revision, so it is
+concurrent with the multi-writer entry and shows up as a conflict (see
+[Migration](#backward-compatibility-and-migration)). The two paths are deliberately not
+coordinated: legacy writes exist only during an upgrade or a rollback.
 
 A writer whose clock is behind no longer has its write refused: supersession comes from the
 version vector, not from the clock. (The legacy path refuses such a write, because readers there
@@ -209,6 +218,17 @@ Enabling it:
 - with leaf nodes: `cpeer admin leaf attach` and `cpeer admin leaf provision` create it, with its
   replication, as part of the existing upgrade order (every client first, then the hub, then each
   leaf). That order already requires every client to run the new version.
+
+  **Upgrade window.** Between `attach` on the hub and `provision` on a leaf, the hub has the bucket
+  and that leaf does not. Hub clients then write multi-writer entries that the leaf's clients cannot
+  read (they read only the legacy mirror), and the leaf's clients keep writing the legacy bucket
+  through the hub. Nothing is lost: once the leaf is provisioned, its backfill and feed bring every
+  entry in, and the legacy writes made meanwhile show as conflicts. Leaf clients read stale values
+  until then, though. So keep multi-writer writes off during that window: do not write the context
+  from the hub between `attach` and the last leaf's `provision` (run them in one maintenance window).
+  Clients on a not-yet-provisioned leaf stay on the legacy path by themselves, because they write
+  the multi-writer bucket only where it exists on their own node. A leaf client never reads the
+  hub's bucket through the hub domain: the leaf identity's hub permissions allow no reads.
 
 Mixed versions during the upgrade:
 
