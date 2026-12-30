@@ -87,6 +87,7 @@ ERRORS = {
     403: "enrollment refused",
     404: "not found",
     405: "method not allowed",
+    408: "request timeout",
     411: "length required",
     413: "request too large",
     429: "too many requests",
@@ -296,6 +297,7 @@ def openapi_document() -> dict[str, Any]:
                             "Refused. The same answer for every reason: bad, used, expired or "
                             "revoked invite, wrong scope, taken id."
                         ),
+                        "408": _error("The request body did not arrive in time."),
                         "411": _error("Content-Length is required."),
                         "413": _error("Body larger than 16 KiB."),
                         "429": limited,
@@ -1182,7 +1184,12 @@ class _Handler(BaseHTTPRequestHandler):
                 with contextlib.suppress(OSError):
                     self.rfile.read(n)
             raise HttpError(413)
-        data = self.rfile.read(n)
+        try:
+            data = self.rfile.read(n)
+        except TimeoutError:
+            # A client fault (a body that never arrives), not a gateway fault: no error log.
+            log.debug("request body timed out")
+            raise HttpError(408) from None
         if len(data) != n or self.headers.get("Transfer-Encoding"):
             raise HttpError(400)
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
